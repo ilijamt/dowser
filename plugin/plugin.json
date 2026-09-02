@@ -1,0 +1,11 @@
+{
+  "name": "dowser",
+  "author": "Ilija Matoski",
+  "flags": ["root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["cheats", "memory", "root"],
+    "description": "Remote memory scanner: scan and edit game memory from a browser on another device.",
+    "image": ""
+  }
+}

@@ -1,0 +1,61 @@
+# AGENTS.md
+
+dowser is a memory scanner for the Steam Deck that aims at Cheat Engine parity. `dowserd` is a
+headless Rust daemon (`daemon/`). It runs on the Deck as root, scans the game's memory on every
+core, and serves a password-protected HTTP API and the web UI (`web/`: Vue 3, Pinia). A Decky
+plugin (`plugin/`) starts and stops it. Users drive it from a browser on another device.
+
+## Rules
+
+- **KISS and YAGNI.** Write the simplest thing that works. Add an abstraction only when several
+  concrete implementations need it.
+- Study the existing code first and follow its patterns. Extend shared modules instead of
+  adding a parallel solution.
+- Cargo for the daemon, **pnpm** for `web/` and `plugin/`. Never npm or yarn. Run `make` targets
+  from the repo root.
+- All code, comments and strings are in English.
+- Add a crate or an npm package only with a reason, and give that reason in the commit message.
+- Minimal comments. A comment explains why; the code shows what. Change or delete a comment
+  in the same edit as its code.
+
+## When the work is done
+
+Run `make fmt`, `make lint` and `make test`, in that order, without being asked. If a check can't
+run here (Docker, the Deck), name what is still unchecked. Then propose a commit message in chat.
+Never run `git commit` or `git push` unless the user asks.
+
+## Writing style (docs, comments, commits, UI text)
+
+- Plain, literal, short sentences. No metaphors or drama.
+- Write the final state, not the edit history. Don't write "previously", "moved from" or
+  "now uses".
+
+## Commands (from root)
+
+| Command | Purpose |
+| --- | --- |
+| `make fmt` | `cargo fmt` |
+| `make lint` | fmt check, then clippy with every feature combination |
+| `make test` | type check web and plugin, Rust tests with and without default features, plugin tests |
+
+## Commits
+
+`type(scope): summary`, one short line, plus a body only when the reason isn't obvious. Types:
+`feat`, `fix`, `perf`, `refactor`, `docs`, `build`, `test`, `chore`, `style`. Scope is
+`daemon`, `web`, `plugin`, `e2e`, or a feature name (`mcp`, `unity`). Leave the scope out when a
+change spans several.
+
+## Gotchas
+
+- pnpm enforces a minimum release age. Widen a version range instead of adding an exclusion.
+
+## Docs
+
+| Task touches | Doc |
+| --- | --- |
+| building, trying it without a Deck, feature status | `README.md` |
+
+## Changing this file
+
+Read `docs/dev/agents-md.md` first. A line belongs here only if an agent would otherwise break a
+rule it can't see in the code.

@@ -1,0 +1,10 @@
+/target/
+/daemon/target/
+node_modules/
+/dist/
+/plugin/bin/
+/plugin/dist/
+*.zip
+.DS_Store
+__pycache__/
+*.pyc
