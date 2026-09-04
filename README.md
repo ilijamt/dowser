@@ -6,6 +6,11 @@ The daemon, `dowserd`, runs on the Deck or any other x86-64 Linux machine. It sc
 game's memory on every core and serves a web UI, which you open in a browser on another
 device. On the Deck, a Decky plugin starts and stops it and holds its settings.
 
+## What it does
+
+- Value scans in the style of Cheat Engine: every numeric type; exact, range, unknown
+  initial value, changed, increased by and the rest.
+
 ## Build
 
 You need Rust (the version is pinned in `rust-toolchain.toml`), Node with pnpm, and Docker.
@@ -20,6 +25,7 @@ You need Rust (the version is pinned in `rust-toolchain.toml`), Node with pnpm, 
 
 ## Docs
 
+- `docs/dev/`: how the scanner works.
 - `AGENTS.md`: rules for working on the code, for people and AI agents.
 
 ## License
