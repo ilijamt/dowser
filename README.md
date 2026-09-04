@@ -16,6 +16,7 @@ You need Rust (the version is pinned in `rust-toolchain.toml`), Node with pnpm, 
 | `make daemon-linux` | static linux/amd64 daemon into `plugin/bin/dowserd`, built in Docker |
 | `make test` | Rust tests, TypeScript checks, plugin unit tests |
 | `make lint` | `cargo fmt --check`, `clippy -D warnings`, TypeScript checks |
+| `make test-linux` | the `/proc` tests, in Docker |
 
 ## Docs
 

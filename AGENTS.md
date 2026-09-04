@@ -18,6 +18,12 @@ plugin (`plugin/`) starts and stops it. Users drive it from a browser on another
 - Minimal comments. A comment explains why; the code shows what. Change or delete a comment
   in the same edit as its code.
 
+### Live game safety
+
+- Scans never stop the game with ptrace. Only pause, find what writes and code patches stop it.
+- Write only to addresses the user chose. A write through `/proc/<pid>/mem` succeeds even on
+  read-only memory.
+
 ## When the work is done
 
 Run `make fmt`, `make lint` and `make test`, in that order, without being asked. If a check can't
@@ -37,6 +43,7 @@ Never run `git commit` or `git push` unless the user asks.
 | `make fmt` | `cargo fmt` |
 | `make lint` | fmt check, then clippy with every feature combination |
 | `make test` | type check web and plugin, Rust tests with and without default features, plugin tests |
+| `make test-linux` | Rust tests in Docker, for the `/proc` code |
 
 ## Commits
 
