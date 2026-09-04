@@ -1,7 +1,7 @@
 RUST_IMAGE := rust:1.100.1-alpine
 LINUX_TARGET := x86_64-unknown-linux-musl
 
-.PHONY: build daemon daemon-linux web plugin-ui test lint fmt clean
+.PHONY: build daemon daemon-linux web plugin-ui test test-linux lint fmt clean
 
 build: daemon web plugin-ui
 
@@ -28,6 +28,14 @@ test:
 	cargo test
 	cd web && pnpm typecheck
 	cd plugin && pnpm typecheck
+
+# Rust tests on Linux (native architecture), for the /proc code paths.
+test-linux:
+	docker run --rm \
+		-v "$(CURDIR)":/src -w /src \
+		-v dowser-cargo-registry:/usr/local/cargo/registry \
+		-e CARGO_TARGET_DIR=/src/target/docker-native \
+		$(RUST_IMAGE) sh -c 'apk add --no-cache musl-dev >/dev/null && cargo test'
 
 lint:
 	cargo fmt --check
