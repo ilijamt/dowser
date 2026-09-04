@@ -61,6 +61,7 @@ change spans several.
 | Task touches | Doc |
 | --- | --- |
 | building, trying it without a Deck, feature status | `README.md` |
+| scans, types, results, saved results files | `docs/dev/scanner.md` |
 
 ## Changing this file
 
