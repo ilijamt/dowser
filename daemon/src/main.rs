@@ -1,8 +1,10 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
+use dowserd::{api, engine::Engine, process::LinuxHost};
 
 /// Memory scanner daemon for the Steam Deck, driven over HTTP.
 ///
@@ -26,6 +28,10 @@ struct Args {
     /// Scan threads. Default: number of CPUs.
     #[arg(long)]
     workers: Option<usize>,
+
+    /// Memory (MB) a first scan leaves free for the game.
+    #[arg(long, default_value_t = 1024)]
+    reserve_mb: u64,
 }
 
 /// Matches the Decky plugin layout: bin/dowserd next to dist/web.
@@ -37,7 +43,8 @@ fn default_web_dir(exe: &Path) -> PathBuf {
         .join("web")
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let args = Args::parse();
 
     let password = std::env::var("DOWSER_PASSWORD").unwrap_or_default();
@@ -50,18 +57,38 @@ fn main() -> ExitCode {
         let exe = std::env::current_exe().unwrap_or_default();
         default_web_dir(&exe)
     });
+    let web = if web.join("index.html").is_file() {
+        Some(web)
+    } else {
+        eprintln!("dowserd: no UI at {}; serving the API only", web.display());
+        None
+    };
     let workers = args
         .workers
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let uid = u32::try_from(args.uid).ok();
 
+    let engine = Engine::new(Arc::new(LinuxHost { uid }), workers, args.reserve_mb << 20);
+    engine.start_freezer();
+    let router = api::router(engine, &password, web.as_deref());
+
+    let listener = match tokio::net::TcpListener::bind(args.listen).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("dowserd: listening on {}: {e}", args.listen);
+            return ExitCode::FAILURE;
+        }
+    };
     eprintln!(
-        "dowserd {}: listen {}, web {}, uid {}, workers {}",
+        "dowserd {} listening on {} (uid {}, {workers} scan threads)",
         env!("CARGO_PKG_VERSION"),
         args.listen,
-        web.display(),
-        args.uid,
-        workers
+        uid.map_or("all".into(), |u| u.to_string()),
     );
+    if let Err(e) = api::serve(listener, router).await {
+        eprintln!("dowserd: {e}");
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
 }
 

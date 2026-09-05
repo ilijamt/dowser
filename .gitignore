@@ -6,5 +6,6 @@ node_modules/
 /plugin/dist/
 *.zip
 .DS_Store
+.claude/worktrees/
 __pycache__/
 *.pyc

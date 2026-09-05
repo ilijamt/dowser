@@ -23,6 +23,11 @@ plugin (`plugin/`) starts and stops it. Users drive it from a browser on another
 - Scans never stop the game with ptrace. Only pause, find what writes and code patches stop it.
 - Write only to addresses the user chose. A write through `/proc/<pid>/mem` succeeds even on
   read-only memory.
+- Blocking work never runs on the async runtime. Use the rayon pool or `spawn_blocking`.
+
+### Security
+
+- The password never appears in argv, logs or a GET response. Memory contents are never logged.
 
 ## When the work is done
 
