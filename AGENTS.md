@@ -28,6 +28,7 @@ plugin (`plugin/`) starts and stops it. Users drive it from a browser on another
 ### Security
 
 - The password never appears in argv, logs or a GET response. Memory contents are never logged.
+- The UI renders API strings as text, never as HTML.
 
 ## When the work is done
 
@@ -40,6 +41,8 @@ Never run `git commit` or `git push` unless the user asks.
 - Plain, literal, short sentences. No metaphors or drama.
 - Write the final state, not the edit history. Don't write "previously", "moved from" or
   "now uses".
+- The UI uses Cheat Engine's terms: Byte, 2 Bytes, 4 Bytes, Float, Double, First scan, Next
+  scan, Address list, Find what writes. Pointer paths are written `[[base]+o1]+o2`.
 
 ## Commands (from root)
 

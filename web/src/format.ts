@@ -1,0 +1,48 @@
+import type { Op, ValueType } from './api'
+
+const BITS: Partial<Record<ValueType, number>> = {
+  int8: 8, uint8: 8, int16: 16, uint16: 16, int32: 32, uint32: 32, int64: 64, uint64: 64,
+}
+
+export const isInt = (t: ValueType | null | undefined): boolean => !!t && t in BITS
+
+export const OPS: { id: Op; label: string; first: boolean }[] = [
+  { id: 'eq', label: 'Exact value', first: true },
+  { id: 'ne', label: 'Not equal', first: true },
+  { id: 'gt', label: 'Bigger than', first: true },
+  { id: 'lt', label: 'Smaller than', first: true },
+  { id: 'range', label: 'Value between', first: true },
+  { id: 'any', label: 'Unknown initial value', first: true },
+  { id: 'changed', label: 'Changed value', first: false },
+  { id: 'unchanged', label: 'Unchanged value', first: false },
+  { id: 'increased', label: 'Increased value', first: false },
+  { id: 'decreased', label: 'Decreased value', first: false },
+  { id: 'increased_by', label: 'Increased value by', first: false },
+  { id: 'decreased_by', label: 'Decreased value by', first: false },
+]
+
+// Ops usable on a first scan: everything with `first`. After a scan: everything except `any`.
+export const opsFor = (firstScan: boolean) =>
+  OPS.filter((o) => (firstScan ? o.first : o.id !== 'any'))
+
+export const needsValue = (op: Op) => !['any', 'changed', 'unchanged', 'increased', 'decreased'].includes(op)
+
+// Integers show as two's complement hex of the type width.
+export function showValue(v: string | null, type: ValueType | null | undefined, hex: boolean): string {
+  if (v === null || v === undefined) return '—'
+  if (!hex || !type || !isInt(type)) return v
+  try {
+    let n = BigInt(v)
+    if (n < 0n) n += 1n << BigInt(BITS[type]!)
+    return '0x' + n.toString(16).toUpperCase()
+  } catch {
+    return v
+  }
+}
+
+// Value sent to the API; hex input gets a 0x prefix.
+export function wireValue(v: string, type: ValueType | null | undefined, hex: boolean): string {
+  const t = v.trim()
+  if (!hex || !isInt(type) || /^[-+]?0x/i.test(t)) return t
+  return '0x' + t
+}
