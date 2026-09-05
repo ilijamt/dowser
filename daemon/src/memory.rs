@@ -96,6 +96,8 @@ pub struct FakeMemory {
     /// Address ranges that fail to read, to simulate memory unmapped mid-scan.
     holes: RwLock<Vec<(u64, u64)>>,
     alive: std::sync::atomic::AtomicBool,
+    /// Sleep per read, in microseconds, to keep scans running in tests.
+    delay_us: std::sync::atomic::AtomicU64,
 }
 
 impl FakeMemory {
@@ -104,6 +106,7 @@ impl FakeMemory {
             regions: Vec::new(),
             holes: RwLock::new(Vec::new()),
             alive: true.into(),
+            delay_us: 0.into(),
         }
     }
 
@@ -125,6 +128,11 @@ impl FakeMemory {
 
     pub fn add_hole(&self, start: u64, end: u64) {
         self.holes.write().unwrap().push((start, end));
+    }
+
+    pub fn set_read_delay(&self, d: std::time::Duration) {
+        self.delay_us
+            .store(d.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn kill(&self) {
@@ -168,6 +176,10 @@ impl Memory for FakeMemory {
     }
 
     fn read_at(&self, addr: u64, buf: &mut [u8]) -> usize {
+        let delay = self.delay_us.load(std::sync::atomic::Ordering::Relaxed);
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(delay));
+        }
         let n = self.readable(addr, buf.len());
         if n == 0 {
             return 0;

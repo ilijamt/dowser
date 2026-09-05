@@ -180,7 +180,7 @@ pub struct Progress {
 }
 
 impl Progress {
-    fn start(&self, total: u64) {
+    pub(crate) fn start(&self, total: u64) {
         self.done.store(0, Relaxed);
         self.total.store(total, Relaxed);
         self.cancel.store(false, Relaxed);

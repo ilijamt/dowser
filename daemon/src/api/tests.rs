@@ -1,0 +1,363 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body as HttpBody;
+use axum::http::{Request, StatusCode};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use super::*;
+use crate::memory::{FakeMemory, Memory};
+use crate::process::{FakeHost, ProcInfo};
+
+const PASS: &str = "correct-horse-battery";
+const BASE: u64 = 0x10000;
+
+struct T {
+    router: Router,
+    mem: Arc<FakeMemory>,
+}
+
+fn setup() -> T {
+    let mut bytes = vec![0u8; 1 << 16];
+    bytes[0x40..0x44].copy_from_slice(&123456i32.to_le_bytes());
+    bytes[0x80..0x84].copy_from_slice(&87.5f32.to_le_bytes());
+    let mem = Arc::new(FakeMemory::new().with_region(BASE, bytes));
+    let host = FakeHost {
+        procs: vec![(
+            ProcInfo {
+                pid: 42,
+                name: "Game.exe".into(),
+                cmdline: r"Z:\Game.exe".into(),
+            },
+            mem.clone() as Arc<dyn crate::memory::Memory>,
+        )],
+    };
+    let engine = Engine::with_meminfo(Arc::new(host), 2, 0, || None);
+    engine.start_freezer();
+    T {
+        router: router(engine, PASS, None),
+        mem,
+    }
+}
+
+impl T {
+    async fn call_from(
+        &self,
+        ip: [u8; 4],
+        method: &str,
+        path: &str,
+        pass: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(path);
+        if let Some(p) = pass {
+            req = req.header("authorization", format!("Bearer {p}"));
+        }
+        let body = match body {
+            Some(b) => {
+                req = req.header("content-type", "application/json");
+                HttpBody::from(b.to_string())
+            }
+            None => HttpBody::empty(),
+        };
+        let mut req = req.body(body).unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((ip, 50000))));
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.call_from([10, 0, 0, 2], method, path, Some(PASS), body)
+            .await
+    }
+
+    async fn scan(&self, body: Value) -> Value {
+        let (s, v) = self.call("POST", "/api/scan", Some(body)).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+        for _ in 0..500 {
+            let (_, st) = self.call("GET", "/api/status", None).await;
+            if st["scanning"] == false {
+                return st;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("scan did not finish");
+    }
+
+    fn read_i32(&self, addr: u64) -> i32 {
+        let mut b = [0u8; 4];
+        self.mem.read_at(addr, &mut b);
+        i32::from_le_bytes(b)
+    }
+}
+
+#[tokio::test]
+async fn auth_is_required() {
+    let t = setup();
+    let (s, v) = t
+        .call_from([10, 0, 0, 3], "GET", "/api/status", None, None)
+        .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert!(v["error"].is_string());
+    let (s, _) = t
+        .call_from([10, 0, 0, 3], "GET", "/api/status", Some("nope"), None)
+        .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, v) = t.call("GET", "/api/status", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["process"], Value::Null);
+}
+
+#[tokio::test]
+async fn lockout_after_ten_wrong_passwords() {
+    let t = setup();
+    let ip = [10, 0, 0, 9];
+    for _ in 0..10 {
+        let (s, _) = t
+            .call_from(ip, "GET", "/api/status", Some("bad"), None)
+            .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    let (s, _) = t
+        .call_from(ip, "GET", "/api/status", Some(PASS), None)
+        .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    // Other clients are unaffected.
+    let (s, _) = t.call("GET", "/api/status", None).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn cors_preflight_and_security_headers() {
+    let t = setup();
+    let req = Request::builder()
+        .method("OPTIONS")
+        .uri("/api/status")
+        .header("origin", "http://192.168.1.5:5173")
+        .header("access-control-request-method", "GET")
+        .header("access-control-request-headers", "authorization")
+        .header("access-control-request-private-network", "true")
+        .body(HttpBody::empty())
+        .unwrap();
+    let res = t.router.clone().oneshot(req).await.unwrap();
+    assert!(res.status().is_success());
+    let h = res.headers();
+    assert_eq!(h["access-control-allow-origin"], "*");
+    assert_eq!(h["access-control-allow-private-network"], "true");
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    assert_eq!(h["referrer-policy"], "no-referrer");
+}
+
+#[tokio::test]
+async fn bad_input() {
+    let t = setup();
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/scan",
+            Some(json!({"type": "int32", "op": "eq", "value": "1"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("attach"));
+
+    let (s, _) = t.call("POST", "/api/attach", Some(json!({"pid": 7}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, v) = t
+        .call("POST", "/api/attach", Some(json!({"pid": "x"})))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].is_string());
+    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
+        .await;
+
+    for body in [
+        json!({"type": "int32", "op": "eq", "value": "1.5"}),
+        json!({"type": "uint8", "op": "eq", "value": "300"}),
+        json!({"type": "int32", "op": "changed"}),
+        json!({"type": "int33", "op": "eq", "value": "1"}),
+    ] {
+        let (s, v) = t.call("POST", "/api/scan", Some(body.clone())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body} -> {v}");
+        assert!(v["error"].is_string());
+    }
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/write",
+            Some(json!({"address": "nothex", "type": "int32", "value": "1"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = t
+        .call("PATCH", "/api/watch/99", Some(json!({"frozen": true})))
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn scan_lifecycle_write_and_freeze() {
+    let t = setup();
+    let (s, v) = t
+        .call("POST", "/api/attach", Some(json!({"pid": 42})))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["name"], "Game.exe");
+
+    let st = t
+        .scan(json!({"type": "int32", "op": "eq", "value": "123456"}))
+        .await;
+    assert_eq!(st["count"], 1);
+    assert_eq!(st["scans"], 1);
+    assert_eq!(st["type"], "int32");
+    assert_eq!(st["process"]["alive"], true);
+
+    let (_, page) = t.call("GET", "/api/results", None).await;
+    assert_eq!(page["total"], 1);
+    let addr = format!("0x{:x}", BASE + 0x40);
+    assert_eq!(page["items"][0]["address"], addr.as_str());
+    assert_eq!(page["items"][0]["value"], "123456");
+
+    t.mem
+        .write_at(BASE + 0x40, &123457i32.to_le_bytes())
+        .unwrap();
+    let st = t
+        .scan(json!({"type": "int32", "op": "increased_by", "value": "1"}))
+        .await;
+    assert_eq!(st["count"], 1);
+    let (_, page) = t.call("GET", "/api/results?offset=0&limit=5", None).await;
+    assert_eq!(page["items"][0]["previous"], "123457");
+
+    // Type is fixed after the first scan; `any` only as a first scan.
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/scan",
+            Some(json!({"type": "int16", "op": "eq", "value": "1"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/scan",
+            Some(json!({"type": "int32", "op": "any"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/write",
+            Some(json!({"address": addr, "type": "int32", "value": "999"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(t.read_i32(BASE + 0x40), 999);
+    let (_, v) = t
+        .call("POST", "/api/write-all", Some(json!({"value": "1000"})))
+        .await;
+    assert_eq!(v["written"], 1);
+    assert_eq!(t.read_i32(BASE + 0x40), 1000);
+
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/watch",
+            Some(json!({"address": addr, "type": "int32", "label": "gold"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let id = v["id"].as_u64().unwrap();
+    let (s, _) = t
+        .call(
+            "PATCH",
+            &format!("/api/watch/{id}"),
+            Some(json!({"frozen": true, "value": "4242"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    t.mem.write_at(BASE + 0x40, &1i32.to_le_bytes()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(t.read_i32(BASE + 0x40), 4242);
+    let (_, list) = t.call("GET", "/api/watch", None).await;
+    assert_eq!(list[0]["frozen"], true);
+    assert_eq!(list[0]["value"], "4242");
+    assert_eq!(list[0]["label"], "gold");
+
+    t.call(
+        "PATCH",
+        &format!("/api/watch/{id}"),
+        Some(json!({"frozen": false})),
+    )
+    .await;
+    t.mem.write_at(BASE + 0x40, &1i32.to_le_bytes()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(t.read_i32(BASE + 0x40), 1);
+    let (s, _) = t.call("DELETE", &format!("/api/watch/{id}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    let (s, _) = t.call("POST", "/api/reset", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, st) = t.call("GET", "/api/status", None).await;
+    assert_eq!(st["type"], Value::Null);
+    let st = t
+        .scan(json!({"type": "float32", "op": "eq", "value": "87.5"}))
+        .await;
+    assert_eq!(st["count"], 1);
+}
+
+#[tokio::test]
+async fn conflicts_while_scanning_and_stop() {
+    let t = setup();
+    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
+        .await;
+    t.mem.set_read_delay(Duration::from_millis(400));
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/scan",
+            Some(json!({"type": "int32", "op": "any"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    for (m, p, b) in [
+        (
+            "POST",
+            "/api/scan",
+            Some(json!({"type": "int32", "op": "eq", "value": "1"})),
+        ),
+        ("POST", "/api/attach", Some(json!({"pid": 42}))),
+        ("POST", "/api/reset", None),
+        ("GET", "/api/results", None),
+        ("POST", "/api/write-all", Some(json!({"value": "1"}))),
+    ] {
+        let (s, _) = t.call(m, p, b).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{m} {p}");
+    }
+    let (_, st) = t.call("GET", "/api/status", None).await;
+    assert_eq!(st["scanning"], true);
+    let (s, _) = t.call("POST", "/api/stop", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    t.mem.set_read_delay(Duration::ZERO);
+    for _ in 0..200 {
+        let (_, st) = t.call("GET", "/api/status", None).await;
+        if st["scanning"] == false {
+            assert_eq!(st["error"], "stopped");
+            assert_eq!(st["type"], Value::Null);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let st = t.scan(json!({"type": "int32", "op": "any"})).await;
+    assert_eq!(st["error"], Value::Null);
+    assert_eq!(st["count"], (1 << 16) / 4);
+}
