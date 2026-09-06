@@ -1,11 +1,188 @@
-import { PanelSection, PanelSectionRow, staticClasses } from "@decky/ui";
-import { definePlugin } from "@decky/api";
+import {
+  ButtonItem,
+  DropdownItem,
+  Field,
+  PanelSection,
+  PanelSectionRow,
+  SliderField,
+  TextField,
+  ToggleField,
+  staticClasses,
+} from "@decky/ui";
+import { callable, definePlugin, toaster } from "@decky/api";
+import { useEffect, useState } from "react";
+
+interface Settings {
+  enabled: boolean;
+  port: number;
+  listen: string;
+  password: string;
+  all_users: boolean;
+  workers: number | null;
+  running: boolean;
+  ips: string[];
+  cpus: number;
+}
+
+const getSettings = callable<[], Settings>("get_settings");
+const setEnabled = callable<[boolean], Settings>("set_enabled");
+const setPort = callable<[number], Settings>("set_port");
+const setListen = callable<[string], Settings>("set_listen");
+const setPassword = callable<[string], Settings>("set_password");
+const generatePassword = callable<[], Settings>("generate_password");
+const setAllUsers = callable<[boolean], Settings>("set_all_users");
+const setWorkers = callable<[number | null], Settings>("set_workers");
+
+function errorText(e: unknown): string {
+  const m = e instanceof Error ? e.message : String(e);
+  return m.split("\n").pop() || m;
+}
 
 function Content() {
+  const [s, setS] = useState<Settings | null>(null);
+  const [reveal, setReveal] = useState(false);
+  const [portText, setPortText] = useState("");
+  const [pwText, setPwText] = useState("");
+
+  const apply = async (p: Promise<Settings>) => {
+    try {
+      setS(await p);
+    } catch (e) {
+      toaster.toast({ title: "dowser", body: errorText(e) });
+      try {
+        setS(await getSettings());
+      } catch {
+        /* backend unavailable */
+      }
+    }
+  };
+
+  useEffect(() => {
+    let alive = true;
+    const load = () =>
+      getSettings()
+        .then((r) => alive && setS(r))
+        .catch(() => {});
+    load();
+    // Picks up the daemon dying on its own.
+    const t = setInterval(load, 3000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (s) setPortText(String(s.port));
+  }, [s?.port]);
+
+  if (!s) {
+    return (
+      <PanelSection title="Remote UI">
+        <PanelSectionRow>Loading...</PanelSectionRow>
+      </PanelSection>
+    );
+  }
+
+  const listenOptions = [
+    { data: "all", label: "All interfaces" },
+    { data: "localhost", label: "Localhost only" },
+    ...s.ips.map((ip) => ({ data: ip, label: ip })),
+  ];
+  const urlIps = s.listen === "localhost" ? ["127.0.0.1"] : s.listen === "all" ? s.ips : [s.listen];
+
   return (
-    <PanelSection title="Remote UI">
-      <PanelSectionRow>Settings arrive in milestone 5.</PanelSectionRow>
-    </PanelSection>
+    <>
+      <PanelSection title="Remote UI">
+        <PanelSectionRow>
+          <ToggleField
+            label="Enable"
+            description={s.enabled && !s.running ? "Enabled but not running, see dowserd.log" : undefined}
+            checked={s.enabled}
+            onChange={(v) => apply(setEnabled(v))}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <Field label="Status">{s.running ? "Running" : "Stopped"}</Field>
+        </PanelSectionRow>
+        {s.running &&
+          urlIps.map((ip) => (
+            <PanelSectionRow key={ip}>
+              <Field label="Address">{`http://${ip}:${s.port}`}</Field>
+            </PanelSectionRow>
+          ))}
+        <PanelSectionRow>
+          <Field label="Password">{reveal ? s.password : "••••••••••••"}</Field>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={() => setReveal(!reveal)}>
+            {reveal ? "Hide password" : "Show password"}
+          </ButtonItem>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={() => apply(generatePassword())}>
+            New password
+          </ButtonItem>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          Plain HTTP: the password and memory traffic are not encrypted. Use on trusted networks only.
+        </PanelSectionRow>
+      </PanelSection>
+      <PanelSection title="Settings">
+        <PanelSectionRow>
+          <TextField
+            label="Port"
+            mustBeNumeric
+            value={portText}
+            onChange={(e) => setPortText(e.target.value)}
+            onBlur={() => {
+              const n = Number(portText);
+              if (n !== s.port) apply(setPort(n));
+            }}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <DropdownItem
+            label="Listen on"
+            rgOptions={listenOptions}
+            selectedOption={s.listen}
+            onChange={(o) => apply(setListen(o.data))}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <TextField
+            label="Custom password (12+ characters)"
+            bIsPassword
+            value={pwText}
+            onChange={(e) => setPwText(e.target.value)}
+            onBlur={() => {
+              if (pwText) apply(setPassword(pwText)).then(() => setPwText(""));
+            }}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label="All users' processes"
+            description="Off lists only the deck user's processes"
+            checked={s.all_users}
+            onChange={(v) => apply(setAllUsers(v))}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <SliderField
+            label="Scan threads"
+            description={s.workers === null ? `Auto (${s.cpus})` : undefined}
+            value={s.workers ?? s.cpus}
+            min={1}
+            max={s.cpus}
+            step={1}
+            showValue
+            notchTicksVisible
+            onChange={(v) => apply(setWorkers(v >= s.cpus ? null : v))}
+          />
+        </PanelSectionRow>
+      </PanelSection>
+    </>
   );
 }
 
