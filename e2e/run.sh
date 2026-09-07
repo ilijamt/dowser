@@ -1,0 +1,215 @@
+#!/bin/sh
+# End-to-end test: drives dowserd's HTTP API against a live target process.
+# Needs curl and jq. Binaries come from PATH or DOWSERD / TARGET env vars.
+set -eu
+
+DOWSERD=${DOWSERD:-dowserd}
+TARGET=${TARGET:-target}
+PW=e2e-secret-pass
+BASE=http://127.0.0.1:8787
+TMP=$(mktemp -d)
+DPID=
+TPID=
+
+cleanup() {
+    [ -n "$DPID" ] && kill "$DPID" 2>/dev/null || true
+    [ -n "$TPID" ] && kill "$TPID" 2>/dev/null || true
+    rm -rf "$TMP"
+}
+trap cleanup EXIT INT TERM
+
+pass() { printf 'PASS  %s\n' "$1"; }
+fail() {
+    printf 'FAIL  %s\n' "$1"
+    [ -f "$TMP/body" ] && { printf '      last response: '; cat "$TMP/body"; echo; }
+    [ -f "$TMP/dowserd.log" ] && { echo '--- dowserd log ---'; tail -n 20 "$TMP/dowserd.log"; }
+    exit 1
+}
+# check <description> <expected> <actual>
+check() {
+    if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 (expected '$2', got '$3')"; fi
+}
+
+# api <METHOD> <path> [json]: sets $CODE, body in $TMP/body
+api() {
+    if [ $# -ge 3 ]; then
+        CODE=$(curl -s -o "$TMP/body" -w '%{http_code}' -X "$1" "$BASE$2" \
+            -H "Authorization: Bearer $PW" -H 'Content-Type: application/json' -d "$3")
+    else
+        CODE=$(curl -s -o "$TMP/body" -w '%{http_code}' -X "$1" "$BASE$2" \
+            -H "Authorization: Bearer $PW")
+    fi
+}
+body() { jq -r "$1" "$TMP/body"; }
+
+# scan <json>: start a scan and wait until it finishes
+scan() {
+    api POST /api/scan "$1"
+    check "POST /api/scan $1 -> 202" 202 "$CODE"
+    i=0
+    while :; do
+        api GET /api/status
+        [ "$(body .scanning)" = false ] && break
+        i=$((i + 1))
+        [ $i -le 600 ] || fail "scan did not finish within 60s"
+        sleep 0.1
+    done
+    err=$(body '.error // ""')
+    [ -z "$err" ] || fail "scan reported error: $err"
+}
+count() { api GET /api/status; body .count; }
+
+# Commands go to the target through a FIFO; replies are lines in its log.
+tsend() { echo "$1" >&3; }
+tprint() {
+    n=$(wc -l <"$TMP/target.log")
+    tsend print
+    i=0
+    while [ "$(wc -l <"$TMP/target.log")" -le "$n" ]; do
+        i=$((i + 1))
+        [ $i -le 50 ] || fail "target did not answer print"
+        sleep 0.1
+    done
+    tail -n 1 "$TMP/target.log"
+}
+tfield() { tprint | tr ' ' '\n' | sed -n "s/^$1=//p"; }
+
+# --- start target and daemon ---
+mkfifo "$TMP/cmd"
+"$TARGET" <"$TMP/cmd" >"$TMP/target.log" &
+TPID=$!
+exec 3>"$TMP/cmd"
+i=0
+until grep -q '^ready$' "$TMP/target.log"; do
+    i=$((i + 1))
+    [ $i -le 50 ] || fail "target did not start"
+    sleep 0.1
+done
+TARGET_PID=$(sed -n 's/^pid=//p' "$TMP/target.log")
+pass "target started (pid $TARGET_PID)"
+
+DOWSER_PASSWORD=$PW "$DOWSERD" --listen 127.0.0.1:8787 --uid=-1 --web /nonexistent \
+    >"$TMP/dowserd.log" 2>&1 &
+DPID=$!
+i=0
+until curl -s -o /dev/null -H "Authorization: Bearer $PW" "$BASE/api/status"; do
+    i=$((i + 1))
+    [ $i -le 100 ] || fail "dowserd did not come up"
+    kill -0 "$DPID" 2>/dev/null || fail "dowserd exited"
+    sleep 0.1
+done
+pass "dowserd up"
+
+# --- auth ---
+CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/status")
+check "no password -> 401" 401 "$CODE"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer wrong' "$BASE/api/status")
+check "wrong password -> 401" 401 "$CODE"
+
+# --- processes and attach ---
+api GET /api/processes
+check "GET /api/processes -> 200" 200 "$CODE"
+found=$(jq -r --argjson p "$TARGET_PID" '[.[] | select(.pid == $p)] | length' "$TMP/body")
+check "target listed by pid" 1 "$found"
+name=$(jq -r --argjson p "$TARGET_PID" '.[] | select(.pid == $p) | .name' "$TMP/body")
+check "target short name" target "$name"
+
+api POST /api/attach "{\"pid\":$TARGET_PID}"
+check "attach -> 200" 200 "$CODE"
+
+# --- int32: first scan, narrow to one match ---
+expected=123456
+scan '{"type":"int32","op":"eq","value":"123456","aligned":true}'
+n=$(count)
+[ "$n" -ge 1 ] || fail "first scan found no matches"
+pass "first scan int32=123456 ($n matches)"
+
+tries=0
+while :; do
+    expected=$((expected + 1))
+    tsend inc
+    sleep 0.1
+    scan "{\"type\":\"int32\",\"op\":\"eq\",\"value\":\"$expected\",\"aligned\":true}"
+    n=$(count)
+    [ "$n" -eq 1 ] && break
+    tries=$((tries + 1))
+    [ $tries -lt 5 ] || fail "could not narrow int32 to one match (still $n)"
+done
+check "int32 narrowed to exactly 1 match" 1 "$n"
+
+api GET '/api/results?offset=0&limit=100'
+check "GET /api/results -> 200" 200 "$CODE"
+check "results total" 1 "$(body .total)"
+check "results current value" "$expected" "$(body '.items[0].value')"
+INT_ADDR=$(body '.items[0].address')
+
+api POST /api/write "{\"address\":\"$INT_ADDR\",\"type\":\"int32\",\"value\":\"999\"}"
+check "write 999 -> 2xx" 2 "$(echo "$CODE" | cut -c1)"
+check "target counter=999" 999 "$(tfield counter)"
+
+# --- float32 ---
+api POST /api/reset
+check "reset -> 2xx" 2 "$(echo "$CODE" | cut -c1)"
+scan '{"type":"float32","op":"eq","value":"87.5","aligned":true}'
+n=$(count)
+[ "$n" -ge 1 ] || fail "float scan found no matches"
+pass "first scan float32=87.5 ($n matches)"
+
+api GET '/api/results?offset=0&limit=1000'
+if [ "$n" -eq 1 ]; then
+    FLOAT_ADDR=$(body '.items[0].address')
+else
+    # The target cannot change its float, so probe each candidate instead.
+    FLOAT_ADDR=
+    for a in $(body '.items[].address'); do
+        api POST /api/write "{\"address\":\"$a\",\"type\":\"float32\",\"value\":\"11.25\"}"
+        if [ "$(tfield health)" = 11.25 ]; then FLOAT_ADDR=$a; break; fi
+    done
+    [ -n "$FLOAT_ADDR" ] || fail "no float candidate is the target's health"
+fi
+pass "float address found ($FLOAT_ADDR)"
+api POST /api/write "{\"address\":\"$FLOAT_ADDR\",\"type\":\"float32\",\"value\":\"50.25\"}"
+check "write 50.25 -> 2xx" 2 "$(echo "$CODE" | cut -c1)"
+check "target health=50.25" 50.25 "$(tfield health)"
+
+# --- freeze ---
+api POST /api/watch "{\"address\":\"$INT_ADDR\",\"type\":\"int32\",\"label\":\"counter\"}"
+check "add watch -> 2xx" 2 "$(echo "$CODE" | cut -c1)"
+api GET /api/watch
+WID=$(jq -r --arg a "$INT_ADDR" '[.[] | select((.address | ascii_downcase) == ($a | ascii_downcase))][0].id' "$TMP/body")
+[ -n "$WID" ] && [ "$WID" != null ] || fail "watch entry not listed"
+pass "watch entry $WID listed"
+
+api PATCH "/api/watch/$WID" '{"frozen":true,"value":"4242"}'
+check "freeze -> 2xx" 2 "$(echo "$CODE" | cut -c1)"
+for _ in 1 2 3; do
+    tsend inc
+    sleep 0.3
+done
+check "frozen counter=4242" 4242 "$(tfield counter)"
+
+api PATCH "/api/watch/$WID" '{"frozen":false}'
+check "unfreeze -> 2xx" 2 "$(echo "$CODE" | cut -c1)"
+sleep 0.3
+tsend inc
+sleep 0.2
+check "counter moves after unfreeze" 4243 "$(tfield counter)"
+api DELETE "/api/watch/$WID"
+check "remove watch -> 2xx" 2 "$(echo "$CODE" | cut -c1)"
+
+# --- unknown-value flow ---
+api POST /api/reset
+check "reset -> 2xx" 2 "$(echo "$CODE" | cut -c1)"
+scan '{"type":"int32","op":"any","aligned":true}'
+pass "any scan (snapshot)"
+tsend inc
+sleep 0.1
+scan '{"type":"int32","op":"increased","aligned":true}'
+n=$(count)
+[ "$n" -ge 1 ] || fail "increased found no matches"
+pass "increased ($n matches)"
+scan '{"type":"int32","op":"unchanged","aligned":true}'
+pass "unchanged ($(count) matches)"
+
+echo
+echo "ALL PASSED"

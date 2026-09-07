@@ -35,9 +35,10 @@ const summary = computed(() => {
   const s = st.value
   if (!s) return ''
   if (s.scanning) return `Scanning… ${pct.value}%`
-  const t = s.durationMs ? ` in ${(s.durationMs / 1000).toFixed(2)} s` : ''
   if (s.type === null) return 'No scan yet.'
-  return `${s.count.toLocaleString()} matches${t}`
+  const ms = s.durationMs
+  const t = ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`
+  return `${s.count.toLocaleString()} ${s.count === 1 ? 'match' : 'matches'} in ${t}`
 })
 
 const addr = (v: string) => (v.trim() ? wireValue(v, 'uint64', true) : '')

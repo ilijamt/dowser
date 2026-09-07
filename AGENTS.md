@@ -52,6 +52,9 @@ Never run `git commit` or `git push` unless the user asks.
 | `make lint` | fmt check, then clippy with every feature combination |
 | `make test` | type check web and plugin, Rust tests with and without default features, plugin tests |
 | `make test-linux` | Rust tests in Docker, for the `/proc` code |
+| `make e2e` | end-to-end test against a real process in Docker |
+| `make dev` | daemon, UI and a test target in Docker at `localhost:8787` |
+| `make plugin` | static musl daemon, UI and plugin, zipped into `build/dowser.zip` |
 
 ## Commits
 
@@ -62,6 +65,9 @@ change spans several.
 
 ## Gotchas
 
+- Docker on Apple Silicon emulates amd64, which changes `/proc/<pid>/maps` and makes debug
+  registers unreliable. Run e2e natively. Proton, Wine and real games can only be checked on a
+  Deck. Say so instead of claiming they work.
 - pnpm enforces a minimum release age. Widen a version range instead of adding an exclusion.
 
 ## Docs
@@ -69,6 +75,7 @@ change spans several.
 | Task touches | Doc |
 | --- | --- |
 | building, trying it without a Deck, feature status | `README.md` |
+| end-to-end tests and checks on the Deck | `e2e/README.md` |
 | scans, types, results, saved results files | `docs/dev/scanner.md` |
 
 ## Changing this file

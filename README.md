@@ -23,6 +23,16 @@ You need Rust (the version is pinned in `rust-toolchain.toml`), Node with pnpm, 
 | `make test` | Rust tests, TypeScript checks, plugin unit tests |
 | `make lint` | `cargo fmt --check`, `clippy -D warnings`, TypeScript checks |
 | `make test-linux` | the `/proc` tests, in Docker |
+| `make e2e` | end-to-end test against a real process in Docker |
+| `make dev` | daemon + UI + a test target in Docker on http://localhost:8787 |
+| `make plugin` | Decky plugin zip in `build/dowser.zip` |
+
+## Try it without a Deck
+
+`make dev`, then open http://localhost:8787 with the password `dev-password-123` and
+attach to `target`. It holds an int32 counter (123456) and a float32 (87.5). Change the
+counter from another terminal with `docker exec dowser-dev sh -c 'echo inc > /tmp/ctl'`;
+`echo print > /tmp/ctl` and `docker logs --tail 1 dowser-dev` show its values.
 
 ## Docs
 
