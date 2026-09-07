@@ -1,0 +1,6 @@
+target/
+node_modules/
+dist/
+plugin/bin
+plugin/dist
+.git

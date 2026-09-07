@@ -7,5 +7,7 @@ node_modules/
 *.zip
 .DS_Store
 .claude/worktrees/
+.playwright-mcp/
+/build/
 __pycache__/
 *.pyc
