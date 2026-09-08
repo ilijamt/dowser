@@ -46,3 +46,19 @@ export function wireValue(v: string, type: ValueType | null | undefined, hex: bo
   if (!hex || !isInt(type) || /^[-+]?0x/i.test(t)) return t
   return '0x' + t
 }
+
+/** Cheat Engine's names for the common types; the rest are grouped as variants. */
+export const TYPE_LABELS: Record<ValueType, string> = {
+  uint8: 'Byte',
+  int16: '2 Bytes',
+  int32: '4 Bytes',
+  int64: '8 Bytes',
+  float32: 'Float',
+  float64: 'Double',
+  int8: 'Byte (signed)',
+  uint16: '2 Bytes (unsigned)',
+  uint32: '4 Bytes (unsigned)',
+  uint64: '8 Bytes (unsigned)',
+}
+export const MAIN_TYPES: ValueType[] = ['uint8', 'int16', 'int32', 'int64', 'float32', 'float64']
+export const VARIANT_TYPES: ValueType[] = ['int8', 'uint16', 'uint32', 'uint64']

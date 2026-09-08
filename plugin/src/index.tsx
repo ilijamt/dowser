@@ -17,6 +17,7 @@ interface Settings {
   port: number;
   listen: string;
   password: string;
+  require_password: boolean;
   all_users: boolean;
   workers: number | null;
   running: boolean;
@@ -31,6 +32,7 @@ const setListen = callable<[string], Settings>("set_listen");
 const setPassword = callable<[string], Settings>("set_password");
 const generatePassword = callable<[], Settings>("generate_password");
 const setAllUsers = callable<[boolean], Settings>("set_all_users");
+const setRequirePassword = callable<[boolean], Settings>("set_require_password");
 const setWorkers = callable<[number | null], Settings>("set_workers");
 
 function errorText(e: unknown): string {
@@ -112,18 +114,34 @@ function Content() {
             </PanelSectionRow>
           ))}
         <PanelSectionRow>
-          <Field label="Password">{reveal ? s.password : "••••••••••••"}</Field>
+          <ToggleField
+            label="Require password"
+            description={
+              s.require_password
+                ? undefined
+                : "Off: anyone on your network can read and change game memory"
+            }
+            checked={s.require_password}
+            onChange={(v) => apply(setRequirePassword(v))}
+          />
         </PanelSectionRow>
-        <PanelSectionRow>
-          <ButtonItem layout="below" onClick={() => setReveal(!reveal)}>
-            {reveal ? "Hide password" : "Show password"}
-          </ButtonItem>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ButtonItem layout="below" onClick={() => apply(generatePassword())}>
-            New password
-          </ButtonItem>
-        </PanelSectionRow>
+        {s.require_password && (
+          <>
+            <PanelSectionRow>
+              <Field label="Password">{reveal ? s.password : "••••••••••••"}</Field>
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem layout="below" onClick={() => setReveal(!reveal)}>
+                {reveal ? "Hide password" : "Show password"}
+              </ButtonItem>
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem layout="below" onClick={() => apply(generatePassword())}>
+                New password
+              </ButtonItem>
+            </PanelSectionRow>
+          </>
+        )}
         <PanelSectionRow>
           Plain HTTP: the password and memory traffic are not encrypted. Use on trusted networks only.
         </PanelSectionRow>
@@ -149,6 +167,7 @@ function Content() {
             onChange={(o) => apply(setListen(o.data))}
           />
         </PanelSectionRow>
+        {s.require_password && (
         <PanelSectionRow>
           <TextField
             label="Custom password (12+ characters)"
@@ -160,6 +179,7 @@ function Content() {
             }}
           />
         </PanelSectionRow>
+        )}
         <PanelSectionRow>
           <ToggleField
             label="All users' processes"

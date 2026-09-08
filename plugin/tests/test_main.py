@@ -106,6 +106,17 @@ class PluginTest(unittest.TestCase):
         self.assertNotIn("--uid", argv)
         self.assertNotIn("--workers", argv)
 
+    def test_no_password_mode(self):
+        run(self.p.set_require_password(False))
+        run(self.p.set_enabled(True))
+        argv, env, _ = self.spawned[-1]
+        self.assertIn("--no-auth", argv)
+        self.assertNotIn("DOWSER_PASSWORD", env)
+        run(self.p.set_require_password(True))
+        argv, env, _ = self.spawned[-1]
+        self.assertNotIn("--no-auth", argv)
+        self.assertEqual(env["DOWSER_PASSWORD"], self.p.settings["password"])
+
     def test_listen_mapping_and_flags(self):
         run(self.p.set_listen("localhost"))
         self.assertIn("127.0.0.1:8787", self.p._argv())

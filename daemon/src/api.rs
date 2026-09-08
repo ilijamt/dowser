@@ -60,7 +60,8 @@ type ApiResult<T> = Result<T, ApiError>;
 #[derive(Clone)]
 struct App {
     engine: Arc<Engine>,
-    password: Arc<str>,
+    /// None: open mode, no password (switched off in the Decky panel).
+    password: Option<Arc<str>>,
     /// Wrong-password count per client; an entry expires 5 minutes after the last failure.
     failures: moka::sync::Cache<IpAddr, u32>,
 }
@@ -89,13 +90,16 @@ async fn auth(
         )
         .into_response();
     }
+    let Some(password) = &app.password else {
+        return next.run(req).await;
+    };
     let given = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
-    if bool::from(given.as_bytes().ct_eq(app.password.as_bytes())) {
+    if bool::from(given.as_bytes().ct_eq(password.as_bytes())) {
         return next.run(req).await;
     }
     if !given.is_empty() {
@@ -232,6 +236,56 @@ async fn watch_delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Whether `host` (from a Host header, port stripped) names this machine on the LAN rather
+/// than a public domain: an IP address, `localhost`, a bare hostname, or `*.local`.
+fn local_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h.parse::<IpAddr>().is_ok()
+        || (h.starts_with('[') && h.ends_with(']'))
+        || h == "localhost"
+        || !h.contains('.')
+        || h.ends_with(".local")
+}
+
+fn strip_port(authority: &str) -> &str {
+    match authority.rfind(':') {
+        // `[v6]:port`, or `host:port` when there is exactly one colon.
+        Some(i) if authority.starts_with('[') || authority.matches(':').count() == 1 => {
+            &authority[..i]
+        }
+        _ => authority,
+    }
+}
+
+/// Open mode has no password, so it only answers same-origin requests for a local host
+/// name: other web pages cannot drive it through the user's browser, either cross-origin
+/// or through a public domain rebound to the Deck's address.
+async fn same_site_only(req: Request, next: Next) -> Response {
+    let headers = req.headers();
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if host.is_empty() || !local_host(strip_port(host)) {
+        return ApiError(
+            StatusCode::FORBIDDEN,
+            "without a password, dowser only answers to an IP address or a local hostname".into(),
+        )
+        .into_response();
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let origin_host = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+        if origin_host != host {
+            return ApiError(
+                StatusCode::FORBIDDEN,
+                "without a password, dowser only answers its own UI".into(),
+            )
+            .into_response();
+        }
+    }
+    next.run(req).await
+}
+
 /// Hashed `assets/*` never change; `index.html` must be revalidated.
 async fn cache_headers(req: Request, next: Next) -> Response {
     let immutable = req.uri().path().starts_with("/assets/");
@@ -246,10 +300,11 @@ async fn cache_headers(req: Request, next: Next) -> Response {
     res
 }
 
-pub fn router(engine: Arc<Engine>, password: &str, web: Option<&Path>) -> Router {
+/// `password`: None serves the API without one (open mode).
+pub fn router(engine: Arc<Engine>, password: Option<&str>, web: Option<&Path>) -> Router {
     let app = App {
         engine,
-        password: password.into(),
+        password: password.map(Into::into),
         failures: moka::sync::Cache::builder()
             .max_capacity(10_000)
             .time_to_live(LOCKOUT)
@@ -275,10 +330,14 @@ pub fn router(engine: Arc<Engine>, password: &str, web: Option<&Path>) -> Router
         .route("/write", post(write))
         .route("/write-all", post(write_all))
         .route("/watch", get(watch_list).post(watch_add))
-        .route("/watch/{id}", patch(watch_patch).delete(watch_delete))
-        .route_layer(middleware::from_fn_with_state(app.clone(), auth))
-        .layer(cors)
-        .with_state(app);
+        .route("/watch/{id}", patch(watch_patch).delete(watch_delete));
+    let api = if app.password.is_some() {
+        api.route_layer(middleware::from_fn_with_state(app.clone(), auth))
+            .layer(cors)
+    } else {
+        api.route_layer(middleware::from_fn(same_site_only))
+    }
+    .with_state(app);
 
     let mut router = Router::new().nest("/api", api);
     if let Some(dir) = web {

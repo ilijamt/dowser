@@ -28,6 +28,8 @@ plugin (`plugin/`) starts and stops it. Users drive it from a browser on another
 ### Security
 
 - The password never appears in argv, logs or a GET response. Memory contents are never logged.
+- Every route that touches memory needs the password. Open mode keeps its `Origin` and `Host`
+  checks.
 - The UI renders API strings as text, never as HTML.
 
 ## When the work is done

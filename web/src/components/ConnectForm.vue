@@ -38,7 +38,8 @@ const s = useSessionStore()
 
     <div class="field">
       <label for="password">Password</label>
-      <input id="password" v-model="s.password" type="password" required autocomplete="current-password" />
+      <input id="password" v-model="s.password" type="password" autocomplete="current-password" aria-describedby="password-hint" />
+      <small id="password-hint" class="muted">Leave empty if the password is switched off on the Deck.</small>
     </div>
 
     <button type="submit" class="primary" :disabled="s.busy">{{ s.busy ? 'Connecting…' : 'Connect' }}</button>

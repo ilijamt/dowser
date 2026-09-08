@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { VALUE_TYPES, type Op, type ValueType } from '../api'
-import { isInt, needsValue, opsFor, showValue, wireValue } from '../format'
+import type { Op, ValueType } from '../api'
+import { MAIN_TYPES, TYPE_LABELS, VARIANT_TYPES, isInt, needsValue, opsFor, showValue, wireValue } from '../format'
 import { PAGE, useScanStore } from '../stores/scan'
 import { useWatchStore } from '../stores/watch'
 
@@ -76,7 +76,10 @@ async function writeRow(address: string) {
       <label>
         Value type
         <select v-model="pickedType" :disabled="!firstScan">
-          <option v-for="t in VALUE_TYPES" :key="t" :value="t">{{ t }}</option>
+          <option v-for="t in MAIN_TYPES" :key="t" :value="t">{{ TYPE_LABELS[t] }}</option>
+          <optgroup label="Unsigned / signed variants">
+            <option v-for="t in VARIANT_TYPES" :key="t" :value="t">{{ TYPE_LABELS[t] }}</option>
+          </optgroup>
         </select>
       </label>
       <label>

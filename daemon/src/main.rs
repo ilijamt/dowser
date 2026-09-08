@@ -29,6 +29,11 @@ struct Args {
     #[arg(long)]
     workers: Option<usize>,
 
+    /// Serve the API without a password. Then it only answers same-origin requests to an
+    /// IP address or local hostname.
+    #[arg(long)]
+    no_auth: bool,
+
     /// Memory (MB) a first scan leaves free for the game.
     #[arg(long, default_value_t = 1024)]
     reserve_mb: u64,
@@ -48,10 +53,11 @@ async fn main() -> ExitCode {
     let args = Args::parse();
 
     let password = std::env::var("DOWSER_PASSWORD").unwrap_or_default();
-    if password.is_empty() {
-        eprintln!("dowserd: DOWSER_PASSWORD is not set");
+    if password.is_empty() && !args.no_auth {
+        eprintln!("dowserd: DOWSER_PASSWORD is not set (or pass --no-auth)");
         return ExitCode::from(2);
     }
+    let password = (!args.no_auth).then_some(password.as_str());
 
     let web = args.web.unwrap_or_else(|| {
         let exe = std::env::current_exe().unwrap_or_default();
@@ -70,7 +76,7 @@ async fn main() -> ExitCode {
 
     let engine = Engine::new(Arc::new(LinuxHost { uid }), workers, args.reserve_mb << 20);
     engine.start_freezer();
-    let router = api::router(engine, &password, web.as_deref());
+    let router = api::router(engine, password, web.as_deref());
 
     let listener = match tokio::net::TcpListener::bind(args.listen).await {
         Ok(l) => l,
@@ -80,10 +86,11 @@ async fn main() -> ExitCode {
         }
     };
     eprintln!(
-        "dowserd {} listening on {} (uid {}, {workers} scan threads)",
+        "dowserd {} listening on {} (uid {}, {workers} scan threads{})",
         env!("CARGO_PKG_VERSION"),
         args.listen,
         uid.map_or("all".into(), |u| u.to_string()),
+        if args.no_auth { ", NO PASSWORD" } else { "" },
     );
     if let Err(e) = api::serve(listener, router).await {
         eprintln!("dowserd: {e}");
