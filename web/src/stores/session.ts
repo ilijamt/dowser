@@ -14,6 +14,8 @@ export const useSessionStore = defineStore('session', () => {
   const connected = ref(false)
   const processes = ref<Proc[]>([])
   const busy = ref(false)
+  // Process picker open on request; it also shows whenever nothing is attached.
+  const picking = ref(false)
   const error = ref('')
 
   const address = computed(() => `${host.value}:${port.value}`)
@@ -36,7 +38,7 @@ export const useSessionStore = defineStore('session', () => {
     error.value = e instanceof Error ? e.message : String(e)
   }
 
-  async function connect() {
+  async function connect(quiet = false) {
     busy.value = true
     error.value = ''
     configure(host.value.trim(), port.value, password.value)
@@ -47,12 +49,17 @@ export const useSessionStore = defineStore('session', () => {
       await loadProcesses()
     } catch (e) {
       clearCredentials()
-      if (e instanceof ApiError && e.status === 401) error.value = 'Wrong password.'
-      else report(e)
+      if (quiet) return
+      if (e instanceof ApiError && e.status === 401) {
+        error.value = password.value ? 'Wrong password.' : 'This Deck requires a password.'
+      } else report(e)
     } finally {
       busy.value = false
     }
   }
+
+  // Served by the Deck with the password switched off: connect straight away.
+  if (served) void connect(true)
 
   async function loadProcesses() {
     try {
@@ -62,5 +69,5 @@ export const useSessionStore = defineStore('session', () => {
     }
   }
 
-  return { host, port, password, connected, processes, busy, error, address, connect, disconnect, loadProcesses, report }
+  return { host, port, password, connected, processes, busy, picking, error, address, connect, disconnect, loadProcesses, report }
 })

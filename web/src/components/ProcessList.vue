@@ -19,15 +19,17 @@ const shown = computed(() => {
 async function attach(pid: number) {
   await scan.attach(pid)
   await watch.load()
+  if (scan.status?.process?.pid === pid) s.picking = false
 }
 </script>
 
 <template>
   <section class="card processes">
     <header class="toolbar">
-      <h2>Processes</h2>
+      <h2>Pick a process</h2>
       <input v-model="filter" type="search" placeholder="Filter by name or PID" aria-label="Filter processes" />
       <button :disabled="s.busy" @click="s.loadProcesses()">Refresh</button>
+      <button v-if="scan.status?.process" @click="s.picking = false">Back to {{ scan.status.process.name }}</button>
     </header>
     <div class="scroll">
       <table>

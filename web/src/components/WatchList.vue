@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
-import { isInt, showValue, wireValue } from '../format'
+import { TYPE_LABELS, isInt, showValue, wireValue } from '../format'
 import { useScanStore } from '../stores/scan'
 import { useWatchStore } from '../stores/watch'
 import type { WatchItem } from '../api'
@@ -55,7 +55,7 @@ async function commitLabel(it: WatchItem) {
               />
             </td>
             <td class="mono">{{ it.address }}</td>
-            <td>{{ it.type }}</td>
+            <td>{{ TYPE_LABELS[it.type] }}</td>
             <td>
               <input
                 class="mono"

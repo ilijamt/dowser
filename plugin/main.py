@@ -13,6 +13,7 @@ DEFAULTS = {
     "port": 8787,
     "listen": "all",
     "password": None,
+    "require_password": True,
     "all_users": False,
     "workers": None,
 }
@@ -101,11 +102,14 @@ class Plugin:
             argv += ["--uid", "-1"]
         if s["workers"]:
             argv += ["--workers", str(s["workers"])]
+        if not s["require_password"]:
+            argv.append("--no-auth")
         return argv
 
     def _env(self) -> dict:
         env = {k: v for k, v in os.environ.items() if k not in SCRUB_ENV}
-        env["DOWSER_PASSWORD"] = self.settings["password"]
+        if self.settings["require_password"]:
+            env["DOWSER_PASSWORD"] = self.settings["password"]
         return env
 
     async def _spawn(self, argv, env, log):
@@ -210,6 +214,11 @@ class Plugin:
 
     async def generate_password(self) -> dict:
         self.settings["password"] = secrets.token_urlsafe(12)
+        await self._apply()
+        return await self.get_settings()
+
+    async def set_require_password(self, required: bool) -> dict:
+        self.settings["require_password"] = bool(required)
         await self._apply()
         return await self.get_settings()
 

@@ -36,7 +36,7 @@ fn setup() -> T {
     let engine = Engine::with_meminfo(Arc::new(host), 2, 0, || None);
     engine.start_freezer();
     T {
-        router: router(engine, PASS, None),
+        router: router(engine, Some(PASS), None),
         mem,
     }
 }
@@ -360,4 +360,71 @@ async fn conflicts_while_scanning_and_stop() {
     let st = t.scan(json!({"type": "int32", "op": "any"})).await;
     assert_eq!(st["error"], Value::Null);
     assert_eq!(st["count"], (1 << 16) / 4);
+}
+
+fn open_router() -> Router {
+    let host = FakeHost { procs: Vec::new() };
+    router(
+        Engine::with_meminfo(Arc::new(host), 1, 0, || None),
+        None,
+        None,
+    )
+}
+
+async fn open_call(headers: &[(&str, &str)], method: &str) -> axum::http::Response<HttpBody> {
+    let mut req = Request::builder().method(method).uri("/api/status");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let mut req = req.body(HttpBody::empty()).unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([10, 0, 0, 2], 50000))));
+    open_router().oneshot(req).await.unwrap()
+}
+
+#[tokio::test]
+async fn open_mode_needs_no_password_but_stays_same_site() {
+    for host in [
+        "192.168.1.20:8787",
+        "steamdeck:8787",
+        "steamdeck.local:8787",
+        "[fe80::1]:8787",
+        "localhost",
+    ] {
+        let res = open_call(&[("host", host)], "GET").await;
+        assert_eq!(res.status(), StatusCode::OK, "{host}");
+    }
+    let res = open_call(
+        &[
+            ("host", "192.168.1.20:8787"),
+            ("origin", "http://192.168.1.20:8787"),
+        ],
+        "GET",
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // A public domain rebound to the Deck, a foreign origin, or no Host at all.
+    for headers in [
+        vec![("host", "evil.example.com:8787")],
+        vec![
+            ("host", "192.168.1.20:8787"),
+            ("origin", "https://evil.example.com"),
+        ],
+        vec![],
+    ] {
+        let res = open_call(&headers, "GET").await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{headers:?}");
+    }
+    // No CORS in open mode.
+    let res = open_call(
+        &[
+            ("host", "192.168.1.20:8787"),
+            ("origin", "https://evil.example.com"),
+            ("access-control-request-method", "GET"),
+        ],
+        "OPTIONS",
+    )
+    .await;
+    assert!(res.headers().get("access-control-allow-origin").is_none());
 }
