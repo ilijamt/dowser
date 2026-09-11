@@ -9,7 +9,7 @@ use axum::extract::{ConnectInfo, FromRequest, Path as UrlPath, Query, Request, S
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
@@ -118,6 +118,11 @@ async fn processes(State(app): State<App>) -> ApiResult<impl IntoResponse> {
     Ok(Json(blocking(move || e.processes()).await?))
 }
 
+async fn modules(State(app): State<App>) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    Ok(Json(blocking(move || e.modules()).await?))
+}
+
 #[derive(Deserialize)]
 struct Attach {
     pid: i32,
@@ -141,6 +146,35 @@ async fn start_scan(
 async fn stop(State(app): State<App>) -> impl IntoResponse {
     app.engine.stop();
     StatusCode::NO_CONTENT
+}
+
+async fn undo(State(app): State<App>) -> ApiResult<impl IntoResponse> {
+    app.engine.undo()?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn detach(State(app): State<App>) -> ApiResult<impl IntoResponse> {
+    app.engine.detach()?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct Save {
+    name: String,
+}
+
+async fn save_scan(State(app): State<App>, Body(b): Body<Save>) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    blocking(move || e.save_scan(&b.name)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_saved(
+    State(app): State<App>,
+    UrlPath(name): UrlPath<String>,
+) -> ApiResult<impl IntoResponse> {
+    app.engine.delete_saved(&name)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn reset(State(app): State<App>) -> ApiResult<impl IntoResponse> {
@@ -206,6 +240,9 @@ struct WatchAdd {
     address: String,
     #[serde(rename = "type")]
     ty: ValueType,
+    /// Byte arrays and strings: bytes to show and freeze.
+    #[serde(default)]
+    length: Option<usize>,
     #[serde(default)]
     label: String,
 }
@@ -214,7 +251,7 @@ async fn watch_add(
     State(app): State<App>,
     Body(b): Body<WatchAdd>,
 ) -> ApiResult<impl IntoResponse> {
-    let id = app.engine.watch_add(&b.address, b.ty, b.label)?;
+    let id = app.engine.watch_add(&b.address, b.ty, b.length, b.label)?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
 }
 
@@ -322,10 +359,15 @@ pub fn router(engine: Arc<Engine>, password: Option<&str>, web: Option<&Path>) -
     let api = Router::new()
         .route("/status", get(status))
         .route("/processes", get(processes))
+        .route("/modules", get(modules))
         .route("/attach", post(attach))
         .route("/scan", post(start_scan))
         .route("/stop", post(stop))
         .route("/reset", post(reset))
+        .route("/undo", post(undo))
+        .route("/saved", post(save_scan))
+        .route("/saved/{name}", delete(delete_saved))
+        .route("/detach", post(detach))
         .route("/results", get(results))
         .route("/write", post(write))
         .route("/write-all", post(write_all))

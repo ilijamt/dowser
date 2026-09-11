@@ -95,6 +95,10 @@ export const useScanStore = defineStore('scan', () => {
   const startScan = (req: ScanRequest) => act(() => api.scan(req))
   const stopScan = () => act(() => api.stop())
   const reset = () => act(() => api.reset())
+  const undo = () => act(() => api.undo())
+  const detach = () => act(() => api.detach())
+  const saveScan = (name: string) => act(() => api.saveScan(name))
+  const deleteSaved = (name: string) => act(() => api.deleteSaved(name))
   const write = (address: string, t: ValueType, v: string) => act(() => api.write(address, t, v))
   const attach = (pid: number) => act(() => api.attach(pid))
 
@@ -103,5 +107,5 @@ export const useScanStore = defineStore('scan', () => {
     await loadResults()
   }
 
-  return { status, items, total, offset, hex, scanning, type, start, stop, refresh, startScan, stopScan, reset, write, attach, page }
+  return { status, items, total, offset, hex, scanning, type, start, stop, refresh, startScan, stopScan, reset, undo, detach, saveScan, deleteSaved, write, attach, page }
 })

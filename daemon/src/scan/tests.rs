@@ -1,5 +1,6 @@
 use super::*;
 use crate::memory::FakeMemory;
+use crate::value::format_bytes;
 
 const BASE: u64 = 0x10000;
 
@@ -28,9 +29,17 @@ fn req(ty: ValueType, op: Op, value: &str, value2: &str, aligned: bool) -> Reque
         value: value.into(),
         value2: value2.into(),
         aligned,
+        rounding: Default::default(),
+        pause: false,
+        case_sensitive: true,
         not: false,
+        compare_first: false,
+        compare_to: None,
+        regions: Default::default(),
         start: None,
         end: None,
+        alignment: None,
+        last_digits: None,
     }
 }
 
@@ -66,7 +75,7 @@ impl Env {
     }
 
     fn next(&self, mem: &FakeMemory, res: &mut Results, r: Request) {
-        rescan(&self.ctx(mem), &r, res).unwrap();
+        rescan(&self.ctx(mem), &r, res, None).unwrap();
     }
 }
 
@@ -118,6 +127,18 @@ fn float_tolerance() {
     assert_eq!(find(Op::Eq, "100", ""), at(&[2], 4));
     assert_eq!(find(Op::Range, "1", "2"), at(&[0, 1], 4));
     assert_eq!(find(Op::Gt, "99", ""), at(&[2], 4)); // 99.4 is within 99 ± 0.5
+    assert_eq!(find(Op::Ne, "1.5", ""), at(&[1, 2, 3], 4)); // NaN matches nothing
+
+    let mode = |r: Rounding, v: &str| {
+        let q = Request {
+            rounding: r,
+            ..req(t, Op::Eq, v, "", true)
+        };
+        addrs(&env.first(&mem, q))
+    };
+    assert_eq!(mode(Rounding::Extreme, "1.5"), at(&[0, 1], 4));
+    assert_eq!(mode(Rounding::Truncated, "1.5"), at(&[1], 4));
+    assert_eq!(mode(Rounding::Truncated, "99"), at(&[3], 4));
 
     let mem = mem_of::<f64>(&[2.5, 2.25]);
     let r = env.first(&mem, req(ValueType::Float64, Op::Eq, "2.25", "", true));
@@ -141,7 +162,7 @@ fn relative_ops_from_snapshot_and_from_list() {
         put(&mem, BASE + 8, 7i32); // -3
         put(&mem, BASE + 12, 11i32); // +1
         let check = |op, v: &str, want: &[u64]| {
-            let mut copy = Results::new(r.ty, r.aligned, r.scans, clone_segments(&r));
+            let mut copy = Results::new(r.ty, r.size, r.aligned, r.scans, clone_segments(&r));
             env.next(&mem, &mut copy, req(t, op, v, "", true));
             assert_eq!(addrs(&copy), at(want, 4), "{op:?} from_list={from_list}");
         };
@@ -195,7 +216,7 @@ fn wrapping_by_on_unsigned() {
     let mut r = env.first(&mem, req(ValueType::Uint8, Op::Any, "", "", true));
     put(&mem, BASE, 2u8); // 250 + 8 wraps to 2
     put(&mem, BASE + 1, 255u8); // 3 - 4 wraps to 255
-    let mut up = Results::new(r.ty, r.aligned, r.scans, clone_segments(&r));
+    let mut up = Results::new(r.ty, r.size, r.aligned, r.scans, clone_segments(&r));
     env.next(
         &mem,
         &mut up,
@@ -356,12 +377,14 @@ fn budget_and_cancel() {
         Again {
             ctx: &ctx,
             segs: &mut segs,
+            size: 4,
             step: 4,
             block: Some(false),
+            first: None,
         },
     );
     assert_eq!(
-        Results::new(r.ty, r.aligned, r.scans, segs).count(),
+        Results::new(r.ty, r.size, r.aligned, r.scans, segs).count(),
         r.count()
     );
 }
@@ -386,10 +409,34 @@ fn checks_requests() {
     assert!(check(&req(t, Op::Eq, "", "", true), None).is_err());
     assert!(check(&req(t, Op::Range, "1", "", true), None).is_err());
     assert!(check(&req(t, Op::Eq, "1.5", "", true), None).is_err());
-    assert!(check(&req(t, Op::Any, "", "", true), Some(&r)).is_err());
-    assert!(check(&req(ValueType::Int16, Op::Eq, "1", "", true), Some(&r)).is_err());
-    assert!(check(&req(t, Op::Eq, "1", "", false), Some(&r)).is_err());
-    assert!(check(&req(t, Op::Changed, "", "", true), Some(&r)).is_ok());
+    assert!(
+        check(
+            &req(t, Op::Any, "", "", true),
+            Some(&ScanSet::from(r.clone()))
+        )
+        .is_err()
+    );
+    assert!(
+        check(
+            &req(ValueType::Int16, Op::Eq, "1", "", true),
+            Some(&ScanSet::from(r.clone()))
+        )
+        .is_err()
+    );
+    assert!(
+        check(
+            &req(t, Op::Eq, "1", "", false),
+            Some(&ScanSet::from(r.clone()))
+        )
+        .is_err()
+    );
+    assert!(
+        check(
+            &req(t, Op::Changed, "", "", true),
+            Some(&ScanSet::from(r.clone()))
+        )
+        .is_ok()
+    );
     assert!(check(&req(t, Op::Any, "", "", true), None).is_ok());
 }
 
@@ -450,4 +497,289 @@ fn start_and_stop_limit_the_first_scan() {
         ..req(t, Op::Eq, "7", "", true)
     };
     assert!(check(&bad, None).is_err());
+}
+
+#[test]
+fn compare_to_first_scan() {
+    for first_op in [Op::Any, Op::Gt] {
+        let env = Env::new();
+        let mem = mem_of::<i32>(&[10, 10, 10, 10]);
+        let t = ValueType::Int32;
+        let mut r = env.first(&mem, req(t, first_op, "0", "", true));
+        let first = r.clone();
+        put(&mem, BASE, 11i32); // 10 -> 11 -> 10: changed twice, same as first
+        env.next(&mem, &mut r, req(t, Op::Changed, "", "", true));
+        assert_eq!(addrs(&r), at(&[0], 4));
+        put(&mem, BASE, 10i32);
+
+        let mut vs_prev = r.clone();
+        env.next(&mem, &mut vs_prev, req(t, Op::Unchanged, "", "", true));
+        assert_eq!(addrs(&vs_prev).len(), 0, "{first_op:?}");
+
+        let cf = Request {
+            compare_first: true,
+            ..req(t, Op::Unchanged, "", "", true)
+        };
+        rescan(&env.ctx(&mem), &cf, &mut r, Some(&first)).unwrap();
+        assert_eq!(addrs(&r), at(&[0], 4), "{first_op:?}");
+        // Previous values become the current ones, as after any scan.
+        assert_eq!(r.page(0, 1)[0].1, 10i32.to_le_bytes());
+    }
+}
+
+#[test]
+fn region_filter_selects_regions() {
+    use crate::maps::Tri;
+    let env = Env::new();
+    // FakeMemory regions are anonymous rw: writable, not executable, not copy-on-write.
+    let mem = mem_of::<i32>(&[5]);
+    let only_exec = Request {
+        regions: RegionFilter {
+            writable: Tri::Any,
+            executable: Tri::Yes,
+            copy_on_write: Tri::Any,
+        },
+        ..req(ValueType::Int32, Op::Eq, "5", "", true)
+    };
+    assert_eq!(env.first(&mem, only_exec).count(), 0);
+    let no_cow = Request {
+        regions: RegionFilter {
+            copy_on_write: Tri::No,
+            ..RegionFilter::default()
+        },
+        ..req(ValueType::Int32, Op::Eq, "5", "", true)
+    };
+    assert_eq!(env.first(&mem, no_cow).count(), 1);
+}
+
+#[test]
+fn alignment_and_last_digits() {
+    let env = Env::new();
+    let vals: Vec<u32> = vec![7; 64];
+    let mem = mem_of::<u32>(&vals);
+    let with = |aligned: bool, alignment: Option<&str>, digits: Option<&str>, op: Op| {
+        let q = Request {
+            alignment: alignment.map(Into::into),
+            last_digits: digits.map(Into::into),
+            ..req(ValueType::Uint32, op, "7", "", aligned)
+        };
+        addrs(&env.first(&mem, q))
+    };
+    let base = BASE;
+    let every = |m: u64, r: u64, step: u64| -> Vec<u64> {
+        (0..256u64)
+            .step_by(step as usize)
+            .map(|o| base + o)
+            .filter(|a| a % m == r && a + 4 <= base + 256)
+            .collect()
+    };
+    // Sparse (value) and dense (unknown value) segments.
+    for op in [Op::Eq, Op::Any] {
+        assert_eq!(with(true, Some("0x10"), None, op), every(0x10, 0, 4));
+        assert_eq!(with(true, None, Some("8"), op), every(0x10, 8, 4));
+        assert_eq!(with(true, None, Some("0x24"), op), every(0x100, 0x24, 4));
+    }
+    let r = Request {
+        last_digits: Some("3".into()),
+        ..req(ValueType::Uint32, Op::Any, "", "", false)
+    };
+    assert_eq!(addrs(&env.first(&mem, r)), every(0x10, 3, 1));
+    let bad = |a: Option<&str>, d: Option<&str>| {
+        let r = Request {
+            alignment: a.map(Into::into),
+            last_digits: d.map(Into::into),
+            ..req(ValueType::Uint32, Op::Eq, "7", "", true)
+        };
+        check(&r, None).unwrap_err()
+    };
+    assert!(bad(None, Some("3")).contains("multiple of the type size"));
+    assert!(bad(Some("4"), Some("8")).contains("either"));
+    assert!(bad(Some("0"), None).contains("at least 1"));
+    assert!(bad(None, Some("123456789")).contains("1 to 8"));
+}
+
+#[test]
+fn byte_arrays_with_wildcards() {
+    let env = Env::new();
+    // Overlapping hits ("aa aa" in "aa aa aa"), a wildcard, and a hit across the chunk
+    // boundary.
+    let mut b = vec![0u8; CHUNK + 64];
+    b[10..13].copy_from_slice(&[0xaa, 0xaa, 0xaa]);
+    b[100..104].copy_from_slice(&[0x12, 0x77, 0x34, 0x56]);
+    b[200..204].copy_from_slice(&[0x12, 0x88, 0x34, 0x56]);
+    b[CHUNK - 2..CHUNK + 2].copy_from_slice(&[0x12, 0x99, 0x34, 0x56]);
+    let mem = FakeMemory::new().with_region(BASE, b);
+    let t = ValueType::Bytes;
+    let find = |op, v: &str| addrs(&env.first(&mem, req(t, op, v, "", true)));
+    assert_eq!(find(Op::Eq, "aa aa"), vec![BASE + 10, BASE + 11]);
+    let hits = vec![BASE + 100, BASE + 200, BASE + CHUNK as u64 - 2];
+    assert_eq!(find(Op::Eq, "12 ?? 34 56"), hits);
+    // Wildcard first: memmem runs on the longest literal run.
+    assert_eq!(
+        find(Op::Eq, "?? 34 56"),
+        vec![BASE + 101, BASE + 201, BASE + CHUNK as u64 - 1]
+    );
+
+    let mut r = env.first(&mem, req(t, Op::Eq, "12 ?? 34 56", "", true));
+    assert_eq!(r.size, 4);
+    let page = r.page(0, 10);
+    assert_eq!(format_bytes(t, &page[0].1), "12 77 34 56");
+    mem.write_at(BASE + 201, &[0x00]).unwrap();
+    env.next(&mem, &mut r, req(t, Op::Changed, "", "", true));
+    assert_eq!(addrs(&r), vec![BASE + 200]);
+    // A next scan with a new value of the same length.
+    let mut r = env.first(&mem, req(t, Op::Eq, "12 ?? 34 56", "", true));
+    env.next(&mem, &mut r, req(t, Op::Eq, "12 99 ?? ??", "", true));
+    assert_eq!(addrs(&r), vec![BASE + CHUNK as u64 - 2]);
+}
+
+#[test]
+fn strings_utf8_and_utf16() {
+    let env = Env::new();
+    let mut b = vec![0u8; 256];
+    b[3..8].copy_from_slice(b"Hello");
+    let wide: Vec<u8> = "Hello".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    b[64..74].copy_from_slice(&wide);
+    b[129..139].copy_from_slice(&wide); // odd address: only unaligned finds it
+    let mem = FakeMemory::new().with_region(BASE, b);
+    let first = |t, v: &str, aligned| addrs(&env.first(&mem, req(t, Op::Eq, v, "", aligned)));
+    assert_eq!(first(ValueType::Utf8, "Hello", true), vec![BASE + 3]);
+    assert_eq!(first(ValueType::Utf16, "Hello", true), vec![BASE + 64]);
+    assert_eq!(
+        first(ValueType::Utf16, "Hello", false),
+        vec![BASE + 64, BASE + 129]
+    );
+    let r = env.first(&mem, req(ValueType::Utf16, Op::Eq, "Hello", "", true));
+    assert_eq!(format_bytes(ValueType::Utf16, &r.page(0, 1)[0].1), "Hello");
+    let any_case = |t, v: &str| {
+        let q = Request {
+            case_sensitive: false,
+            ..req(t, Op::Eq, v, "", false)
+        };
+        addrs(&env.first(&mem, q))
+    };
+    assert_eq!(any_case(ValueType::Utf8, "hELLO"), vec![BASE + 3]);
+    assert_eq!(
+        any_case(ValueType::Utf16, "HELLO"),
+        vec![BASE + 64, BASE + 129]
+    );
+
+    let mut r = env.first(&mem, req(ValueType::Utf8, Op::Eq, "Hello", "", true));
+    env.next(
+        &mem,
+        &mut r,
+        req(ValueType::Utf8, Op::Unchanged, "", "", true),
+    );
+    assert_eq!(r.count(), 1);
+    mem.write_at(BASE + 3, b"J").unwrap();
+    let mut q = req(ValueType::Utf8, Op::Eq, "Hello", "", true);
+    q.not = true;
+    env.next(&mem, &mut r, q);
+    assert_eq!(addrs(&r), vec![BASE + 3]);
+}
+
+#[test]
+fn byte_checks() {
+    let env = Env::new();
+    let mem = FakeMemory::new().with_region(BASE, b"abcdef".to_vec());
+    let r = env.first(&mem, req(ValueType::Utf8, Op::Eq, "abc", "", true));
+    let bad = |op, v: &str, prev: Option<&Results>| {
+        let prev = prev.map(|r| ScanSet::from(r.clone()));
+        check(&req(ValueType::Utf8, op, v, "", true), prev.as_ref()).unwrap_err()
+    };
+    assert!(bad(Op::Gt, "a", None).contains("byte arrays and strings support"));
+    assert!(bad(Op::Any, "", None).contains("byte arrays and strings support"));
+    assert!(bad(Op::Eq, "", None).contains("empty"));
+    assert!(bad(Op::Eq, "abcd", Some(&r)).contains("length is fixed"));
+    assert!(
+        check(
+            &req(ValueType::Utf8, Op::Eq, "xyz", "", true),
+            Some(&ScanSet::from(r.clone()))
+        )
+        .is_ok()
+    );
+    assert!(
+        check(
+            &req(ValueType::Utf8, Op::Changed, "", "", true),
+            Some(&ScanSet::from(r.clone()))
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn all_types_in_one_scan() {
+    let env = Env::new();
+    // 100 as int32 at 0 (so also as byte, 2 and 8 bytes), as float32 at 8, and as uint8 at
+    // 16 followed by zeros.
+    let mut b = vec![0u8; 64];
+    b[0..4].copy_from_slice(&100i32.to_le_bytes());
+    b[8..12].copy_from_slice(&100f32.to_le_bytes());
+    b[16] = 100;
+    let mem = FakeMemory::new().with_region(BASE, b);
+    let ctx = env.ctx(&mem);
+    let all = |op, v: &str| req(ValueType::All, op, v, "", true);
+    let set = first_scan_set(&ctx, &all(Op::Eq, "100")).unwrap();
+    let found: Vec<_> = set
+        .page(0, 100)
+        .into_iter()
+        .map(|(t, size, a, _)| (t, size, a - BASE))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            (ValueType::Uint8, 1, 0),
+            (ValueType::Uint8, 1, 16),
+            (ValueType::Int16, 2, 0),
+            (ValueType::Int16, 2, 16),
+            (ValueType::Int32, 4, 0),
+            (ValueType::Int32, 4, 16),
+            (ValueType::Int64, 8, 0),
+            (ValueType::Int64, 8, 16),
+            (ValueType::Float32, 4, 8),
+        ]
+    );
+    assert_eq!(set.count(), 9);
+    assert_eq!(set.page(3, 2).len(), 2);
+    assert_eq!(set.page(3, 2)[0].2, BASE + 16);
+
+    // A decimal fits only the float types; the integer parts are dropped on a next scan.
+    assert!(check(&all(Op::Eq, "1.5"), None).is_ok());
+    assert!(check(&all(Op::Eq, "x"), None).is_err());
+    assert!(check(&all(Op::Any, ""), None).is_err());
+    let mut set = first_scan_set(&ctx, &all(Op::Eq, "100")).unwrap();
+    rescan_set(&ctx, &all(Op::Eq, "100.0"), &mut set, None).unwrap();
+    assert_eq!(set.count(), 1);
+    assert_eq!(set.scans, 2);
+
+    // A changed int32 drops out of an unchanged rescan; the others stay.
+    let mut set = first_scan_set(&ctx, &all(Op::Eq, "100")).unwrap();
+    put(&mem, BASE, 5i32);
+    rescan_set(&ctx, &all(Op::Unchanged, ""), &mut set, None).unwrap();
+    assert_eq!(set.count(), 5);
+}
+
+#[test]
+fn rescan_against_a_saved_scan() {
+    let env = Env::new();
+    let mem = mem_of::<i32>(&[1, 2, 3]);
+    let ctx = env.ctx(&mem);
+    let t = ValueType::Int32;
+    let mut set = first_scan_set(&ctx, &req(t, Op::Gt, "0", "", true)).unwrap();
+    let saved = set.clone();
+    put(&mem, BASE, 9i32);
+    rescan_set(&ctx, &req(t, Op::Changed, "", "", true), &mut set, None).unwrap();
+    put(&mem, BASE, 1i32);
+    // Against the previous scan (9 -> 1) it changed, against the saved one it did not.
+    let mut prev = set.clone();
+    rescan_set(&ctx, &req(t, Op::Unchanged, "", "", true), &mut prev, None).unwrap();
+    assert_eq!(prev.count(), 0);
+    rescan_set(
+        &ctx,
+        &req(t, Op::Unchanged, "", "", true),
+        &mut set,
+        Some(&saved),
+    )
+    .unwrap();
+    assert_eq!(set.count(), 1);
 }

@@ -34,9 +34,17 @@ fn req(op: Op, value: &str) -> Request {
         value: value.into(),
         value2: String::new(),
         aligned: true,
+        rounding: Default::default(),
+        pause: false,
+        case_sensitive: true,
         not: false,
+        compare_first: false,
+        compare_to: None,
+        regions: Default::default(),
         start: None,
         end: None,
+        alignment: None,
+        last_digits: None,
     }
 }
 
@@ -76,7 +84,7 @@ fn run(mem: &dyn Memory, poke: &dyn Fn(usize, i32)) {
     });
     report(&r);
     time("rescan list unchanged (2 M)", || {
-        rescan(&ctx, &req(Op::Unchanged, ""), &mut r).unwrap()
+        rescan(&ctx, &req(Op::Unchanged, ""), &mut r, None).unwrap()
     });
     report(&r);
 
@@ -85,14 +93,14 @@ fn run(mem: &dyn Memory, poke: &dyn Fn(usize, i32)) {
     });
     report(&r);
     time("rescan snapshot unchanged", || {
-        rescan(&ctx, &req(Op::Unchanged, ""), &mut r).unwrap()
+        rescan(&ctx, &req(Op::Unchanged, ""), &mut r, None).unwrap()
     });
     report(&r);
     for i in 0..1000 {
         poke((i * 1_000_003) & !3, 1);
     }
     time("rescan snapshot changed (1000)", || {
-        rescan(&ctx, &req(Op::Changed, ""), &mut r).unwrap()
+        rescan(&ctx, &req(Op::Changed, ""), &mut r, None).unwrap()
     });
     report(&r);
 }

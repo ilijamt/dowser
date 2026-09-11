@@ -234,6 +234,8 @@ dependencies = [
  "clap",
  "hyper",
  "hyper-util",
+ "libc",
+ "memchr",
  "moka",
  "rayon",
  "serde",
