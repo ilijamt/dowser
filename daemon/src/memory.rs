@@ -19,6 +19,29 @@ pub trait Memory: Send + Sync {
 
     /// False once the attached process has exited.
     fn alive(&self) -> bool;
+
+    /// Stops the target (all its threads) until `resume`.
+    fn pause(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn resume(&self) {}
+}
+
+/// Pauses the target for its lifetime, so it resumes even if the scan panics.
+pub struct Paused<'a>(&'a dyn Memory);
+
+impl<'a> Paused<'a> {
+    pub fn new(mem: &'a dyn Memory) -> io::Result<Self> {
+        mem.pause()?;
+        Ok(Self(mem))
+    }
+}
+
+impl Drop for Paused<'_> {
+    fn drop(&mut self) {
+        self.0.resume();
+    }
 }
 
 /// A live process, accessed through `/proc/<pid>/mem`.
@@ -75,6 +98,28 @@ impl Memory for ProcMemory {
     fn alive(&self) -> bool {
         start_time(self.pid).is_ok_and(|t| t == self.start_time)
     }
+
+    fn pause(&self) -> io::Result<()> {
+        self.signal(libc::SIGSTOP)
+    }
+
+    fn resume(&self) {
+        let _ = self.signal(libc::SIGCONT);
+    }
+}
+
+impl ProcMemory {
+    /// Signals by PID, so check first that the PID still names the attached process.
+    fn signal(&self, sig: i32) -> io::Result<()> {
+        if !self.alive() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "process exited"));
+        }
+        // SAFETY: kill has no memory-safety preconditions.
+        if unsafe { libc::kill(self.pid, sig) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 /// Field 22 of `/proc/<pid>/stat`: start time in clock ticks since boot. Together with
@@ -98,6 +143,7 @@ pub struct FakeMemory {
     alive: std::sync::atomic::AtomicBool,
     /// Sleep per read, in microseconds, to keep scans running in tests.
     delay_us: std::sync::atomic::AtomicU64,
+    paused: std::sync::atomic::AtomicBool,
 }
 
 impl FakeMemory {
@@ -107,6 +153,7 @@ impl FakeMemory {
             holes: RwLock::new(Vec::new()),
             alive: true.into(),
             delay_us: 0.into(),
+            paused: false.into(),
         }
     }
 
@@ -133,6 +180,10 @@ impl FakeMemory {
     pub fn set_read_delay(&self, d: std::time::Duration) {
         self.delay_us
             .store(d.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn kill(&self) {
@@ -198,6 +249,17 @@ impl Memory for FakeMemory {
         let off = (addr - r.start) as usize;
         bytes.write().unwrap()[off..off + buf.len()].copy_from_slice(buf);
         Ok(())
+    }
+
+    fn pause(&self) -> io::Result<()> {
+        self.paused
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn resume(&self) {
+        self.paused
+            .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn alive(&self) -> bool {

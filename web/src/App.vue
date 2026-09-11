@@ -6,11 +6,19 @@ import ScanPanel from './components/ScanPanel.vue'
 import WatchList from './components/WatchList.vue'
 import { useScanStore } from './stores/scan'
 import { useSessionStore } from './stores/session'
+import { useWatchStore } from './stores/watch'
 
 const s = useSessionStore()
 const scan = useScanStore()
+const watchStore = useWatchStore()
 
 const picker = computed(() => s.picking || !scan.status?.process)
+
+async function detach() {
+  await scan.detach()
+  watchStore.items = []
+  void s.loadProcesses()
+}
 
 function openPicker() {
   s.picking = true
@@ -32,6 +40,14 @@ watch(
         {{ scan.status?.process ? `${scan.status.process.name} (PID ${scan.status.process.pid})${scan.status.process.alive === false ? ' - process exited' : ''}` : 'no process attached' }}
       </span>
       <button v-if="!picker" class="push" @click="openPicker">Change process</button>
+      <button
+        v-if="scan.status?.process"
+        :disabled="scan.scanning"
+        title="Release the process: drops results and the watch list, stops freezing"
+        @click="detach"
+      >
+        Detach
+      </button>
       <button :class="{ push: picker }" @click="s.disconnect()">Disconnect</button>
     </template>
   </header>

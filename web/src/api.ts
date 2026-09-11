@@ -2,9 +2,11 @@
 
 export type ValueType =
   | 'int8' | 'uint8' | 'int16' | 'uint16' | 'int32' | 'uint32' | 'int64' | 'uint64' | 'float32' | 'float64'
+  | 'bytes' | 'utf8' | 'utf16' | 'all'
 
 export const VALUE_TYPES: ValueType[] = [
   'int8', 'uint8', 'int16', 'uint16', 'int32', 'uint32', 'int64', 'uint64', 'float32', 'float64',
+  'bytes', 'utf8', 'utf16',
 ]
 
 export type Op =
@@ -25,6 +27,9 @@ export interface Status {
   type: ValueType | null
   aligned: boolean
   scans: number
+  canUndo: boolean
+  canCompareFirst: boolean
+  saved: string[]
   error: string
   durationMs: number
 }
@@ -37,6 +42,7 @@ export interface Proc {
 
 export interface ResultItem {
   address: string
+  type: ValueType
   value: string | null
   previous: string | null
 }
@@ -50,9 +56,26 @@ export interface WatchItem {
   id: number
   address: string
   type: ValueType
+  length: number
   label: string
   frozen: boolean
   value: string | null
+}
+
+export type Tri = 'yes' | 'no' | 'any'
+export type Rounding = 'rounded' | 'extreme' | 'truncated'
+
+export interface Regions {
+  writable: Tri
+  executable: Tri
+  copyOnWrite: Tri
+}
+
+export interface Module {
+  name: string
+  path: string
+  start: string
+  end: string
 }
 
 export interface ScanRequest {
@@ -64,6 +87,14 @@ export interface ScanRequest {
   not?: boolean
   start?: string
   end?: string
+  compareFirst?: boolean
+  compareTo?: string
+  caseSensitive?: boolean
+  regions?: Regions
+  rounding?: Rounding
+  alignment?: string
+  lastDigits?: string
+  pause: boolean
 }
 
 export class ApiError extends Error {
@@ -124,10 +155,15 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 export const api = {
   status: () => request<Status>('GET', '/api/status'),
   processes: () => request<Proc[]>('GET', '/api/processes'),
+  modules: () => request<Module[]>('GET', '/api/modules'),
   attach: (pid: number) => request<ProcessInfo>('POST', '/api/attach', { pid }),
   scan: (req: ScanRequest) => request<void>('POST', '/api/scan', req),
   stop: () => request<void>('POST', '/api/stop'),
   reset: () => request<void>('POST', '/api/reset'),
+  undo: () => request<void>('POST', '/api/undo'),
+  detach: () => request<void>('POST', '/api/detach'),
+  saveScan: (name: string) => request<void>('POST', '/api/saved', { name }),
+  deleteSaved: (name: string) => request<void>('DELETE', `/api/saved/${encodeURIComponent(name)}`),
   results: (offset: number, limit: number) =>
     request<Results>('GET', `/api/results?offset=${offset}&limit=${limit}`),
   write: (address: string, type: ValueType, value: string) =>

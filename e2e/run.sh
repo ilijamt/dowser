@@ -197,6 +197,14 @@ check "counter moves after unfreeze" 4243 "$(tfield counter)"
 api DELETE "/api/watch/$WID"
 check "remove watch -> 2xx" 2 "$(echo "$CODE" | cut -c1)"
 
+# --- pause while scanning (SIGSTOP/SIGCONT) ---
+api POST /api/reset
+scan '{"type":"int32","op":"eq","value":"4243","pause":true}'
+[ "$(count)" -ge 1 ] || fail "paused scan found no matches"
+pass "paused scan found the counter"
+check "target running after paused scan" R_or_S "$(awk '{print ($3 == "T" ? "T" : "R_or_S")}' /proc/"$TARGET_PID"/stat)"
+check "target answers after paused scan" 4243 "$(tfield counter)"
+
 # --- unknown-value flow ---
 api POST /api/reset
 check "reset -> 2xx" 2 "$(echo "$CODE" | cut -c1)"

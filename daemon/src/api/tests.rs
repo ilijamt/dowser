@@ -339,6 +339,8 @@ async fn conflicts_while_scanning_and_stop() {
         ("POST", "/api/reset", None),
         ("GET", "/api/results", None),
         ("POST", "/api/write-all", Some(json!({"value": "1"}))),
+        ("POST", "/api/undo", None),
+        ("POST", "/api/detach", None),
     ] {
         let (s, _) = t.call(m, p, b).await;
         assert_eq!(s, StatusCode::CONFLICT, "{m} {p}");
@@ -427,4 +429,255 @@ async fn open_mode_needs_no_password_but_stays_same_site() {
     )
     .await;
     assert!(res.headers().get("access-control-allow-origin").is_none());
+}
+
+#[tokio::test]
+async fn undo_restores_the_previous_results() {
+    let t = setup();
+    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
+        .await;
+    let (s, _) = t.call("POST", "/api/undo", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let st = t.scan(json!({"type": "int32", "op": "any"})).await;
+    assert_eq!(st["canUndo"], false); // a first scan is undone with Reset
+    let all = st["count"].clone();
+
+    t.mem.write_at(BASE + 0x40, &5i32.to_le_bytes()).unwrap();
+    let st = t.scan(json!({"type": "int32", "op": "changed"})).await;
+    assert_eq!(st["count"], 1);
+    assert_eq!(st["scans"], 2);
+    assert_eq!(st["canUndo"], true);
+
+    let (s, _) = t.call("POST", "/api/undo", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, st) = t.call("GET", "/api/status", None).await;
+    assert_eq!(st["count"], all);
+    assert_eq!(st["scans"], 1);
+    assert_eq!(st["canUndo"], false);
+    // Previous values are the snapshot's, so the same search finds the change again.
+    let (_, page) = t.call("GET", "/api/results?offset=16&limit=1", None).await;
+    assert_eq!(page["items"][0]["address"], format!("0x{:x}", BASE + 0x40));
+    assert_eq!(page["items"][0]["previous"], "123456");
+    let (s, _) = t.call("POST", "/api/undo", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let st = t.scan(json!({"type": "int32", "op": "changed"})).await;
+    assert_eq!(st["count"], 1);
+
+    // Reset drops the copy.
+    t.call("POST", "/api/reset", None).await;
+    let (_, st) = t.call("GET", "/api/status", None).await;
+    assert_eq!(st["canUndo"], false);
+}
+
+#[tokio::test]
+async fn detach_releases_the_process_and_stops_freezing() {
+    let t = setup();
+    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
+        .await;
+    t.scan(json!({"type": "int32", "op": "eq", "value": "123456"}))
+        .await;
+    let addr = format!("0x{:x}", BASE + 0x40);
+    let (_, v) = t
+        .call(
+            "POST",
+            "/api/watch",
+            Some(json!({"address": addr, "type": "int32"})),
+        )
+        .await;
+    let id = v["id"].as_u64().unwrap();
+    t.call(
+        "PATCH",
+        &format!("/api/watch/{id}"),
+        Some(json!({"frozen": true, "value": "7"})),
+    )
+    .await;
+
+    let (s, _) = t.call("POST", "/api/detach", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, st) = t.call("GET", "/api/status", None).await;
+    assert_eq!(st["process"], Value::Null);
+    assert_eq!(st["count"], 0);
+    let (_, list) = t.call("GET", "/api/watch", None).await;
+    assert_eq!(list, json!([]));
+    t.mem.write_at(BASE + 0x40, &1i32.to_le_bytes()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(t.read_i32(BASE + 0x40), 1);
+}
+
+#[tokio::test]
+async fn compare_to_first_scan_over_the_api() {
+    let t = setup();
+    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
+        .await;
+    let st = t
+        .scan(json!({"type": "int32", "op": "eq", "value": "123456"}))
+        .await;
+    assert_eq!(st["canCompareFirst"], true);
+    t.mem.write_at(BASE + 0x40, &7i32.to_le_bytes()).unwrap();
+    t.scan(json!({"type": "int32", "op": "changed"})).await;
+    t.mem
+        .write_at(BASE + 0x40, &123456i32.to_le_bytes())
+        .unwrap();
+    let st = t
+        .scan(json!({"type": "int32", "op": "unchanged", "compareFirst": true}))
+        .await;
+    assert_eq!(st["count"], 1);
+    assert_eq!(st["error"], Value::Null);
+    t.call("POST", "/api/reset", None).await;
+    let (_, st) = t.call("GET", "/api/status", None).await;
+    assert_eq!(st["canCompareFirst"], false);
+}
+
+#[tokio::test]
+async fn modules_need_a_process() {
+    let t = setup();
+    let (s, _) = t.call("GET", "/api/modules", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
+        .await;
+    let (s, v) = t.call("GET", "/api/modules", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v, json!([])); // fake regions are anonymous
+}
+
+#[tokio::test]
+async fn pause_holds_the_game_only_while_scanning() {
+    let t = setup();
+    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
+        .await;
+    t.mem.set_read_delay(Duration::from_millis(200));
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/scan",
+            Some(json!({"type": "int32", "op": "eq", "value": "123456", "pause": true})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(t.mem.is_paused());
+    t.mem.set_read_delay(Duration::ZERO);
+    for _ in 0..500 {
+        let (_, st) = t.call("GET", "/api/status", None).await;
+        if st["scanning"] == false {
+            assert_eq!(st["count"], 1);
+            assert!(!t.mem.is_paused());
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("scan did not finish");
+}
+
+#[tokio::test]
+async fn strings_over_the_api() {
+    let t = setup();
+    t.mem.write_at(BASE + 0x100, b"dowser!").unwrap();
+    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
+        .await;
+    let st = t
+        .scan(json!({"type": "utf8", "op": "eq", "value": "dowser"}))
+        .await;
+    assert_eq!(st["count"], 1);
+    let (_, page) = t.call("GET", "/api/results", None).await;
+    assert_eq!(page["items"][0]["value"], "dowser");
+    let addr = page["items"][0]["address"].as_str().unwrap().to_string();
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/watch",
+            Some(json!({"address": addr, "type": "utf8", "label": "name"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/watch",
+            Some(json!({"address": addr, "type": "bytes"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/write",
+            Some(json!({"address": addr, "type": "utf8", "value": "DOWSER"})),
+        )
+        .await;
+    assert!(s.is_success());
+    let (_, w) = t.call("GET", "/api/watch", None).await;
+    assert_eq!(w[0]["value"], "DOWSER");
+    assert_eq!(w[0]["length"], 6);
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/scan",
+            Some(json!({"type": "utf8", "op": "eq", "value": "DOWSERS"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("length is fixed"));
+}
+
+#[tokio::test]
+async fn saved_scans_and_all_types() {
+    let t = setup();
+    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
+        .await;
+    let (s, _) = t
+        .call("POST", "/api/saved", Some(json!({"name": "start"})))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "nothing to save yet");
+    let st = t
+        .scan(json!({"type": "all", "op": "eq", "value": "123456"}))
+        .await;
+    assert_eq!(st["type"], "all");
+    assert!(st["count"].as_u64().unwrap() >= 2); // int32 and int64 views at least
+    let (_, page) = t.call("GET", "/api/results", None).await;
+    let types: Vec<_> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["type"].as_str().unwrap().to_string())
+        .collect();
+    assert!(types.contains(&"int32".to_string()));
+
+    let (s, _) = t
+        .call("POST", "/api/saved", Some(json!({"name": "start"})))
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, st) = t.call("GET", "/api/status", None).await;
+    assert_eq!(st["saved"], json!(["start"]));
+
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/scan",
+            Some(json!({"type": "all", "op": "unchanged", "compareTo": "nope"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    t.mem.write_at(BASE + 0x40, &1i32.to_le_bytes()).unwrap();
+    t.scan(json!({"type": "all", "op": "changed"})).await;
+    t.mem
+        .write_at(BASE + 0x40, &123456i32.to_le_bytes())
+        .unwrap();
+    let st = t
+        .scan(json!({"type": "all", "op": "unchanged", "compareTo": "start"}))
+        .await;
+    assert!(st["count"].as_u64().unwrap() >= 1);
+
+    let (s, _) = t.call("DELETE", "/api/saved/start", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = t.call("DELETE", "/api/saved/start", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = t
+        .call("POST", "/api/saved", Some(json!({"name": "again"})))
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    t.call("POST", "/api/reset", None).await;
+    let (_, st) = t.call("GET", "/api/status", None).await;
+    assert_eq!(st["saved"], json!([]));
 }
