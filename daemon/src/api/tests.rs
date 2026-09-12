@@ -81,6 +81,11 @@ impl T {
     async fn scan(&self, body: Value) -> Value {
         let (s, v) = self.call("POST", "/api/scan", Some(body)).await;
         assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+        self.wait().await
+    }
+
+    /// Polls until no scan runs and returns the status.
+    async fn wait(&self) -> Value {
         for _ in 0..500 {
             let (_, st) = self.call("GET", "/api/status", None).await;
             if st["scanning"] == false {
@@ -350,15 +355,9 @@ async fn conflicts_while_scanning_and_stop() {
     let (s, _) = t.call("POST", "/api/stop", None).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     t.mem.set_read_delay(Duration::ZERO);
-    for _ in 0..200 {
-        let (_, st) = t.call("GET", "/api/status", None).await;
-        if st["scanning"] == false {
-            assert_eq!(st["error"], "stopped");
-            assert_eq!(st["type"], Value::Null);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let st = t.wait().await;
+    assert_eq!(st["error"], "stopped");
+    assert_eq!(st["type"], Value::Null);
     let st = t.scan(json!({"type": "int32", "op": "any"})).await;
     assert_eq!(st["error"], Value::Null);
     assert_eq!(st["count"], (1 << 16) / 4);
@@ -558,16 +557,9 @@ async fn pause_holds_the_game_only_while_scanning() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(t.mem.is_paused());
     t.mem.set_read_delay(Duration::ZERO);
-    for _ in 0..500 {
-        let (_, st) = t.call("GET", "/api/status", None).await;
-        if st["scanning"] == false {
-            assert_eq!(st["count"], 1);
-            assert!(!t.mem.is_paused());
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("scan did not finish");
+    let st = t.wait().await;
+    assert_eq!(st["count"], 1);
+    assert!(!t.mem.is_paused());
 }
 
 #[tokio::test]
@@ -680,4 +672,112 @@ async fn saved_scans_and_all_types() {
     t.call("POST", "/api/reset", None).await;
     let (_, st) = t.call("GET", "/api/status", None).await;
     assert_eq!(st["saved"], json!([]));
+}
+
+#[tokio::test]
+async fn pause_and_resume_by_hand() {
+    let t = setup();
+    let (s, _) = t
+        .call("POST", "/api/pause", Some(json!({"paused": true})))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "needs a process");
+    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
+        .await;
+    t.call("POST", "/api/pause", Some(json!({"paused": true})))
+        .await;
+    let (_, st) = t.call("GET", "/api/status", None).await;
+    assert_eq!(st["paused"], true);
+    assert!(t.mem.is_paused());
+    // A scan with "pause" leaves a game the user paused paused.
+    t.scan(json!({"type": "int32", "op": "eq", "value": "123456", "pause": true}))
+        .await;
+    assert!(t.mem.is_paused());
+    t.call("POST", "/api/pause", Some(json!({"paused": false})))
+        .await;
+    assert!(!t.mem.is_paused());
+    // Detaching resumes it.
+    t.call("POST", "/api/pause", Some(json!({"paused": true})))
+        .await;
+    t.call("POST", "/api/detach", None).await;
+    assert!(!t.mem.is_paused());
+}
+
+#[tokio::test]
+async fn search_tabs_are_independent() {
+    let t = setup();
+    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
+        .await;
+    let (s, v) = t.call("POST", "/api/tabs", None).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let tab2 = v["id"].as_u64().unwrap();
+    assert_eq!(tab2, 2);
+
+    // Tab 1: int32, tab 2: float32.
+    t.scan(json!({"type": "int32", "op": "eq", "value": "123456"}))
+        .await;
+    let (s, _) = t
+        .call(
+            "POST",
+            &format!("/api/scan?tab={tab2}"),
+            Some(json!({"type": "float32", "op": "eq", "value": "87.5"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    t.wait().await;
+    let (_, st) = t
+        .call("GET", &format!("/api/status?tab={tab2}"), None)
+        .await;
+    assert_eq!(
+        (st["tab"].as_u64(), st["type"].as_str()),
+        (Some(tab2), Some("float32"))
+    );
+    assert_eq!(st["tabs"].as_array().unwrap().len(), 2);
+    let (_, st1) = t.call("GET", "/api/status?tab=1", None).await;
+    assert_eq!(st1["type"], "int32");
+    let (_, page) = t
+        .call("GET", &format!("/api/results?tab={tab2}"), None)
+        .await;
+    assert_eq!(page["items"][0]["value"], "87.5");
+
+    // One scan at a time; other tabs stay browsable meanwhile.
+    t.mem.set_read_delay(Duration::from_millis(300));
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/scan?tab=1",
+            Some(json!({"type": "int32", "op": "unchanged"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let (s, _) = t
+        .call(
+            "POST",
+            &format!("/api/scan?tab={tab2}"),
+            Some(json!({"type": "float32", "op": "unchanged"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = t.call("DELETE", "/api/tabs/1", None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "its scan is running");
+    let (_, st) = t.call("GET", "/api/status", None).await;
+    assert_eq!(st["scanningTab"], 1);
+    // Reads live values through the slow fake, so it goes last.
+    let (s, _) = t
+        .call("GET", &format!("/api/results?tab={tab2}"), None)
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    t.mem.set_read_delay(Duration::ZERO);
+    t.wait().await;
+
+    // Reset touches only its own tab; the last tab cannot be closed.
+    t.call("POST", &format!("/api/reset?tab={tab2}"), None)
+        .await;
+    let (_, st1) = t.call("GET", "/api/status?tab=1", None).await;
+    assert_eq!(st1["type"], "int32");
+    let (s, _) = t.call("DELETE", &format!("/api/tabs/{tab2}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = t.call("DELETE", "/api/tabs/1", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = t.call("GET", "/api/status?tab=9", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }

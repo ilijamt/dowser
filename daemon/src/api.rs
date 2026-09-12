@@ -109,8 +109,27 @@ async fn auth(
     ApiError(StatusCode::UNAUTHORIZED, "wrong or missing password".into()).into_response()
 }
 
-async fn status(State(app): State<App>) -> impl IntoResponse {
-    Json(app.engine.status())
+/// `?tab=<id>`: the search tab a route works on; the first tab when left out.
+#[derive(Deserialize)]
+struct TabQuery {
+    tab: Option<u32>,
+}
+
+async fn status(State(app): State<App>, Query(q): Query<TabQuery>) -> ApiResult<impl IntoResponse> {
+    Ok(Json(app.engine.status(q.tab)?))
+}
+
+async fn add_tab(State(app): State<App>) -> ApiResult<impl IntoResponse> {
+    let id = app.engine.add_tab()?;
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
+}
+
+async fn delete_tab(
+    State(app): State<App>,
+    UrlPath(id): UrlPath<u32>,
+) -> ApiResult<impl IntoResponse> {
+    app.engine.delete_tab(id)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn processes(State(app): State<App>) -> ApiResult<impl IntoResponse> {
@@ -136,10 +155,11 @@ async fn attach(State(app): State<App>, Body(b): Body<Attach>) -> ApiResult<impl
 
 async fn start_scan(
     State(app): State<App>,
+    Query(q): Query<TabQuery>,
     Body(req): Body<scan::Request>,
 ) -> ApiResult<impl IntoResponse> {
     let e = app.engine.clone();
-    blocking(move || e.start_scan(req)).await?;
+    blocking(move || e.start_scan(q.tab, req)).await?;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -148,8 +168,8 @@ async fn stop(State(app): State<App>) -> impl IntoResponse {
     StatusCode::NO_CONTENT
 }
 
-async fn undo(State(app): State<App>) -> ApiResult<impl IntoResponse> {
-    app.engine.undo()?;
+async fn undo(State(app): State<App>, Query(q): Query<TabQuery>) -> ApiResult<impl IntoResponse> {
+    app.engine.undo(q.tab)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -159,31 +179,48 @@ async fn detach(State(app): State<App>) -> ApiResult<impl IntoResponse> {
 }
 
 #[derive(Deserialize)]
+struct Pause {
+    paused: bool,
+}
+
+async fn pause(State(app): State<App>, Body(b): Body<Pause>) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    blocking(move || e.set_paused(b.paused)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
 struct Save {
     name: String,
 }
 
-async fn save_scan(State(app): State<App>, Body(b): Body<Save>) -> ApiResult<impl IntoResponse> {
+async fn save_scan(
+    State(app): State<App>,
+    Query(q): Query<TabQuery>,
+    Body(b): Body<Save>,
+) -> ApiResult<impl IntoResponse> {
     let e = app.engine.clone();
-    blocking(move || e.save_scan(&b.name)).await?;
+    blocking(move || e.save_scan(q.tab, &b.name)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn delete_saved(
     State(app): State<App>,
+    Query(q): Query<TabQuery>,
     UrlPath(name): UrlPath<String>,
 ) -> ApiResult<impl IntoResponse> {
-    app.engine.delete_saved(&name)?;
+    app.engine.delete_saved(q.tab, &name)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn reset(State(app): State<App>) -> ApiResult<impl IntoResponse> {
-    app.engine.reset()?;
+async fn reset(State(app): State<App>, Query(q): Query<TabQuery>) -> ApiResult<impl IntoResponse> {
+    app.engine.reset(q.tab)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
 struct PageQuery {
+    tab: Option<u32>,
     #[serde(default)]
     offset: u64,
     #[serde(default = "default_limit")]
@@ -200,7 +237,9 @@ async fn results(
 ) -> ApiResult<impl IntoResponse> {
     let e = app.engine.clone();
     let limit = q.limit.min(1000);
-    Ok(Json(blocking(move || e.results(q.offset, limit)).await?))
+    Ok(Json(
+        blocking(move || e.results(q.tab, q.offset, limit)).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -224,10 +263,11 @@ struct WriteAll {
 
 async fn write_all(
     State(app): State<App>,
+    Query(q): Query<TabQuery>,
     Body(b): Body<WriteAll>,
 ) -> ApiResult<impl IntoResponse> {
     let e = app.engine.clone();
-    Ok(Json(blocking(move || e.write_all(&b.value)).await?))
+    Ok(Json(blocking(move || e.write_all(q.tab, &b.value)).await?))
 }
 
 async fn watch_list(State(app): State<App>) -> ApiResult<impl IntoResponse> {
@@ -365,6 +405,9 @@ pub fn router(engine: Arc<Engine>, password: Option<&str>, web: Option<&Path>) -
         .route("/stop", post(stop))
         .route("/reset", post(reset))
         .route("/undo", post(undo))
+        .route("/pause", post(pause))
+        .route("/tabs", post(add_tab))
+        .route("/tabs/{id}", delete(delete_tab))
         .route("/saved", post(save_scan))
         .route("/saved/{name}", delete(delete_saved))
         .route("/detach", post(detach))

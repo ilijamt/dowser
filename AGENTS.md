@@ -2,8 +2,8 @@
 
 dowser is a memory scanner for the Steam Deck that aims at Cheat Engine parity. `dowserd` is a
 headless Rust daemon (`daemon/`). It runs on the Deck as root, scans the game's memory on every
-core, and serves a password-protected HTTP API and the web UI (`web/`: Vue 3, Pinia). A Decky
-plugin (`plugin/`) starts and stops it. Users drive it from a browser on another device.
+core, and serves a password-protected HTTP API and the web UI (`web/`: Vue 3, Pinia, OpenVue). A
+Decky plugin (`plugin/`) starts and stops it. Users drive it from a browser on another device.
 
 ## Rules
 
@@ -15,6 +15,7 @@ plugin (`plugin/`) starts and stops it. Users drive it from a browser on another
   from the repo root.
 - All code, comments and strings are in English.
 - Add a crate or an npm package only with a reason, and give that reason in the commit message.
+  UI dependencies need a permissive licence: OpenVue, never PrimeVue.
 - Minimal comments. A comment explains why; the code shows what. Change or delete a comment
   in the same edit as its code.
 

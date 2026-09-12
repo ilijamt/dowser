@@ -369,6 +369,16 @@ macro_rules! float_num {
 }
 float_num!(f32, f64);
 
+/// A hex number with an optional `0x` prefix.
+pub fn parse_hex(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    let hex = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .unwrap_or(t);
+    u64::from_str_radix(hex, 16).map_err(|_| format!("{t:?} is not a hex address"))
+}
+
 /// Parses `s` as `ty` and returns the bytes to write (little-endian for numbers).
 pub fn parse_bytes(ty: ValueType, s: &str) -> Result<Vec<u8>, String> {
     if ty == ValueType::All {

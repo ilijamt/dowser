@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::memory::{Memory, Paused};
 use crate::process::{Host, ProcInfo};
 use crate::scan::{self, Ctx, Progress, Request, ScanError, ScanSet};
-use crate::value::{MAX_PATTERN, ValueType, format_bytes, parse_bytes};
+use crate::value::{MAX_PATTERN, ValueType, format_bytes, parse_bytes, parse_hex};
 
 /// Most matches `write_all` will touch.
 pub const WRITE_ALL_MAX: u64 = 10_000;
@@ -27,12 +27,14 @@ fn busy() -> Error {
     Error::Conflict("a scan is running; stop it first".into())
 }
 
+/// An API address: hex with a required `0x`, so a decimal number is never misread.
 pub fn parse_addr(s: &str) -> Result<u64> {
     let t = s.trim();
-    t.strip_prefix("0x")
-        .or_else(|| t.strip_prefix("0X"))
-        .and_then(|h| u64::from_str_radix(h, 16).ok())
-        .ok_or_else(|| Error::BadRequest(format!("{t:?} is not a hex address like 0x7f12ab")))
+    let bad = || Error::BadRequest(format!("{t:?} is not a hex address like 0x7f12ab"));
+    if !(t.starts_with("0x") || t.starts_with("0X")) {
+        return Err(bad());
+    }
+    parse_hex(t).map_err(|_| bad())
 }
 
 pub fn fmt_addr(a: u64) -> String {
@@ -43,6 +45,17 @@ struct Target {
     pid: i32,
     name: String,
     mem: Arc<dyn Memory>,
+    /// Stopped by the user (Pause in the UI), until resumed or released.
+    paused: bool,
+}
+
+impl Drop for Target {
+    /// Releasing a process (detach, attaching another) never leaves it stopped.
+    fn drop(&mut self) {
+        if self.paused {
+            self.mem.resume();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -64,9 +77,28 @@ struct Watch {
     frozen: Option<Vec<u8>>,
 }
 
+/// Everything a scan thread needs, taken from the state when the scan starts.
+struct Job {
+    mem: Arc<dyn Memory>,
+    req: Request,
+    /// The results to filter; None for a first scan.
+    prev: Option<ScanSet>,
+    budget: u64,
+    keep_undo: bool,
+    first: Option<Arc<ScanSet>>,
+    /// What relative searches compare with instead of the previous values.
+    base: Option<Arc<ScanSet>>,
+    /// The tab the results go to.
+    tab: u32,
+}
+
+/// Most search tabs at once.
+pub const MAX_TABS: usize = 8;
+
+/// One search (Cheat Engine's scan tab): its own results and history.
 #[derive(Default)]
-struct State {
-    target: Option<Target>,
+struct Tab {
+    id: u32,
     results: Option<ScanSet>,
     summary: Option<Summary>,
     /// Results from before the last next scan, when the copy fitted in free memory.
@@ -75,11 +107,35 @@ struct State {
     first: Option<Arc<ScanSet>>,
     /// Named copies of earlier results to compare with (Cheat Engine's saved scans).
     saved: Vec<(String, Arc<ScanSet>)>,
-    scanning: bool,
     error: Option<String>,
     duration_ms: u64,
+}
+
+struct State {
+    target: Option<Target>,
+    /// Never empty.
+    tabs: Vec<Tab>,
+    next_tab: u32,
+    /// The tab whose scan is running; one scan runs at a time.
+    scanning: Option<u32>,
     watch: Vec<Watch>,
     next_id: u64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            target: None,
+            tabs: vec![Tab {
+                id: 1,
+                ..Tab::default()
+            }],
+            next_tab: 1,
+            scanning: None,
+            watch: Vec::new(),
+            next_id: 0,
+        }
+    }
 }
 
 pub struct Engine {
@@ -90,6 +146,69 @@ pub struct Engine {
     reserve: u64,
     mem_available: fn() -> Option<u64>,
     state: Mutex<State>,
+}
+
+impl State {
+    /// Index of tab `id`, or of the first tab when None.
+    fn tab_index(&self, id: Option<u32>) -> Result<usize> {
+        match id {
+            None => Ok(0),
+            Some(id) => self
+                .tabs
+                .iter()
+                .position(|t| t.id == id)
+                .ok_or_else(|| Error::NotFound(format!("no search tab {id}"))),
+        }
+    }
+
+    fn tab(&self, id: Option<u32>) -> Result<&Tab> {
+        Ok(&self.tabs[self.tab_index(id)?])
+    }
+
+    /// Tab `id`, unless its scan is running.
+    fn idle_tab(&mut self, id: Option<u32>) -> Result<&mut Tab> {
+        let i = self.tab_index(id)?;
+        if self.scanning == Some(self.tabs[i].id) {
+            return Err(busy());
+        }
+        Ok(&mut self.tabs[i])
+    }
+
+    /// A fresh state for another process (or none): one empty tab, no watch list.
+    fn released(&self, target: Option<Target>) -> Self {
+        Self {
+            target,
+            next_id: self.next_id,
+            ..Self::default()
+        }
+    }
+}
+
+impl Tab {
+    /// The first scan or the saved scan a relative next scan compares with, if any.
+    fn compare_base(&self, req: &Request) -> Result<Option<Arc<ScanSet>>> {
+        if self.results.is_none() || !req.op.relative() {
+            return Ok(None);
+        }
+        let name = req.compare_to.as_deref().filter(|n| !n.is_empty());
+        match (req.compare_first, name) {
+            (true, Some(_)) => Err(Error::BadRequest(
+                "compare to the first scan or to a saved scan, not both".into(),
+            )),
+            (true, None) => self.first.clone().map(Some).ok_or_else(|| {
+                Error::BadRequest(
+                    "the first scan's values were not kept (not enough free memory)".into(),
+                )
+            }),
+            (false, Some(n)) => self
+                .saved
+                .iter()
+                .find(|(s, _)| s == n)
+                .map(|(_, s)| Some(s.clone()))
+                .ok_or_else(|| Error::BadRequest(format!("no saved scan named {n:?}"))),
+            (false, None) => Ok(None),
+        }
+    }
 }
 
 /// `MemAvailable` from /proc/meminfo, in bytes.
@@ -117,9 +236,24 @@ pub struct ProcessStatus {
 }
 
 #[derive(Serialize)]
+pub struct TabInfo {
+    pub id: u32,
+    #[serde(rename = "type")]
+    pub ty: Option<ValueType>,
+    pub count: u64,
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
+    /// The tab the rest of the fields describe.
+    pub tab: u32,
+    pub tabs: Vec<TabInfo>,
+    /// The tab whose scan is running.
+    pub scanning_tab: Option<u32>,
     pub process: Option<ProcessStatus>,
+    /// The attached process is stopped (Pause).
+    pub paused: bool,
     pub scanning: bool,
     pub progress: f64,
     pub count: u64,
@@ -267,7 +401,7 @@ impl Engine {
 
     pub fn attach(&self, pid: i32) -> Result<(i32, String)> {
         let mut st = self.lock();
-        if st.scanning {
+        if st.scanning.is_some() {
             return Err(busy());
         }
         let mem = self.host.open(pid).map_err(|e| match e.kind() {
@@ -280,29 +414,40 @@ impl Engine {
             .ok()
             .and_then(|ps| ps.into_iter().find(|p| p.pid == pid))
             .map_or_else(|| pid.to_string(), |p| p.name);
-        *st = State {
-            target: Some(Target {
-                pid,
-                name: name.clone(),
-                mem,
-            }),
-            next_id: st.next_id,
-            ..State::default()
-        };
+        *st = st.released(Some(Target {
+            pid,
+            name: name.clone(),
+            mem,
+            paused: false,
+        }));
         Ok((pid, name))
     }
 
-    pub fn status(&self) -> Status {
+    /// The process, the scan in progress, and tab `tab`'s results.
+    pub fn status(&self, tab: Option<u32>) -> Result<Status> {
         let st = self.lock();
-        let s = st.summary;
-        Status {
+        let t = st.tab(tab)?;
+        let s = t.summary;
+        Ok(Status {
+            tab: t.id,
+            tabs: st
+                .tabs
+                .iter()
+                .map(|t| TabInfo {
+                    id: t.id,
+                    ty: t.summary.map(|s| s.ty),
+                    count: t.summary.map_or(0, |s| s.count),
+                })
+                .collect(),
+            scanning_tab: st.scanning,
             process: st.target.as_ref().map(|t| ProcessStatus {
                 pid: t.pid,
                 name: t.name.clone(),
                 alive: t.mem.alive(),
             }),
-            scanning: st.scanning,
-            progress: if st.scanning {
+            paused: st.target.as_ref().is_some_and(|t| t.paused),
+            scanning: st.scanning.is_some(),
+            progress: if st.scanning.is_some() {
                 self.progress.fraction()
             } else {
                 0.0
@@ -311,101 +456,139 @@ impl Engine {
             ty: s.map(|s| s.ty),
             aligned: s.is_none_or(|s| s.aligned),
             scans: s.map_or(0, |s| s.scans),
-            can_undo: st.undo.is_some(),
-            can_compare_first: st.first.is_some(),
-            saved: st.saved.iter().map(|(n, _)| n.clone()).collect(),
-            error: st.error.clone(),
-            duration_ms: st.duration_ms,
-        }
+            can_undo: t.undo.is_some(),
+            can_compare_first: t.first.is_some(),
+            saved: t.saved.iter().map(|(n, _)| n.clone()).collect(),
+            error: t.error.clone(),
+            duration_ms: t.duration_ms,
+        })
     }
 
-    pub fn start_scan(self: &Arc<Self>, req: Request) -> Result<()> {
+    pub fn add_tab(&self) -> Result<u32> {
+        let mut st = self.lock();
+        if st.tabs.len() >= MAX_TABS {
+            return Err(Error::BadRequest(format!("at most {MAX_TABS} search tabs")));
+        }
+        st.next_tab += 1;
+        let id = st.next_tab;
+        st.tabs.push(Tab {
+            id,
+            ..Tab::default()
+        });
+        Ok(id)
+    }
+
+    /// Closes a tab and frees its results; the last tab stays.
+    pub fn delete_tab(&self, id: u32) -> Result<()> {
+        let mut st = self.lock();
+        st.idle_tab(Some(id))?;
+        if st.tabs.len() == 1 {
+            return Err(Error::BadRequest(
+                "the last search tab cannot be closed".into(),
+            ));
+        }
+        st.tabs.retain(|t| t.id != id);
+        Ok(())
+    }
+
+    /// Stops or resumes the attached process.
+    pub fn set_paused(&self, on: bool) -> Result<()> {
+        let mut st = self.lock();
+        let t = st
+            .target
+            .as_mut()
+            .ok_or_else(|| Error::BadRequest("attach to a process first".into()))?;
+        if on {
+            t.mem
+                .pause()
+                .map_err(|e| Error::BadRequest(format!("pausing {}: {e}", t.name)))?;
+        } else {
+            t.mem.resume();
+        }
+        t.paused = on;
+        Ok(())
+    }
+
+    pub fn start_scan(self: &Arc<Self>, tab: Option<u32>, mut req: Request) -> Result<()> {
         let mut st = self.lock();
         let mem = Self::target_mem(&st)?;
-        if st.scanning {
+        // Already paused by the user: the scan must not resume it when it ends.
+        if st.target.as_ref().is_some_and(|t| t.paused) {
+            req.pause = false;
+        }
+        if st.scanning.is_some() {
             return Err(busy());
         }
-        scan::check(&req, st.results.as_ref()).map_err(Error::BadRequest)?;
-        let base = if st.results.is_some() && req.op.relative() {
-            let name = req.compare_to.as_deref().filter(|n| !n.is_empty());
-            match (req.compare_first, name) {
-                (true, Some(_)) => {
-                    return Err(Error::BadRequest(
-                        "compare to the first scan or to a saved scan, not both".into(),
-                    ));
-                }
-                (true, None) => match &st.first {
-                    Some(f) => Some(f.clone()),
-                    None => {
-                        return Err(Error::BadRequest(
-                            "the first scan's values were not kept (not enough free memory)".into(),
-                        ));
-                    }
-                },
-                (false, Some(n)) => match st.saved.iter().find(|(s, _)| s == n) {
-                    Some((_, s)) => Some(s.clone()),
-                    None => {
-                        return Err(Error::BadRequest(format!("no saved scan named {n:?}")));
-                    }
-                },
-                (false, None) => None,
-            }
-        } else {
-            None
+        let t = st.idle_tab(tab)?;
+        scan::check(&req, t.results.as_ref()).map_err(Error::BadRequest)?;
+        let base = t.compare_base(&req)?;
+        let budget = match t.results {
+            None => self.first_scan_budget(&*mem, &req)?,
+            Some(_) => u64::MAX,
         };
 
-        let prev = st.results.take();
+        let prev = t.results.take();
         // Free the old copy before measuring memory for the new one.
-        st.undo = None;
+        t.undo = None;
         let keep_undo = prev.as_ref().is_some_and(|r| self.fits(r.cost()));
         if prev.is_none() {
-            st.first = None;
+            t.first = None;
         }
-        let first = st.first.clone();
-        let mut budget = u64::MAX;
-        if prev.is_none() {
-            if let Some(avail) = (self.mem_available)() {
-                budget = avail.saturating_sub(self.reserve);
-            }
-            if req.op == scan::Op::Any {
-                let regions = mem
-                    .regions()
-                    .map_err(|e| Error::BadRequest(format!("reading the memory map: {e}")))?;
-                let need = scan::snapshot_cost(&regions, &req);
-                if need > budget {
-                    return Err(Error::BadRequest(format!(
-                        "not enough free memory for an unknown-value scan: it needs {} MB, {} MB are free after leaving {} MB to the game",
-                        need >> 20,
-                        budget >> 20,
-                        self.reserve >> 20
-                    )));
-                }
-            }
-        }
-        st.scanning = true;
-        st.error = None;
+        t.error = None;
+        let job = Job {
+            first: t.first.clone(),
+            tab: t.id,
+            mem,
+            req,
+            prev,
+            budget,
+            keep_undo,
+            base,
+        };
+        st.scanning = Some(job.tab);
         self.progress.start(0);
         drop(st);
 
         let me = self.clone();
         std::thread::Builder::new()
             .name("scan".into())
-            .spawn(move || me.run_scan(mem, req, prev, budget, keep_undo, first, base))
+            .spawn(move || me.run_scan(job))
             .map_err(|e| Error::BadRequest(format!("starting the scan: {e}")))?;
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_scan(
-        &self,
-        mem: Arc<dyn Memory>,
-        req: Request,
-        prev: Option<ScanSet>,
-        budget: u64,
-        keep_undo: bool,
-        first: Option<Arc<ScanSet>>,
-        base: Option<Arc<ScanSet>>,
-    ) {
+    /// Memory a first scan's results may use; an unknown-value scan that would not fit
+    /// is refused up front.
+    fn first_scan_budget(&self, mem: &dyn Memory, req: &Request) -> Result<u64> {
+        let budget = (self.mem_available)().map_or(u64::MAX, |a| a.saturating_sub(self.reserve));
+        if req.op == scan::Op::Any {
+            let regions = mem
+                .regions()
+                .map_err(|e| Error::BadRequest(format!("reading the memory map: {e}")))?;
+            let need = scan::snapshot_cost(&regions, req);
+            if need > budget {
+                return Err(Error::BadRequest(format!(
+                    "not enough free memory for an unknown-value scan: it needs {} MB, {} MB are free after leaving {} MB to the game",
+                    need >> 20,
+                    budget >> 20,
+                    self.reserve >> 20
+                )));
+            }
+        }
+        Ok(budget)
+    }
+
+    fn run_scan(&self, job: Job) {
+        let Job {
+            mem,
+            req,
+            prev,
+            budget,
+            keep_undo,
+            first,
+            base,
+            tab,
+        } = job;
         let started = Instant::now();
         let ctx = Ctx {
             mem: &*mem,
@@ -447,20 +630,29 @@ impl Engine {
             Some(Err(e)) => error.or(Some(format!(
                 "could not pause the game ({e}); it kept running during the scan"
             ))),
-            // Resumes the game before the results are published.
+            // Resumes the game before the results are published, unless the user paused
+            // it meanwhile.
             p => {
-                drop(p);
+                if self.lock().target.as_ref().is_some_and(|t| t.paused) {
+                    std::mem::forget(p);
+                } else {
+                    drop(p);
+                }
                 error
             }
         };
         let mut st = self.lock();
-        st.summary = results.as_ref().map(summarize);
-        st.results = results;
-        st.undo = undo;
-        st.first = kept_first;
-        st.error = error;
-        st.duration_ms = started.elapsed().as_millis() as u64;
-        st.scanning = false;
+        st.scanning = None;
+        // The tab cannot be closed, nor the process changed, while its scan runs.
+        let Ok(t) = st.idle_tab(Some(tab)) else {
+            return;
+        };
+        t.summary = results.as_ref().map(summarize);
+        t.results = results;
+        t.undo = undo;
+        t.first = kept_first;
+        t.error = error;
+        t.duration_ms = started.elapsed().as_millis() as u64;
     }
 
     pub fn stop(&self) {
@@ -469,22 +661,19 @@ impl Engine {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    pub fn reset(&self) -> Result<()> {
+    /// Drops tab `tab`'s results, history and saved scans.
+    pub fn reset(&self, tab: Option<u32>) -> Result<()> {
         let mut st = self.lock();
-        if st.scanning {
-            return Err(busy());
-        }
-        st.results = None;
-        st.summary = None;
-        st.undo = None;
-        st.first = None;
-        st.saved.clear();
-        st.error = None;
+        let t = st.idle_tab(tab)?;
+        *t = Tab {
+            id: t.id,
+            ..Tab::default()
+        };
         Ok(())
     }
 
     /// Keeps a named copy of the current results to compare later scans with.
-    pub fn save_scan(&self, name: &str) -> Result<()> {
+    pub fn save_scan(&self, tab: Option<u32>, name: &str) -> Result<()> {
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 40 {
             return Err(Error::BadRequest(
@@ -492,10 +681,8 @@ impl Engine {
             ));
         }
         let mut st = self.lock();
-        if st.scanning {
-            return Err(busy());
-        }
-        let r = st
+        let t = st.idle_tab(tab)?;
+        let r = t
             .results
             .as_ref()
             .ok_or_else(|| Error::BadRequest("no results to save".into()))?;
@@ -506,61 +693,56 @@ impl Engine {
             )));
         }
         let copy = Arc::new(r.clone());
-        st.saved.retain(|(n, _)| n != name);
-        st.saved.push((name.to_string(), copy));
+        t.saved.retain(|(n, _)| n != name);
+        t.saved.push((name.to_string(), copy));
         Ok(())
     }
 
-    pub fn delete_saved(&self, name: &str) -> Result<()> {
+    pub fn delete_saved(&self, tab: Option<u32>, name: &str) -> Result<()> {
         let mut st = self.lock();
-        let before = st.saved.len();
-        st.saved.retain(|(n, _)| n != name);
-        if st.saved.len() == before {
+        let i = st.tab_index(tab)?;
+        let t = &mut st.tabs[i];
+        let before = t.saved.len();
+        t.saved.retain(|(n, _)| n != name);
+        if t.saved.len() == before {
             return Err(Error::NotFound(format!("no saved scan named {name:?}")));
         }
         Ok(())
     }
 
     /// Restores the results from before the last next scan.
-    pub fn undo(&self) -> Result<()> {
+    pub fn undo(&self, tab: Option<u32>) -> Result<()> {
         let mut st = self.lock();
-        if st.scanning {
-            return Err(busy());
-        }
-        let prev = st.undo.take().ok_or_else(|| {
+        let t = st.idle_tab(tab)?;
+        let prev = t.undo.take().ok_or_else(|| {
             Error::BadRequest("nothing to undo: no next scan was kept since the last change".into())
         })?;
-        st.summary = Some(summarize(&prev));
-        st.results = Some(prev);
-        st.error = None;
+        t.summary = Some(summarize(&prev));
+        t.results = Some(prev);
+        t.error = None;
         Ok(())
     }
 
     /// Releases the process: closes its memory, drops results and the watch list.
     pub fn detach(&self) -> Result<()> {
         let mut st = self.lock();
-        if st.scanning {
+        if st.scanning.is_some() {
             return Err(busy());
         }
-        *st = State {
-            next_id: st.next_id,
-            ..State::default()
-        };
+        *st = st.released(None);
         Ok(())
     }
 
-    pub fn results(&self, offset: u64, limit: usize) -> Result<Page> {
-        let st = self.lock();
-        if st.scanning {
-            return Err(busy());
-        }
-        let Some(r) = &st.results else {
+    pub fn results(&self, tab: Option<u32>, offset: u64, limit: usize) -> Result<Page> {
+        let mut st = self.lock();
+        let mem = Self::target_mem(&st)?;
+        let t = st.idle_tab(tab)?;
+        let Some(r) = &t.results else {
             return Ok(Page {
                 total: 0,
                 items: Vec::new(),
             });
         };
-        let mem = Self::target_mem(&st)?;
         let items = r
             .page(offset, limit)
             .into_iter()
@@ -585,12 +767,11 @@ impl Engine {
             .map_err(|e| Error::BadRequest(format!("writing {}: {e}", fmt_addr(addr))))
     }
 
-    pub fn write_all(&self, value: &str) -> Result<WriteAll> {
-        let st = self.lock();
-        if st.scanning {
-            return Err(busy());
-        }
+    pub fn write_all(&self, tab: Option<u32>, value: &str) -> Result<WriteAll> {
+        let mut st = self.lock();
+        let mem = Self::target_mem(&st)?;
         let r = st
+            .idle_tab(tab)?
             .results
             .as_ref()
             .ok_or_else(|| Error::BadRequest("no results to write".into()))?;
@@ -615,7 +796,6 @@ impl Engine {
                     .unwrap_or_else(|| "the value fits none of the types".into()),
             ));
         }
-        let mem = Self::target_mem(&st)?;
         let mut out = WriteAll {
             written: 0,
             failed: 0,
@@ -670,10 +850,11 @@ impl Engine {
                     "the length must be 1 to {MAX_PATTERN} bytes"
                 )));
             }
+            // The length from whichever search found a value of this type.
             (true, None) => st
-                .results
-                .as_ref()
-                .and_then(|r| r.size_of(ty))
+                .tabs
+                .iter()
+                .find_map(|t| t.results.as_ref()?.size_of(ty))
                 .ok_or_else(|| Error::BadRequest("give the length in bytes".into()))?,
         };
         st.next_id += 1;

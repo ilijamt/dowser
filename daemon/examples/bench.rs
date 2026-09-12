@@ -6,8 +6,7 @@
 use std::time::Instant;
 
 use dowserd::memory::{FakeMemory, Memory};
-use dowserd::scan::{Ctx, Op, Progress, Request, Results, first_scan, rescan};
-use dowserd::value::ValueType;
+use dowserd::scan::{Ctx, Op, Progress, Request, ScanSet, first_scan_set, rescan_set};
 
 const SIZE: usize = 1 << 30;
 const PLANT: i32 = 12345;
@@ -29,22 +28,9 @@ fn fill(buf: &mut [u8]) {
 
 fn req(op: Op, value: &str) -> Request {
     Request {
-        ty: ValueType::Int32,
         op,
         value: value.into(),
-        value2: String::new(),
-        aligned: true,
-        rounding: Default::default(),
-        pause: false,
-        case_sensitive: true,
-        not: false,
-        compare_first: false,
-        compare_to: None,
-        regions: Default::default(),
-        start: None,
-        end: None,
-        alignment: None,
-        last_digits: None,
+        ..Default::default()
     }
 }
 
@@ -76,36 +62,36 @@ fn run(mem: &dyn Memory, poke: &dyn Fn(usize, i32)) {
     println!("workers: {workers}");
 
     let r = time("first scan eq (no matches)", || {
-        first_scan(&ctx, &req(Op::Eq, "-7")).unwrap()
+        first_scan_set(&ctx, &req(Op::Eq, "-7")).unwrap()
     });
     report(&r);
     let mut r = time("first scan eq (2 M matches)", || {
-        first_scan(&ctx, &req(Op::Eq, &PLANT.to_string())).unwrap()
+        first_scan_set(&ctx, &req(Op::Eq, &PLANT.to_string())).unwrap()
     });
     report(&r);
     time("rescan list unchanged (2 M)", || {
-        rescan(&ctx, &req(Op::Unchanged, ""), &mut r, None).unwrap()
+        rescan_set(&ctx, &req(Op::Unchanged, ""), &mut r, None).unwrap()
     });
     report(&r);
 
     let mut r = time("first scan any (snapshot)", || {
-        first_scan(&ctx, &req(Op::Any, "")).unwrap()
+        first_scan_set(&ctx, &req(Op::Any, "")).unwrap()
     });
     report(&r);
     time("rescan snapshot unchanged", || {
-        rescan(&ctx, &req(Op::Unchanged, ""), &mut r, None).unwrap()
+        rescan_set(&ctx, &req(Op::Unchanged, ""), &mut r, None).unwrap()
     });
     report(&r);
     for i in 0..1000 {
         poke((i * 1_000_003) & !3, 1);
     }
     time("rescan snapshot changed (1000)", || {
-        rescan(&ctx, &req(Op::Changed, ""), &mut r, None).unwrap()
+        rescan_set(&ctx, &req(Op::Changed, ""), &mut r, None).unwrap()
     });
     report(&r);
 }
 
-fn report(r: &Results) {
+fn report(r: &ScanSet) {
     println!(
         "    {} matches, {:.1} MB held",
         r.count(),

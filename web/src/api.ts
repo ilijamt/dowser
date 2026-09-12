@@ -21,7 +21,11 @@ export interface ProcessInfo {
 
 export interface Status {
   process: ProcessInfo | null
+  paused: boolean
+  tab: number
+  tabs: TabInfo[]
   scanning: boolean
+  scanningTab: number | null
   progress: number
   count: number
   type: ValueType | null
@@ -32,6 +36,12 @@ export interface Status {
   saved: string[]
   error: string
   durationMs: number
+}
+
+export interface TabInfo {
+  id: number
+  type: ValueType | null
+  count: number
 }
 
 export interface Proc {
@@ -152,20 +162,27 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return (text ? JSON.parse(text) : undefined) as T
 }
 
+// Per-search routes take the tab; without one the daemon uses the first tab.
+const t = (tab?: number, sep = '?') => (tab === undefined ? '' : `${sep}tab=${tab}`)
+
 export const api = {
-  status: () => request<Status>('GET', '/api/status'),
+  status: (tab?: number) => request<Status>('GET', `/api/status${t(tab)}`),
   processes: () => request<Proc[]>('GET', '/api/processes'),
   modules: () => request<Module[]>('GET', '/api/modules'),
   attach: (pid: number) => request<ProcessInfo>('POST', '/api/attach', { pid }),
-  scan: (req: ScanRequest) => request<void>('POST', '/api/scan', req),
+  scan: (tab: number | undefined, req: ScanRequest) => request<void>('POST', `/api/scan${t(tab)}`, req),
   stop: () => request<void>('POST', '/api/stop'),
-  reset: () => request<void>('POST', '/api/reset'),
-  undo: () => request<void>('POST', '/api/undo'),
+  reset: (tab?: number) => request<void>('POST', `/api/reset${t(tab)}`),
+  undo: (tab?: number) => request<void>('POST', `/api/undo${t(tab)}`),
+  addTab: () => request<{ id: number }>('POST', '/api/tabs'),
+  closeTab: (id: number) => request<void>('DELETE', `/api/tabs/${id}`),
   detach: () => request<void>('POST', '/api/detach'),
-  saveScan: (name: string) => request<void>('POST', '/api/saved', { name }),
-  deleteSaved: (name: string) => request<void>('DELETE', `/api/saved/${encodeURIComponent(name)}`),
-  results: (offset: number, limit: number) =>
-    request<Results>('GET', `/api/results?offset=${offset}&limit=${limit}`),
+  pause: (paused: boolean) => request<void>('POST', '/api/pause', { paused }),
+  saveScan: (tab: number | undefined, name: string) => request<void>('POST', `/api/saved${t(tab)}`, { name }),
+  deleteSaved: (tab: number | undefined, name: string) =>
+    request<void>('DELETE', `/api/saved/${encodeURIComponent(name)}${t(tab)}`),
+  results: (tab: number | undefined, offset: number, limit: number) =>
+    request<Results>('GET', `/api/results?offset=${offset}&limit=${limit}${t(tab, '&')}`),
   write: (address: string, type: ValueType, value: string) =>
     request<void>('POST', '/api/write', { address, type, value }),
   watch: () => request<WatchItem[]>('GET', '/api/watch'),

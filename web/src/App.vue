@@ -1,9 +1,17 @@
 <script setup lang="ts">
 import { computed, watch } from 'vue'
+import Button from 'openvue/button'
+import Message from 'openvue/message'
+import Tab from 'openvue/tab'
+import TabList from 'openvue/tablist'
+import Tabs from 'openvue/tabs'
+import Tag from 'openvue/tag'
 import ConnectForm from './components/ConnectForm.vue'
 import ProcessList from './components/ProcessList.vue'
 import ScanPanel from './components/ScanPanel.vue'
 import WatchList from './components/WatchList.vue'
+import type { TabInfo } from './api'
+import { TYPE_LABELS } from './format'
 import { useScanStore } from './stores/scan'
 import { useSessionStore } from './stores/session'
 import { useWatchStore } from './stores/watch'
@@ -13,6 +21,8 @@ const scan = useScanStore()
 const watchStore = useWatchStore()
 
 const picker = computed(() => s.picking || !scan.status?.process)
+const proc = computed(() => scan.status?.process)
+const tabs = computed(() => scan.status?.tabs ?? [])
 
 async function detach() {
   await scan.detach()
@@ -25,6 +35,12 @@ function openPicker() {
   void s.loadProcesses()
 }
 
+// Named by the daemon's tab id, so a tab keeps its name when others close.
+function tabLabel(t: TabInfo) {
+  const what = t.type ? `${TYPE_LABELS[t.type]}: ${t.count.toLocaleString()}` : 'new'
+  return `Scan ${t.id} (${what})`
+}
+
 watch(
   () => s.connected,
   (on) => (on ? scan.start() : scan.stop()),
@@ -33,32 +49,77 @@ watch(
 
 <template>
   <header class="topbar">
-    <strong>dowser</strong>
+    <strong class="brand">dowser</strong>
     <template v-if="s.connected">
-      <span class="mono">{{ s.address }}</span>
-      <span class="muted">
-        {{ scan.status?.process ? `${scan.status.process.name} (PID ${scan.status.process.pid})${scan.status.process.alive === false ? ' - process exited' : ''}` : 'no process attached' }}
+      <span class="mono muted">{{ s.address }}</span>
+      <span v-if="proc" class="proc">
+        {{ proc.name }} <span class="muted">PID {{ proc.pid }}</span>
+        <Tag v-if="proc.alive === false" severity="danger" value="exited" />
+        <Tag v-else-if="scan.status?.paused" severity="warn" value="paused" />
       </span>
-      <button v-if="!picker" class="push" @click="openPicker">Change process</button>
-      <button
-        v-if="scan.status?.process"
+      <span v-else class="muted">no process attached</span>
+      <span class="push"></span>
+      <Button v-if="!picker" label="Change process" size="small" severity="secondary" @click="openPicker" />
+      <Button
+        v-if="proc"
+        :label="scan.status?.paused ? 'Resume game' : 'Pause game'"
+        :aria-pressed="scan.status?.paused"
+        size="small"
+        severity="secondary"
+        title="Stop or resume the game (SIGSTOP / SIGCONT)"
+        @click="scan.setPaused(!scan.status?.paused)"
+      />
+      <Button
+        v-if="proc"
+        label="Detach"
+        size="small"
+        severity="secondary"
         :disabled="scan.scanning"
         title="Release the process: drops results and the watch list, stops freezing"
         @click="detach"
-      >
-        Detach
-      </button>
-      <button :class="{ push: picker }" @click="s.disconnect()">Disconnect</button>
+      />
+      <Button label="Disconnect" size="small" severity="secondary" text @click="s.disconnect()" />
     </template>
   </header>
 
-  <p v-if="s.error" class="banner error" role="alert">{{ s.error }}</p>
+  <Message v-if="s.error" severity="error" class="banner" closable @close="s.error = ''">{{ s.error }}</Message>
 
   <main v-if="s.connected && picker" class="picker">
     <ProcessList />
   </main>
   <main v-else-if="s.connected" class="layout">
-    <ScanPanel />
+    <section class="card searches">
+      <div class="tabbar">
+        <Tabs :value="scan.tab ?? 0" scrollable @update:value="scan.select(Number($event))">
+          <TabList>
+            <Tab v-for="t in tabs" :key="t.id" :value="t.id">
+              {{ tabLabel(t) }}
+              <span v-if="scan.status?.scanningTab === t.id" class="dot" title="Scanning"></span>
+            </Tab>
+          </TabList>
+        </Tabs>
+        <Button
+          label="New scan"
+          size="small"
+          text
+          :disabled="tabs.length >= 8"
+          title="Start another independent search"
+          @click="scan.addTab()"
+        />
+        <Button
+          v-if="tabs.length > 1"
+          label="Close scan"
+          size="small"
+          text
+          severity="secondary"
+          :disabled="scan.busy"
+          @click="scan.tab !== undefined && scan.closeTab(scan.tab)"
+        />
+      </div>
+      <KeepAlive :max="8">
+        <ScanPanel :key="scan.tab" />
+      </KeepAlive>
+    </section>
     <WatchList />
   </main>
   <ConnectForm v-else />
@@ -68,18 +129,26 @@ watch(
 .topbar {
   display: flex;
   align-items: center;
-  gap: 1rem;
+  flex-wrap: wrap;
+  gap: 0.75rem;
   padding: 0.5rem 1rem;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--p-content-border-color);
+  background: var(--p-content-background);
 }
-.topbar .push {
+.brand {
+  font-size: 1.1rem;
+  color: var(--p-primary-color);
+}
+.proc {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.push {
   margin-left: auto;
 }
 .banner {
-  margin: 0.5rem 1rem 0;
-  padding: 0.5rem 0.75rem;
-  border: 1px solid var(--danger);
-  border-radius: 6px;
+  margin: 0.75rem 1rem 0;
 }
 .picker {
   max-width: 48rem;
@@ -91,5 +160,27 @@ watch(
   gap: 1rem;
   padding: 1rem;
   min-width: 0;
+}
+.searches {
+  padding-top: 0.25rem;
+}
+.tabbar {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  margin-bottom: 1rem;
+}
+.tabbar :deep(.p-tabs) {
+  flex: 1;
+  min-width: 0;
+}
+.dot {
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  margin-left: 0.35rem;
+  border-radius: 50%;
+  background: var(--p-primary-color);
+  vertical-align: middle;
 }
 </style>

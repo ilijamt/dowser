@@ -8,8 +8,10 @@ device. On the Deck, a Decky plugin starts and stops it and holds its settings.
 
 ## What it does
 
-- Value scans in the style of Cheat Engine: every numeric type; exact, range, unknown
-  initial value, changed, increased by and the rest.
+- Value scans in the style of Cheat Engine: every numeric type, byte arrays with
+  wildcards, UTF-8 and UTF-16 strings, all types at once; exact, range, unknown initial
+  value, changed, increased by and the rest; undo, compare to first scan, saved scans,
+  several search tabs.
 - An address list with freeze.
 
 ## Build

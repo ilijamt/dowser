@@ -1,6 +1,6 @@
 use super::*;
 use crate::memory::FakeMemory;
-use crate::value::format_bytes;
+use crate::value::{Num, Rounding, format_bytes};
 
 const BASE: u64 = 0x10000;
 
@@ -29,18 +29,27 @@ fn req(ty: ValueType, op: Op, value: &str, value2: &str, aligned: bool) -> Reque
         value: value.into(),
         value2: value2.into(),
         aligned,
-        rounding: Default::default(),
-        pause: false,
-        case_sensitive: true,
-        not: false,
-        compare_first: false,
-        compare_to: None,
-        regions: Default::default(),
-        start: None,
-        end: None,
-        alignment: None,
-        last_digits: None,
+        ..Default::default()
     }
+}
+
+/// A single-type first scan.
+fn first_scan(ctx: &Ctx, req: &Request) -> Result<Results, ScanError> {
+    Ok(first_scan_set(ctx, req)?.parts.remove(0))
+}
+
+/// A single-type rescan, comparing with `first` when given.
+fn rescan(
+    ctx: &Ctx,
+    req: &Request,
+    results: &mut Results,
+    first: Option<&Results>,
+) -> Result<(), ScanError> {
+    let mut set = ScanSet::from(results.clone());
+    let base = first.map(|f| ScanSet::from(f.clone()));
+    let out = rescan_set(ctx, req, &mut set, base.as_ref());
+    *results = set.parts.remove(0);
+    out
 }
 
 struct Env {
@@ -377,8 +386,7 @@ fn budget_and_cancel() {
         Again {
             ctx: &ctx,
             segs: &mut segs,
-            size: 4,
-            step: 4,
+            lay: Layout { size: 4, step: 4 },
             block: Some(false),
             first: None,
         },

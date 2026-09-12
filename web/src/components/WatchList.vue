@@ -1,5 +1,10 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
+import Button from 'openvue/button'
+import Column from 'openvue/column'
+import DataTable from 'openvue/datatable'
+import InputText from 'openvue/inputtext'
+import ToggleSwitch from 'openvue/toggleswitch'
 import { TYPE_LABELS, isInt, showValue, wireValue } from '../format'
 import { useScanStore } from '../stores/scan'
 import { useWatchStore } from '../stores/watch'
@@ -31,55 +36,54 @@ async function commitLabel(it: WatchItem) {
 <template>
   <section class="card watch">
     <h2>Watch list</h2>
-    <p v-if="!w.items.length" class="muted">Nothing saved. Add addresses from the scan results.</p>
-    <div v-else class="scroll">
-      <table>
-        <thead>
-          <tr>
-            <th scope="col">Label</th>
-            <th scope="col">Address</th>
-            <th scope="col">Type</th>
-            <th scope="col">Value</th>
-            <th scope="col">Freeze</th>
-            <th scope="col"><span class="visually-hidden">Remove</span></th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="it in w.items" :key="it.id">
-            <td>
-              <input
-                :value="labels[it.id] ?? it.label"
-                :aria-label="`Label for ${it.address}`"
-                @input="labels[it.id] = ($event.target as HTMLInputElement).value"
-                @change="commitLabel(it)"
-              />
-            </td>
-            <td class="mono">{{ it.address }}</td>
-            <td>{{ TYPE_LABELS[it.type] }}</td>
-            <td>
-              <input
-                class="mono"
-                size="12"
-                :value="values[it.id] ?? showValue(it.value, it.type, scan.hex && isInt(it.type))"
-                :aria-label="`Value of ${it.address}`"
-                @input="values[it.id] = ($event.target as HTMLInputElement).value"
-                @change="commitValue(it)"
-                @blur="delete values[it.id]"
-              />
-            </td>
-            <td>
-              <input
-                type="checkbox"
-                :checked="it.frozen"
-                :aria-label="`Freeze ${it.address}`"
-                @change="w.patch(it.id, { frozen: ($event.target as HTMLInputElement).checked })"
-              />
-            </td>
-            <td><button type="button" @click="w.remove(it.id)">Remove</button></td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+    <DataTable :value="w.items" data-key="id" size="small" striped-rows>
+      <Column header="Label">
+        <template #body="{ data }">
+          <InputText
+            :model-value="labels[data.id] ?? data.label"
+            size="small"
+            :aria-label="`Label for ${data.address}`"
+            @update:model-value="labels[data.id] = $event ?? ''"
+            @change="commitLabel(data)"
+          />
+        </template>
+      </Column>
+      <Column header="Address">
+        <template #body="{ data }"><span class="mono">{{ data.address }}</span></template>
+      </Column>
+      <Column header="Type">
+        <template #body="{ data }">{{ TYPE_LABELS[data.type as WatchItem['type']] }}</template>
+      </Column>
+      <Column header="Value">
+        <template #body="{ data }">
+          <InputText
+            class="mono"
+            size="small"
+            :model-value="values[data.id] ?? showValue(data.value, data.type, scan.hex && isInt(data.type))"
+            :aria-label="`Value of ${data.address}`"
+            @update:model-value="values[data.id] = $event ?? ''"
+            @change="commitValue(data)"
+            @blur="delete values[data.id]"
+          />
+        </template>
+      </Column>
+      <Column header="Freeze">
+        <template #body="{ data }">
+          <ToggleSwitch
+            :model-value="data.frozen"
+            :aria-label="`Freeze ${data.address}`"
+            @update:model-value="w.patch(data.id, { frozen: $event })"
+          />
+        </template>
+      </Column>
+      <Column>
+        <template #header><span class="visually-hidden">Remove</span></template>
+        <template #body="{ data }">
+          <Button label="Remove" size="small" severity="danger" text @click="w.remove(data.id)" />
+        </template>
+      </Column>
+      <template #empty><span class="muted">Nothing saved. Add addresses from the scan results.</span></template>
+    </DataTable>
   </section>
 </template>
 
@@ -87,9 +91,6 @@ async function commitLabel(it: WatchItem) {
 .watch {
   display: flex;
   flex-direction: column;
-  gap: 0.5rem;
-}
-p {
-  margin: 0;
+  gap: 0.75rem;
 }
 </style>

@@ -204,6 +204,14 @@ scan '{"type":"int32","op":"eq","value":"4243","pause":true}'
 pass "paused scan found the counter"
 check "target running after paused scan" R_or_S "$(awk '{print ($3 == "T" ? "T" : "R_or_S")}' /proc/"$TARGET_PID"/stat)"
 check "target answers after paused scan" 4243 "$(tfield counter)"
+state() { awk '{print $3}' /proc/"$TARGET_PID"/stat; }
+api POST /api/pause '{"paused":true}'
+check "pause -> 2xx" 2 "$(echo "$CODE" | cut -c1)"
+check "target stopped while paused" T "$(state)"
+api GET /api/status
+check "status paused" true "$(body .paused)"
+api POST /api/pause '{"paused":false}'
+check "target running after resume" R_or_S "$(state | awk '{print ($1 == "T" ? "T" : "R_or_S")}')"
 
 # --- unknown-value flow ---
 api POST /api/reset
