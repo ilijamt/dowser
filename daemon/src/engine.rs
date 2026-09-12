@@ -5,14 +5,24 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::location::{Location, Modules};
 use crate::memory::{Memory, Paused};
+use crate::pointers::Phase;
+
+mod pointer_tabs;
+pub mod saved;
+mod watch_files;
 use crate::process::{Host, ProcInfo};
 use crate::scan::{self, Ctx, Progress, Request, ScanError, ScanSet};
 use crate::value::{MAX_PATTERN, ValueType, format_bytes, parse_bytes, parse_hex};
+use pointer_tabs::PointerTab;
+pub use pointer_tabs::{PathItem, PathPage, PointerStatus};
 
 /// Most matches `write_all` will touch.
 pub const WRITE_ALL_MAX: u64 = 10_000;
 const FREEZE_EVERY: Duration = Duration::from_millis(100);
+/// How often a missing module name may reload the module list (a DLL loaded later).
+const MODULES_REFRESH: Duration = Duration::from_secs(1);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -25,6 +35,10 @@ type Result<T> = std::result::Result<T, Error>;
 
 fn busy() -> Error {
     Error::Conflict("a scan is running; stop it first".into())
+}
+
+fn pointer_busy() -> Error {
+    Error::Conflict("a pointer scan is running; stop it first".into())
 }
 
 /// An API address: hex with a required `0x`, so a decimal number is never misread.
@@ -47,6 +61,26 @@ struct Target {
     mem: Arc<dyn Memory>,
     /// Stopped by the user (Pause in the UI), until resumed or released.
     paused: bool,
+    /// Loaded on first use; see `Target::modules`.
+    modules: Option<(Modules, Instant)>,
+}
+
+impl Target {
+    /// The module list, reloaded (at most once a second) when one of `names` is missing.
+    fn modules<'a>(&mut self, mut names: impl Iterator<Item = &'a str>) -> &Modules {
+        let stale = match &self.modules {
+            None => true,
+            Some((m, at)) => at.elapsed() >= MODULES_REFRESH && names.any(|n| m.find(n).is_none()),
+        };
+        if stale {
+            let m = Modules::load(&*self.mem, &self.name).unwrap_or_else(|_| Modules {
+                ptr_size: 8,
+                ..Modules::default()
+            });
+            self.modules = Some((m, Instant::now()));
+        }
+        &self.modules.as_ref().expect("just loaded").0
+    }
 }
 
 impl Drop for Target {
@@ -68,14 +102,19 @@ struct Summary {
 
 struct Watch {
     id: u64,
-    address: u64,
+    loc: Location,
     ty: ValueType,
     /// Bytes shown and frozen: the type's size, or a byte array's or string's length.
     size: usize,
     label: String,
+    /// The group (folder) the entry is shown in; empty for none.
+    group: String,
     /// Bytes the freezer writes every tick.
     frozen: Option<Vec<u8>>,
 }
+
+/// The target's memory and each watch entry's address (None: unresolved).
+type Resolved = (Arc<dyn Memory>, Vec<Option<u64>>);
 
 /// Everything a scan thread needs, taken from the state when the scan starts.
 struct Job {
@@ -92,6 +131,18 @@ struct Job {
     tab: u32,
 }
 
+/// A tab or group name: trimmed, at most 32 characters, no control characters; empty
+/// means none.
+fn short_name(name: &str, what: &str) -> Result<String> {
+    let n = name.trim();
+    if n.chars().count() > 32 || n.chars().any(char::is_control) {
+        return Err(Error::BadRequest(format!(
+            "{what} names are at most 32 characters, without control characters"
+        )));
+    }
+    Ok(n.into())
+}
+
 /// Most search tabs at once.
 pub const MAX_TABS: usize = 8;
 
@@ -99,6 +150,8 @@ pub const MAX_TABS: usize = 8;
 #[derive(Default)]
 struct Tab {
     id: u32,
+    /// The user's label; empty shows the default.
+    name: String,
     results: Option<ScanSet>,
     summary: Option<Summary>,
     /// Results from before the last next scan, when the copy fitted in free memory.
@@ -118,6 +171,12 @@ struct State {
     next_tab: u32,
     /// The tab whose scan is running; one scan runs at a time.
     scanning: Option<u32>,
+    /// The running pointer job's tab and step; it shares the one-job-at-a-time rule
+    /// with scans.
+    pointer_job: Option<(u32, Phase)>,
+    /// Pointer scan tabs; never empty.
+    ptabs: Vec<PointerTab>,
+    next_ptab: u32,
     watch: Vec<Watch>,
     next_id: u64,
 }
@@ -132,6 +191,9 @@ impl Default for State {
             }],
             next_tab: 1,
             scanning: None,
+            pointer_job: None,
+            ptabs: vec![PointerTab::new(1)],
+            next_ptab: 1,
             watch: Vec::new(),
             next_id: 0,
         }
@@ -146,9 +208,22 @@ pub struct Engine {
     reserve: u64,
     mem_available: fn() -> Option<u64>,
     state: Mutex<State>,
+    /// `--data`: where saved lists go; unset, saving and loading are refused.
+    data: std::sync::OnceLock<std::path::PathBuf>,
 }
 
 impl State {
+    /// Refuses while a scan or pointer scan runs.
+    fn idle(&self) -> Result<()> {
+        if self.scanning.is_some() {
+            return Err(busy());
+        }
+        if self.pointer_job.is_some() {
+            return Err(pointer_busy());
+        }
+        Ok(())
+    }
+
     /// Index of tab `id`, or of the first tab when None.
     fn tab_index(&self, id: Option<u32>) -> Result<usize> {
         match id {
@@ -175,10 +250,14 @@ impl State {
     }
 
     /// A fresh state for another process (or none): one empty tab, no watch list.
-    fn released(&self, target: Option<Target>) -> Self {
+    /// Pointer paths are kept: they name modules, not addresses, so they apply to the
+    /// game's next run too (Cheat Engine's pointer rescan after a restart).
+    fn released(&mut self, target: Option<Target>) -> Self {
         Self {
             target,
             next_id: self.next_id,
+            ptabs: std::mem::take(&mut self.ptabs),
+            next_ptab: self.next_ptab,
             ..Self::default()
         }
     }
@@ -238,6 +317,7 @@ pub struct ProcessStatus {
 #[derive(Serialize)]
 pub struct TabInfo {
     pub id: u32,
+    pub name: String,
     #[serde(rename = "type")]
     pub ty: Option<ValueType>,
     pub count: u64,
@@ -267,6 +347,14 @@ pub struct Status {
     pub saved: Vec<String>,
     pub error: Option<String>,
     pub duration_ms: u64,
+    /// The running job: `scan` or `pointers`.
+    pub job: Option<&'static str>,
+    /// The running pointer job's step: `map` (reading memory), `paths` or `rescan`.
+    pub phase: Option<&'static str>,
+    /// The pointer tab the pointer job runs in.
+    pub pointer_tab: Option<u32>,
+    /// Every pointer tab.
+    pub pointers: Vec<PointerStatus>,
 }
 
 #[derive(Serialize)]
@@ -280,6 +368,9 @@ pub struct ModuleItem {
 #[derive(Serialize)]
 pub struct Item {
     pub address: String,
+    /// `module+offset` when the address is inside a module's image: the same after a restart.
+    #[serde(rename = "static", skip_serializing_if = "Option::is_none")]
+    pub static_name: Option<String>,
     /// The match's own type: differs per item after an "All" scan.
     #[serde(rename = "type")]
     pub ty: ValueType,
@@ -296,12 +387,16 @@ pub struct Page {
 #[derive(Serialize)]
 pub struct WatchItem {
     pub id: u64,
-    pub address: String,
+    /// The resolved address; null when a module or pointer on the way is missing.
+    pub address: Option<String>,
+    pub base: String,
+    pub offsets: Vec<String>,
     #[serde(rename = "type")]
     pub ty: ValueType,
     /// Bytes shown and frozen.
     pub length: usize,
     pub label: String,
+    pub group: String,
     pub frozen: bool,
     pub value: Option<String>,
 }
@@ -309,8 +404,12 @@ pub struct WatchItem {
 #[derive(Deserialize, Default)]
 pub struct WatchPatch {
     pub value: Option<String>,
+    /// A new location: `base`, with `offsets` (kept when only `base` is given).
+    pub base: Option<String>,
+    pub offsets: Option<Vec<String>>,
     pub frozen: Option<bool>,
     pub label: Option<String>,
+    pub group: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -347,7 +446,12 @@ impl Engine {
             reserve,
             mem_available,
             state: Mutex::default(),
+            data: std::sync::OnceLock::new(),
         })
+    }
+
+    pub fn set_data_dir(&self, dir: std::path::PathBuf) {
+        let _ = self.data.set(dir);
     }
 
     /// Whether a copy of `bytes` fits in free memory after the reserve.
@@ -368,29 +472,35 @@ impl Engine {
 
     /// Mapped files of the attached process, with the address range each spans.
     pub fn modules(&self) -> Result<Vec<ModuleItem>> {
-        let mem = Self::target_mem(&self.lock())?;
-        let regions = mem
-            .regions()
+        let (mem, name) = {
+            let st = self.lock();
+            let t = st
+                .target
+                .as_ref()
+                .ok_or_else(|| Error::BadRequest("attach to a process first".into()))?;
+            (t.mem.clone(), t.name.clone())
+        };
+        let mods = Modules::load(&*mem, &name)
             .map_err(|e| Error::BadRequest(format!("reading the memory map: {e}")))?;
-        Ok(crate::maps::modules(&regions)
-            .into_iter()
-            .map(|mut m| {
-                if crate::maps::is_pe(&m.path) {
-                    let mut header = [0u8; 4096];
-                    let n = mem.read_at(m.start, &mut header);
-                    if let Some(size) = crate::maps::pe_image_size(&header[..n]) {
-                        m.end = m.end.max(m.start + size);
-                    }
-                }
-                m
-            })
+        let items = mods
+            .list
+            .iter()
             .map(|m| ModuleItem {
-                name: m.name,
-                path: m.path,
+                name: m.name.clone(),
+                path: m.path.clone(),
                 start: fmt_addr(m.start),
                 end: fmt_addr(m.end),
             })
-            .collect())
+            .collect();
+        if let Some(t) = self
+            .lock()
+            .target
+            .as_mut()
+            .filter(|t| Arc::ptr_eq(&t.mem, &mem))
+        {
+            t.modules = Some((mods, Instant::now()));
+        }
+        Ok(items)
     }
 
     pub fn processes(&self) -> Result<Vec<ProcInfo>> {
@@ -401,9 +511,7 @@ impl Engine {
 
     pub fn attach(&self, pid: i32) -> Result<(i32, String)> {
         let mut st = self.lock();
-        if st.scanning.is_some() {
-            return Err(busy());
-        }
+        st.idle()?;
         let mem = self.host.open(pid).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => Error::NotFound(format!("no process {pid}")),
             _ => Error::BadRequest(format!("attaching to {pid}: {e}")),
@@ -419,6 +527,7 @@ impl Engine {
             name: name.clone(),
             mem,
             paused: false,
+            modules: None,
         }));
         Ok((pid, name))
     }
@@ -435,6 +544,7 @@ impl Engine {
                 .iter()
                 .map(|t| TabInfo {
                     id: t.id,
+                    name: t.name.clone(),
                     ty: t.summary.map(|s| s.ty),
                     count: t.summary.map_or(0, |s| s.count),
                 })
@@ -447,7 +557,7 @@ impl Engine {
             }),
             paused: st.target.as_ref().is_some_and(|t| t.paused),
             scanning: st.scanning.is_some(),
-            progress: if st.scanning.is_some() {
+            progress: if st.scanning.is_some() || st.pointer_job.is_some() {
                 self.progress.fraction()
             } else {
                 0.0
@@ -461,6 +571,18 @@ impl Engine {
             saved: t.saved.iter().map(|(n, _)| n.clone()).collect(),
             error: t.error.clone(),
             duration_ms: t.duration_ms,
+            job: if st.scanning.is_some() {
+                Some("scan")
+            } else {
+                st.pointer_job.map(|_| "pointers")
+            },
+            phase: st.pointer_job.map(|(_, p)| match p {
+                Phase::Map => "map",
+                Phase::Paths => "paths",
+                Phase::Rescan => "rescan",
+            }),
+            pointer_tab: st.pointer_job.map(|(t, _)| t),
+            pointers: st.ptabs.iter().map(PointerTab::status).collect(),
         })
     }
 
@@ -476,6 +598,15 @@ impl Engine {
             ..Tab::default()
         });
         Ok(id)
+    }
+
+    /// Labels a search tab; renaming is allowed while its scan runs.
+    pub fn rename_tab(&self, id: u32, name: &str) -> Result<()> {
+        let name = short_name(name, "tab")?;
+        let mut st = self.lock();
+        let i = st.tab_index(Some(id))?;
+        st.tabs[i].name = name;
+        Ok(())
     }
 
     /// Closes a tab and frees its results; the last tab stays.
@@ -516,9 +647,7 @@ impl Engine {
         if st.target.as_ref().is_some_and(|t| t.paused) {
             req.pause = false;
         }
-        if st.scanning.is_some() {
-            return Err(busy());
-        }
+        st.idle()?;
         let t = st.idle_tab(tab)?;
         scan::check(&req, t.results.as_ref()).map_err(Error::BadRequest)?;
         let base = t.compare_base(&req)?;
@@ -726,9 +855,7 @@ impl Engine {
     /// Releases the process: closes its memory, drops results and the watch list.
     pub fn detach(&self) -> Result<()> {
         let mut st = self.lock();
-        if st.scanning.is_some() {
-            return Err(busy());
-        }
+        st.idle()?;
         *st = st.released(None);
         Ok(())
     }
@@ -743,20 +870,23 @@ impl Engine {
                 items: Vec::new(),
             });
         };
-        let items = r
-            .page(offset, limit)
+        let (total, page) = (r.count(), r.page(offset, limit));
+        let mods = st
+            .target
+            .as_mut()
+            .expect("attached")
+            .modules(std::iter::empty());
+        let items = page
             .into_iter()
             .map(|(ty, size, addr, prev)| Item {
                 address: fmt_addr(addr),
+                static_name: mods.static_name(addr),
                 ty,
                 value: read_value(&*mem, addr, ty, size),
                 previous: format_bytes(ty, &prev),
             })
             .collect();
-        Ok(Page {
-            total: r.count(),
-            items,
-        })
+        Ok(Page { total, items })
     }
 
     pub fn write(&self, address: &str, ty: ValueType, value: &str) -> Result<()> {
@@ -812,21 +942,35 @@ impl Engine {
         Ok(out)
     }
 
+    /// Resolves every watch entry's location in one go (one module lookup).
+    fn resolve_watch(st: &mut State) -> Option<Resolved> {
+        let State { target, watch, .. } = st;
+        let t = target.as_mut()?;
+        let mem = t.mem.clone();
+        let mods = t.modules(watch.iter().filter_map(|w| w.loc.needs_module()));
+        let addrs = watch.iter().map(|w| w.loc.resolve(&*mem, mods)).collect();
+        Some((mem, addrs))
+    }
+
     pub fn watch_list(&self) -> Vec<WatchItem> {
-        let st = self.lock();
-        let Some(t) = &st.target else {
+        let mut st = self.lock();
+        let Some((mem, addrs)) = Self::resolve_watch(&mut st) else {
             return Vec::new();
         };
         st.watch
             .iter()
-            .map(|w| WatchItem {
+            .zip(addrs)
+            .map(|(w, addr)| WatchItem {
                 id: w.id,
-                address: fmt_addr(w.address),
+                address: addr.map(fmt_addr),
+                base: w.loc.base_string(),
+                offsets: w.loc.offset_strings(),
                 ty: w.ty,
                 length: w.size,
                 label: w.label.clone(),
+                group: w.group.clone(),
                 frozen: w.frozen.is_some(),
-                value: read_value(&*t.mem, w.address, w.ty, w.size),
+                value: addr.and_then(|a| read_value(&*mem, a, w.ty, w.size)),
             })
             .collect()
     }
@@ -834,12 +978,15 @@ impl Engine {
     /// `size`: needed for byte arrays and strings unless the current results have their type.
     pub fn watch_add(
         &self,
-        address: &str,
+        base: &str,
+        offsets: &[String],
         ty: ValueType,
         size: Option<usize>,
         label: String,
+        group: &str,
     ) -> Result<u64> {
-        let address = parse_addr(address)?;
+        let loc = Location::parse(base, offsets).map_err(Error::BadRequest)?;
+        let group = short_name(group, "group")?;
         let mut st = self.lock();
         Self::target_mem(&st)?;
         let size = match (ty.variable(), size) {
@@ -861,52 +1008,99 @@ impl Engine {
         let id = st.next_id;
         st.watch.push(Watch {
             id,
-            address,
+            loc,
             ty,
             size,
             label,
+            group,
             frozen: None,
         });
         Ok(id)
     }
 
     pub fn watch_patch(&self, id: u64, patch: WatchPatch) -> Result<()> {
+        let group = patch
+            .group
+            .as_deref()
+            .map(|g| short_name(g, "group"))
+            .transpose()?;
         let mut st = self.lock();
-        let mem = Self::target_mem(&st)?;
-        let w = st
+        let i = st
             .watch
-            .iter_mut()
-            .find(|w| w.id == id)
+            .iter()
+            .position(|w| w.id == id)
             .ok_or_else(|| Error::NotFound(format!("no watch entry {id}")))?;
+        if patch.base.is_some() || patch.offsets.is_some() {
+            let w = &st.watch[i];
+            let base = patch.base.clone().unwrap_or_else(|| w.loc.base_string());
+            let offsets = patch
+                .offsets
+                .clone()
+                .unwrap_or_else(|| w.loc.offset_strings());
+            st.watch[i].loc = Location::parse(&base, &offsets).map_err(Error::BadRequest)?;
+        }
+        let (mem, addrs) = Self::resolve_watch(&mut st)
+            .ok_or_else(|| Error::BadRequest("attach to a process first".into()))?;
+        let addr = addrs[i];
+        let w = &mut st.watch[i];
+        let unresolved = || {
+            Error::BadRequest(format!(
+                "{} does not resolve to an address now",
+                w.loc.base_string()
+            ))
+        };
         let value = patch
             .value
             .as_deref()
             .map(|v| parse_bytes(w.ty, v).map_err(Error::BadRequest))
             .transpose()?;
         if let Some(bytes) = &value {
-            mem.write_at(w.address, bytes)
-                .map_err(|e| Error::BadRequest(format!("writing {}: {e}", fmt_addr(w.address))))?;
-        }
-        if let Some(label) = patch.label {
-            w.label = label;
+            let a = addr.ok_or_else(unresolved)?;
+            mem.write_at(a, bytes)
+                .map_err(|e| Error::BadRequest(format!("writing {}: {e}", fmt_addr(a))))?;
         }
         let freeze = patch.frozen.unwrap_or(w.frozen.is_some());
-        w.frozen = match (freeze, value) {
+        let frozen = match (freeze, value) {
             (false, _) => None,
             (true, Some(bytes)) => Some(bytes),
-            (true, None) if w.frozen.is_some() => w.frozen.take(),
+            (true, None) if w.frozen.is_some() => w.frozen.clone(),
             // Freezing without a value keeps the current one.
             (true, None) => {
+                let a = addr.ok_or_else(unresolved)?;
                 let mut b = vec![0u8; w.size];
-                if mem.read_at(w.address, &mut b) != b.len() {
+                if mem.read_at(a, &mut b) != b.len() {
                     return Err(Error::BadRequest(format!(
                         "cannot read {} to freeze it",
-                        fmt_addr(w.address)
+                        fmt_addr(a)
                     )));
                 }
                 Some(b)
             }
         };
+        w.frozen = frozen;
+        if let Some(label) = patch.label {
+            w.label = label;
+        }
+        if let Some(g) = group {
+            w.group = g;
+        }
+        Ok(())
+    }
+
+    /// Puts the watch list in the order of `ids`, which must name every entry once.
+    pub fn watch_order(&self, ids: &[u64]) -> Result<()> {
+        let mut st = self.lock();
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable();
+        let mut have: Vec<u64> = st.watch.iter().map(|w| w.id).collect();
+        have.sort_unstable();
+        if sorted != have {
+            return Err(Error::Conflict(
+                "the address list changed meanwhile; reload it".into(),
+            ));
+        }
+        st.watch
+            .sort_by_key(|w| ids.iter().position(|&id| id == w.id));
         Ok(())
     }
 
@@ -937,14 +1131,21 @@ impl Engine {
 
     fn freeze_tick(&self) {
         let (mem, writes) = {
-            let st = self.lock();
-            let Some(t) = &st.target else { return };
+            let mut st = self.lock();
+            if !st.watch.iter().any(|w| w.frozen.is_some()) {
+                return;
+            }
+            // Resolved every tick, so a freeze follows the pointer when the game moves it.
+            let Some((mem, addrs)) = Self::resolve_watch(&mut st) else {
+                return;
+            };
             let writes: Vec<(u64, Vec<u8>)> = st
                 .watch
                 .iter()
-                .filter_map(|w| w.frozen.clone().map(|b| (w.address, b)))
+                .zip(addrs)
+                .filter_map(|(w, a)| Some((a?, w.frozen.clone()?)))
                 .collect();
-            (t.mem.clone(), writes)
+            (mem, writes)
         };
         for (addr, bytes) in writes {
             let _ = mem.write_at(addr, &bytes);

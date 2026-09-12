@@ -301,8 +301,8 @@ const onPage = (e: DataTablePageEvent) => scan.goto(e.first)
         <Button
           type="submit"
           :label="firstScan ? 'First scan' : 'Next scan'"
-          :disabled="!attached || scan.scanning"
-          :title="otherScanning ? 'Another scan tab is scanning' : undefined"
+          :disabled="!attached || scan.running"
+          :title="otherScanning ? 'Another scan tab is scanning' : st?.job === 'pointers' ? 'A pointer scan is running' : undefined"
         />
         <Button
           type="button"
@@ -356,7 +356,16 @@ const onPage = (e: DataTablePageEvent) => scan.goto(e.first)
       @page="onPage"
     >
       <Column field="address" header="Address">
-        <template #body="{ data }"><span class="mono">{{ data.address }}</span></template>
+        <template #body="{ data }">
+          <span class="mono">{{ data.address }}</span>
+          <Tag
+            v-if="data.static"
+            :value="data.static"
+            severity="success"
+            class="static mono"
+            title="Inside a module: this address stays the same after the game restarts"
+          />
+        </template>
       </Column>
       <Column v-if="allTypes" header="Type">
         <template #body="{ data }">{{ TYPE_LABELS[data.type as ValueType] }}</template>
@@ -392,9 +401,9 @@ const onPage = (e: DataTablePageEvent) => scan.goto(e.first)
         </template>
       </Column>
       <Column>
-        <template #header><span class="visually-hidden">Watch</span></template>
+        <template #header><span class="visually-hidden">Add</span></template>
         <template #body="{ data }">
-          <Button type="button" label="Add to watch list" size="small" text @click="watchStore.add(data.address, data.type, '')" />
+          <Button type="button" label="Add to address list" size="small" text @click="watchStore.add(data.static ?? data.address, data.type, '')" />
         </template>
       </Column>
     </DataTable>
@@ -474,6 +483,10 @@ const onPage = (e: DataTablePageEvent) => scan.goto(e.first)
 .bar {
   width: 12rem;
   height: 0.5rem;
+}
+.static {
+  margin-left: 0.5rem;
+  font-size: 0.75rem;
 }
 .write {
   display: flex;

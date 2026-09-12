@@ -17,9 +17,10 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 
+use crate::engine::saved::Kind;
 use crate::engine::{self, Engine, WatchPatch};
-use crate::scan;
 use crate::value::ValueType;
+use crate::{pointers, scan};
 
 const BODY_LIMIT: usize = 64 << 10;
 const MAX_FAILURES: u32 = 10;
@@ -129,6 +130,15 @@ async fn delete_tab(
     UrlPath(id): UrlPath<u32>,
 ) -> ApiResult<impl IntoResponse> {
     app.engine.delete_tab(id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn rename_tab(
+    State(app): State<App>,
+    UrlPath(id): UrlPath<u32>,
+    Body(b): Body<Save>,
+) -> ApiResult<impl IntoResponse> {
+    app.engine.rename_tab(id, &b.name)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -270,6 +280,197 @@ async fn write_all(
     Ok(Json(blocking(move || e.write_all(q.tab, &b.value)).await?))
 }
 
+#[derive(Deserialize)]
+struct PointerScan {
+    address: String,
+    #[serde(flatten)]
+    options: pointers::Options,
+}
+
+async fn start_pointers(
+    State(app): State<App>,
+    Query(q): Query<TabQuery>,
+    Body(b): Body<PointerScan>,
+) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    blocking(move || e.start_pointer_scan(q.tab, &b.address, b.options)).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Deserialize)]
+struct PathQuery {
+    tab: Option<u32>,
+    #[serde(default)]
+    offset: u64,
+    #[serde(default = "default_limit")]
+    limit: usize,
+    /// Reads each path's value as this type.
+    #[serde(rename = "type")]
+    ty: Option<ValueType>,
+}
+
+async fn pointer_paths(
+    State(app): State<App>,
+    Query(q): Query<PathQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    let limit = q.limit.min(1000);
+    Ok(Json(
+        blocking(move || e.pointer_paths(q.tab, q.offset, limit, q.ty)).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct PointerRescan {
+    address: Option<String>,
+    #[serde(rename = "type")]
+    ty: Option<ValueType>,
+    value: Option<String>,
+}
+
+async fn rescan_pointers(
+    State(app): State<App>,
+    Query(q): Query<TabQuery>,
+    Body(b): Body<PointerRescan>,
+) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    blocking(move || {
+        let value = match (b.ty, b.value.as_deref()) {
+            (Some(t), Some(v)) => Some((t, v)),
+            (None, None) => None,
+            _ => {
+                return Err(engine::Error::BadRequest(
+                    "a value needs its type, and a type its value".into(),
+                ));
+            }
+        };
+        e.start_pointer_rescan(q.tab, b.address.as_deref(), value)
+    })
+    .await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn clear_pointers(
+    State(app): State<App>,
+    Query(q): Query<TabQuery>,
+) -> ApiResult<impl IntoResponse> {
+    app.engine.clear_pointers(q.tab)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn rename_pointer_tab(
+    State(app): State<App>,
+    UrlPath(id): UrlPath<u32>,
+    Body(b): Body<Save>,
+) -> ApiResult<impl IntoResponse> {
+    app.engine.rename_pointer_tab(id, &b.name)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn add_pointer_tab(State(app): State<App>) -> ApiResult<impl IntoResponse> {
+    let id = app.engine.add_pointer_tab()?;
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
+}
+
+async fn delete_pointer_tab(
+    State(app): State<App>,
+    UrlPath(id): UrlPath<u32>,
+) -> ApiResult<impl IntoResponse> {
+    app.engine.delete_pointer_tab(id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn pointer_files(State(app): State<App>) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    Ok(Json(blocking(move || e.pointer_files()).await?))
+}
+
+async fn save_pointers(
+    State(app): State<App>,
+    Query(q): Query<TabQuery>,
+    Body(b): Body<Save>,
+) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    blocking(move || e.save_pointers(q.tab, &b.name)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn load_pointers(
+    State(app): State<App>,
+    Query(q): Query<TabQuery>,
+    Body(b): Body<Save>,
+) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    blocking(move || e.load_pointers(q.tab, &b.name)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn watch_files(State(app): State<App>) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    Ok(Json(blocking(move || e.watch_files()).await?))
+}
+
+async fn save_watch(State(app): State<App>, Body(b): Body<Save>) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    blocking(move || e.save_watch(&b.name)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn load_watch(State(app): State<App>, Body(b): Body<Save>) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    let n = blocking(move || e.load_watch(&b.name)).await?;
+    Ok(Json(serde_json::json!({ "loaded": n })))
+}
+
+async fn delete_watch_file(
+    State(app): State<App>,
+    UrlPath(name): UrlPath<String>,
+) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    blocking(move || e.delete_watch_file(&name)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Largest upload: a full pointer list (1 M paths of about 50 bytes).
+const UPLOAD_LIMIT: usize = 96 << 20;
+
+async fn download_saved(
+    State(app): State<App>,
+    UrlPath((kind, name)): UrlPath<(Kind, String)>,
+) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    let n = name.clone();
+    let (bytes, game) = blocking(move || e.read_saved(kind, &n)).await?;
+    // The name passed check_name, so it needs no quoting beyond the quotes.
+    let disposition = format!("attachment; filename=\"{}\"", kind.file_name(&game, &name));
+    Ok((
+        [
+            (header::CONTENT_TYPE, kind.content_type().to_string()),
+            (header::CONTENT_DISPOSITION, disposition),
+        ],
+        bytes,
+    ))
+}
+
+async fn upload_saved(
+    State(app): State<App>,
+    UrlPath((kind, name)): UrlPath<(Kind, String)>,
+    body: axum::body::Bytes,
+) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    blocking(move || e.upload_saved(kind, &name, &body)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_pointer_file(
+    State(app): State<App>,
+    UrlPath(name): UrlPath<String>,
+) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    blocking(move || e.delete_pointer_file(&name)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn watch_list(State(app): State<App>) -> ApiResult<impl IntoResponse> {
     let e = app.engine.clone();
     Ok(Json(blocking(move || Ok(e.watch_list())).await?))
@@ -277,7 +478,11 @@ async fn watch_list(State(app): State<App>) -> ApiResult<impl IntoResponse> {
 
 #[derive(Deserialize)]
 struct WatchAdd {
-    address: String,
+    /// `0x7f12...` or `Game.dll+0x1a2b`; `address` is the older name for an absolute one.
+    #[serde(alias = "address")]
+    base: String,
+    #[serde(default)]
+    offsets: Vec<String>,
     #[serde(rename = "type")]
     ty: ValueType,
     /// Byte arrays and strings: bytes to show and freeze.
@@ -285,13 +490,30 @@ struct WatchAdd {
     length: Option<usize>,
     #[serde(default)]
     label: String,
+    #[serde(default)]
+    group: String,
+}
+
+#[derive(Deserialize)]
+struct WatchOrder {
+    ids: Vec<u64>,
+}
+
+async fn watch_order(
+    State(app): State<App>,
+    Body(b): Body<WatchOrder>,
+) -> ApiResult<impl IntoResponse> {
+    app.engine.watch_order(&b.ids)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn watch_add(
     State(app): State<App>,
     Body(b): Body<WatchAdd>,
 ) -> ApiResult<impl IntoResponse> {
-    let id = app.engine.watch_add(&b.address, b.ty, b.length, b.label)?;
+    let id = app
+        .engine
+        .watch_add(&b.base, &b.offsets, b.ty, b.length, b.label, &b.group)?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
 }
 
@@ -392,7 +614,13 @@ pub fn router(engine: Arc<Engine>, password: Option<&str>, web: Option<&Path>) -
     // elsewhere (`pnpm dev`) connect.
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::any())
-        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+        ])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
         .allow_private_network(true);
 
@@ -407,14 +635,39 @@ pub fn router(engine: Arc<Engine>, password: Option<&str>, web: Option<&Path>) -
         .route("/undo", post(undo))
         .route("/pause", post(pause))
         .route("/tabs", post(add_tab))
-        .route("/tabs/{id}", delete(delete_tab))
+        .route("/tabs/{id}", delete(delete_tab).patch(rename_tab))
         .route("/saved", post(save_scan))
         .route("/saved/{name}", delete(delete_saved))
         .route("/detach", post(detach))
         .route("/results", get(results))
         .route("/write", post(write))
         .route("/write-all", post(write_all))
+        .route(
+            "/pointers",
+            get(pointer_paths)
+                .post(start_pointers)
+                .delete(clear_pointers),
+        )
+        .route("/pointers/rescan", post(rescan_pointers))
+        .route("/pointer-tabs", post(add_pointer_tab))
+        .route(
+            "/pointer-tabs/{id}",
+            delete(delete_pointer_tab).patch(rename_pointer_tab),
+        )
+        .route("/files/pointers", get(pointer_files).post(save_pointers))
+        .route("/files/pointers/load", post(load_pointers))
+        .route("/files/pointers/{name}", delete(delete_pointer_file))
+        .route(
+            "/files/{kind}/{name}/content",
+            get(download_saved)
+                .put(upload_saved)
+                .layer(axum::extract::DefaultBodyLimit::max(UPLOAD_LIMIT)),
+        )
+        .route("/files/watch", get(watch_files).post(save_watch))
+        .route("/files/watch/load", post(load_watch))
+        .route("/files/watch/{name}", delete(delete_watch_file))
         .route("/watch", get(watch_list).post(watch_add))
+        .route("/watch/order", post(watch_order))
         .route("/watch/{id}", patch(watch_patch).delete(watch_delete));
     let api = if app.password.is_some() {
         api.route_layer(middleware::from_fn_with_state(app.clone(), auth))

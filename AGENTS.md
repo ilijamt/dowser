@@ -24,6 +24,8 @@ Decky plugin (`plugin/`) starts and stops it. Users drive it from a browser on a
 - Scans never stop the game with ptrace. Only pause, find what writes and code patches stop it.
 - Write only to addresses the user chose. A write through `/proc/<pid>/mem` succeeds even on
   read-only memory.
+- Loading a list never freezes a value.
+- One job at a time: a scan, a pointer job, a trace or a preset. Every other job gets `409`.
 - Blocking work never runs on the async runtime. Use the rayon pool or `spawn_blocking`.
 
 ### Security
@@ -80,6 +82,7 @@ change spans several.
 | building, trying it without a Deck, feature status | `README.md` |
 | end-to-end tests and checks on the Deck | `e2e/README.md` |
 | scans, types, results, saved results files | `docs/dev/scanner.md` |
+| locations, pointer map and scan, variables, saved lists | `docs/dev/pointers.md` |
 
 ## Changing this file
 

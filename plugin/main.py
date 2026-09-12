@@ -97,6 +97,8 @@ class Plugin:
             os.path.join(decky.DECKY_PLUGIN_DIR, "bin", "dowserd"),
             "--listen", f"{host}:{s['port']}",
             "--web", os.path.join(decky.DECKY_PLUGIN_DIR, "dist", "web"),
+            # Saved lists live outside the plugin folder, so reinstalling keeps them.
+            "--data", decky.DECKY_PLUGIN_RUNTIME_DIR,
         ]
         if s["all_users"]:
             argv += ["--uid", "-1"]

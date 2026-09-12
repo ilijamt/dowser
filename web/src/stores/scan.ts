@@ -19,6 +19,8 @@ export const useScanStore = defineStore('scan', () => {
   let failures = 0
 
   const scanning = computed(() => !!status.value?.scanning)
+  // Any job, a scan in any tab or a pointer scan: they run one at a time.
+  const running = computed(() => !!status.value?.job)
   // This tab's own scan, as opposed to one running in another tab.
   const busy = computed(() => status.value?.scanningTab === status.value?.tab && scanning.value)
   const type = computed<ValueType | null>(() => status.value?.type ?? null)
@@ -77,7 +79,7 @@ export const useScanStore = defineStore('scan', () => {
     timer = setTimeout(async () => {
       await refresh()
       schedule()
-    }, scanning.value ? 200 : 3000)
+    }, running.value ? 200 : 3000)
   }
 
   async function start() {
@@ -122,6 +124,7 @@ export const useScanStore = defineStore('scan', () => {
       items.value = []
       lastScans = -1
     })
+  const renameTab = (id: number, name: string) => act(() => api.renameTab(id, name))
   const closeTab = (id: number) =>
     act(async () => {
       await api.closeTab(id)
@@ -148,8 +151,8 @@ export const useScanStore = defineStore('scan', () => {
   }
 
   return {
-    status, tab, items, total, offset, hex, scanning, busy, type,
-    start, stop, refresh, select, addTab, closeTab, startScan, stopScan, reset, undo, detach, setPaused,
+    status, tab, items, total, offset, hex, scanning, running, busy, type,
+    start, act, stop, refresh, select, addTab, renameTab, closeTab, startScan, stopScan, reset, undo, detach, setPaused,
     saveScan, deleteSaved, write, attach, goto,
   }
 })

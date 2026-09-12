@@ -88,7 +88,7 @@ done
 TARGET_PID=$(sed -n 's/^pid=//p' "$TMP/target.log")
 pass "target started (pid $TARGET_PID)"
 
-DOWSER_PASSWORD=$PW "$DOWSERD" --listen 127.0.0.1:8787 --uid=-1 --web /nonexistent \
+DOWSER_PASSWORD=$PW "$DOWSERD" --listen 127.0.0.1:8787 --uid=-1 --web /nonexistent --data "$TMP/data" \
     >"$TMP/dowserd.log" 2>&1 &
 DPID=$!
 i=0
@@ -212,6 +212,86 @@ api GET /api/status
 check "status paused" true "$(body .paused)"
 api POST /api/pause '{"paused":false}'
 check "target running after resume" R_or_S "$(state | awk '{print ($1 == "T" ? "T" : "R_or_S")}')"
+
+# --- module+offset and pointer paths ---
+ROOT=$(sed -n 's/^root=//p' "$TMP/target.log")
+api GET /api/modules
+MSTART=$(body '[.[] | select(.name == "target")][0].start')
+[ -n "$MSTART" ] && [ "$MSTART" != null ] || fail "target module not listed"
+OFF=$(printf '0x%x' $((ROOT - MSTART)))
+api POST /api/watch "{\"base\":\"target+$OFF\",\"offsets\":[\"0x0\"],\"type\":\"int32\",\"label\":\"via pointer\"}"
+check "add pointer watch -> 201" 201 "$CODE"
+api GET /api/watch
+PID_W=$(body '.[] | select(.label == "via pointer") | .id')
+check "pointer watch reads the counter" "$(tfield counter)" "$(body ".[] | select(.id == $PID_W) | .value")"
+api PATCH "/api/watch/$PID_W" '{"frozen":true,"value":"5150"}'
+tsend move
+sleep 0.4
+check "freeze follows the pointer after the object moves" 5150 "$(tfield counter)"
+api PATCH "/api/watch/$PID_W" '{"frozen":false}'
+api DELETE "/api/watch/$PID_W"
+scan '{"type":"int32","op":"eq","value":"5150"}'
+api GET /api/results
+check "heap result has no static name" null "$(body '.items[0].static')"
+api POST /api/reset
+scan '{"type":"int64","op":"eq","value":"0xd05e4d0e"}'
+api GET /api/results
+STATIC=$(body '[.items[] | select(.static != null)][0].static')
+check "static result named target+offset" "target+$(printf '0x%x' $((ROOT - 8 - MSTART)))" "$STATIC"
+api POST /api/reset
+
+# --- pointer scan: finds the static path to the heap counter ---
+api POST /api/watch "{\"base\":\"target+$OFF\",\"offsets\":[\"0x0\"],\"type\":\"int32\",\"label\":\"find\"}"
+api GET /api/watch
+CADDR=$(body '.[] | select(.label == "find") | .address')
+api POST /api/pointers "{\"address\":\"$CADDR\",\"maxDepth\":3}"
+check "POST /api/pointers -> 202" 202 "$CODE"
+i=0
+while :; do
+    api GET /api/status
+    [ "$(body .job)" = null ] && break
+    i=$((i + 1))
+    [ $i -le 600 ] || fail "pointer scan did not finish within 60s"
+    sleep 0.1
+done
+[ "$(body .pointers[0].error)" = null ] || fail "pointer scan error: $(body .pointers[0].error)"
+pass "pointer scan: $(body .pointers[0].count) paths, $(body .pointers[0].entries) pointers in the map, $(body .pointers[0].durationMs) ms"
+api GET "/api/pointers?limit=1000&type=int32"
+FOUND=$(body "[.items[] | select(.base == \"target+$OFF\" and .offsets == [\"0x0\"])] | length")
+check "pointer scan finds target+$OFF -> [0x0]" 1 "$FOUND"
+check "the path reads the counter" "$(tfield counter)" "$(body "[.items[] | select(.base == \"target+$OFF\" and .offsets == [\"0x0\"])][0].value")"
+# The object moves (as after a restart): a rescan by value keeps the static path.
+BEFORE=$(body .total)
+tsend move
+sleep 0.2
+api POST /api/pointers/rescan "{\"type\":\"int32\",\"value\":\"$(tfield counter)\"}"
+check "POST /api/pointers/rescan -> 202" 202 "$CODE"
+i=0
+while :; do
+    api GET /api/status
+    [ "$(body .job)" = null ] && break
+    i=$((i + 1))
+    [ $i -le 300 ] || fail "pointer rescan did not finish within 30s"
+    sleep 0.1
+done
+pass "rescan kept $(body .pointers[0].count) of $BEFORE paths"
+api GET "/api/pointers?limit=1000&type=int32"
+check "rescan keeps target+$OFF -> [0x0]" 1 "$(body "[.items[] | select(.base == \"target+$OFF\" and .offsets == [\"0x0\"])] | length")"
+api POST /api/files/pointers '{"name":"counter"}'
+check "save pointer list -> 204" 204 "$CODE"
+F="$TMP/data/target/pointers/counter.txt"
+check "saved list is private (0600)" 600 "$(stat -c %a "$F")"
+grep -q "^target+$OFF 0x0$" "$F" || fail "saved list lacks target+$OFF 0x0"
+pass "saved list holds the path"
+api POST /api/pointer-tabs
+TAB2=$(body .id)
+api POST "/api/files/pointers/load?tab=$TAB2" '{"name":"counter"}'
+check "load pointer list into a new tab -> 204" 204 "$CODE"
+api GET "/api/pointers?tab=$TAB2&type=int32"
+check "loaded path reads the counter" "$(tfield counter)" "$(body "[.items[] | select(.base == \"target+$OFF\")][0].value")"
+api DELETE "/api/pointer-tabs/$TAB2"
+api DELETE /api/pointers
+check "clear pointer results -> 204" 204 "$CODE"
 
 # --- unknown-value flow ---
 api POST /api/reset

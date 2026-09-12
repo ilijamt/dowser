@@ -173,6 +173,13 @@ impl FakeMemory {
         self
     }
 
+    /// Like `with_region`, as a mapping of the file at `path` (a module).
+    pub fn with_file(self, start: u64, bytes: Vec<u8>, path: &str) -> Self {
+        let mut me = self.with_region(start, bytes);
+        me.regions.last_mut().unwrap().0.path = path.into();
+        me
+    }
+
     pub fn add_hole(&self, start: u64, end: u64) {
         self.holes.write().unwrap().push((start, end));
     }

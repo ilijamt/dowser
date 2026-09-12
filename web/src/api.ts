@@ -36,10 +36,61 @@ export interface Status {
   saved: string[]
   error: string
   durationMs: number
+  /** The running job, if any; one runs at a time. */
+  job: 'scan' | 'pointers' | null
+  /** A running pointer scan's step: reading memory into the map, or walking paths. */
+  phase: 'map' | 'paths' | 'rescan' | null
+  /** The pointer tab the pointer job runs in. */
+  pointerTab: number | null
+  /** Every pointer tab. */
+  pointers: PointerStatus[]
+}
+
+export interface PointerStatus {
+  id: number
+  /** The user's label; empty for the default. */
+  name: string
+  /** Where the paths lead; null before a scan, or for a loaded list without one. */
+  address: string | null
+  count: number
+  rescans: number
+  /** Pointers in the map the scan used. */
+  entries: number
+  truncated: boolean
+  stopped: boolean
+  error: string | null
+  durationMs: number
+  /** The saved list the paths came from or were last saved to. */
+  file: string | null
+}
+
+export interface SavedFile {
+  name: string
+  size: number
+  /** Seconds since 1970. */
+  modified: number
+}
+
+export interface PointerOptions {
+  maxDepth: number
+  maxOffset: number
+  maxResults: number
+  module?: string
+  negative: boolean
+  aligned: boolean
+}
+
+export interface PathItem {
+  base: string
+  offsets: string[]
+  address: string | null
+  value: string | null
 }
 
 export interface TabInfo {
   id: number
+  /** The user's label; empty for the default. */
+  name: string
   type: ValueType | null
   count: number
 }
@@ -52,6 +103,8 @@ export interface Proc {
 
 export interface ResultItem {
   address: string
+  /** module+offset when the address is in a module's image (same after a restart). */
+  static?: string
   type: ValueType
   value: string | null
   previous: string | null
@@ -64,12 +117,27 @@ export interface Results {
 
 export interface WatchItem {
   id: number
-  address: string
+  /** The resolved address; null while a module or pointer on the way is missing. */
+  address: string | null
+  /** "0x7f12..." or "Game.dll+0x1a2b"; offsets are followed as pointers, in order. */
+  base: string
+  offsets: string[]
   type: ValueType
   length: number
   label: string
+  /** The group (folder) it is shown in; empty for none. */
+  group: string
   frozen: boolean
   value: string | null
+}
+
+export interface WatchPatch {
+  value?: string
+  frozen?: boolean
+  label?: string
+  base?: string
+  offsets?: string[]
+  group?: string
 }
 
 export type Tri = 'yes' | 'no' | 'any'
@@ -135,16 +203,13 @@ export function setUnauthorizedHandler(fn: (() => void) | null) {
   onUnauthorized = fn
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+// Sends a request with the password; throws ApiError for transport and HTTP errors.
+async function send(method: string, path: string, body?: BodyInit, type?: string): Promise<Response> {
   const headers: Record<string, string> = { Authorization: `Bearer ${password}` }
-  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  if (type) headers['Content-Type'] = type
   let res: Response
   try {
-    res = await fetch(base + path, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    })
+    res = await fetch(base + path, { method, headers, body })
   } catch {
     throw new ApiError('Cannot reach the Deck. Check the address, port and that dowserd is running.', 0)
   }
@@ -158,8 +223,32 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     if (res.status === 401) onUnauthorized?.()
     throw new ApiError(msg, res.status)
   }
+  return res
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await send(
+    method,
+    path,
+    body === undefined ? undefined : JSON.stringify(body),
+    body === undefined ? undefined : 'application/json',
+  )
   const text = res.status === 204 ? '' : await res.text()
   return (text ? JSON.parse(text) : undefined) as T
+}
+
+export type SavedKind = 'watch' | 'pointers'
+
+/** Saves a saved list from the Deck to the browser's downloads. */
+async function downloadSaved(kind: SavedKind, name: string) {
+  const res = await send('GET', `/api/files/${kind}/${encodeURIComponent(name)}/content`)
+  const file = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1] ?? name
+  const url = URL.createObjectURL(await res.blob())
+  const a = document.createElement('a')
+  a.href = url
+  a.download = file
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(url), 10_000)
 }
 
 // Per-search routes take the tab; without one the daemon uses the first tab.
@@ -176,6 +265,7 @@ export const api = {
   undo: (tab?: number) => request<void>('POST', `/api/undo${t(tab)}`),
   addTab: () => request<{ id: number }>('POST', '/api/tabs'),
   closeTab: (id: number) => request<void>('DELETE', `/api/tabs/${id}`),
+  renameTab: (id: number, name: string) => request<void>('PATCH', `/api/tabs/${id}`, { name }),
   detach: () => request<void>('POST', '/api/detach'),
   pause: (paused: boolean) => request<void>('POST', '/api/pause', { paused }),
   saveScan: (tab: number | undefined, name: string) => request<void>('POST', `/api/saved${t(tab)}`, { name }),
@@ -186,9 +276,34 @@ export const api = {
   write: (address: string, type: ValueType, value: string) =>
     request<void>('POST', '/api/write', { address, type, value }),
   watch: () => request<WatchItem[]>('GET', '/api/watch'),
-  addWatch: (address: string, type: ValueType, label: string) =>
-    request<WatchItem>('POST', '/api/watch', { address, type, label }),
-  patchWatch: (id: number, patch: { value?: string; frozen?: boolean; label?: string }) =>
+  addWatch: (w: { base: string; offsets?: string[]; type: ValueType; label: string; length?: number; group?: string }) =>
+    request<WatchItem>('POST', '/api/watch', w),
+  patchWatch: (id: number, patch: WatchPatch) =>
     request<WatchItem>('PATCH', `/api/watch/${id}`, patch),
+  orderWatch: (ids: number[]) => request<void>('POST', '/api/watch/order', { ids }),
+  pointerScan: (tab: number, address: string, o: PointerOptions) =>
+    request<void>('POST', `/api/pointers?tab=${tab}`, { address, ...o }),
+  pointers: (tab: number, offset: number, limit: number, type: ValueType) =>
+    request<{ total: number; items: PathItem[] }>(
+      'GET',
+      `/api/pointers?tab=${tab}&offset=${offset}&limit=${limit}&type=${type}`,
+    ),
+  addPointerTab: () => request<{ id: number }>('POST', '/api/pointer-tabs'),
+  closePointerTab: (id: number) => request<void>('DELETE', `/api/pointer-tabs/${id}`),
+  renamePointerTab: (id: number, name: string) => request<void>('PATCH', `/api/pointer-tabs/${id}`, { name }),
+  pointerFiles: () => request<SavedFile[]>('GET', '/api/files/pointers'),
+  savePointers: (tab: number, name: string) => request<void>('POST', `/api/files/pointers?tab=${tab}`, { name }),
+  loadPointers: (tab: number, name: string) => request<void>('POST', `/api/files/pointers/load?tab=${tab}`, { name }),
+  deletePointerFile: (name: string) => request<void>('DELETE', `/api/files/pointers/${encodeURIComponent(name)}`),
+  rescanPointers: (tab: number, by: { address: string } | { type: ValueType; value: string }) =>
+    request<void>('POST', `/api/pointers/rescan?tab=${tab}`, by),
+  clearPointers: (tab: number) => request<void>('DELETE', `/api/pointers?tab=${tab}`),
+  watchFiles: () => request<SavedFile[]>('GET', '/api/files/watch'),
+  saveWatch: (name: string) => request<void>('POST', '/api/files/watch', { name }),
+  loadWatch: (name: string) => request<{ loaded: number }>('POST', '/api/files/watch/load', { name }),
+  deleteWatchFile: (name: string) => request<void>('DELETE', `/api/files/watch/${encodeURIComponent(name)}`),
+  downloadSaved,
+  uploadSaved: (kind: SavedKind, name: string, file: Blob) =>
+    send('PUT', `/api/files/${kind}/${encodeURIComponent(name)}/content`, file, 'application/octet-stream'),
   removeWatch: (id: number) => request<void>('DELETE', `/api/watch/${id}`),
 }

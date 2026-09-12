@@ -9,3 +9,4 @@ node_modules/
 .claude/worktrees/
 .playwright-mcp/
 /build/
+__pycache__/

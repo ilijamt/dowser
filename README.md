@@ -12,7 +12,8 @@ device. On the Deck, a Decky plugin starts and stops it and holds its settings.
   wildcards, UTF-8 and UTF-16 strings, all types at once; exact, range, unknown initial
   value, changed, increased by and the rest; undo, compare to first scan, saved scans,
   several search tabs.
-- An address list with freeze.
+- An address list with freeze, groups, `module+offset` addresses and pointer paths.
+- Pointer scans and rescans, to find a value again after the game restarts.
 
 ## Build
 
@@ -38,7 +39,7 @@ counter from another terminal with `docker exec dowser-dev sh -c 'echo inc > /tm
 
 ## Docs
 
-- `docs/dev/`: how the scanner works.
+- `docs/dev/`: how the scanner and pointers work.
 - `AGENTS.md`: rules for working on the code, for people and AI agents.
 
 ## License

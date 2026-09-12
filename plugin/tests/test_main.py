@@ -16,6 +16,7 @@ def load(tmp):
     stub.DECKY_PLUGIN_DIR = os.path.join(tmp, "plugin")
     stub.DECKY_PLUGIN_SETTINGS_DIR = os.path.join(tmp, "settings")
     stub.DECKY_PLUGIN_LOG_DIR = os.path.join(tmp, "logs")
+    stub.DECKY_PLUGIN_RUNTIME_DIR = os.path.join(tmp, "data")
     stub.logger = mock.MagicMock()
     sys.modules["decky"] = stub
     spec = importlib.util.spec_from_file_location(
@@ -105,6 +106,7 @@ class PluginTest(unittest.TestCase):
         self.assertIn("0.0.0.0:8787", argv)
         self.assertNotIn("--uid", argv)
         self.assertNotIn("--workers", argv)
+        self.assertEqual(argv[argv.index("--data") + 1], self.mod.decky.DECKY_PLUGIN_RUNTIME_DIR)
 
     def test_no_password_mode(self):
         run(self.p.set_require_password(False))
