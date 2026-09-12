@@ -9,6 +9,7 @@ import Tag from 'openvue/tag'
 import ConnectForm from './components/ConnectForm.vue'
 import ProcessList from './components/ProcessList.vue'
 import ScanPanel from './components/ScanPanel.vue'
+import PointerPanel from './components/PointerPanel.vue'
 import WatchList from './components/WatchList.vue'
 import type { TabInfo } from './api'
 import { TYPE_LABELS } from './format'
@@ -38,7 +39,14 @@ function openPicker() {
 // Named by the daemon's tab id, so a tab keeps its name when others close.
 function tabLabel(t: TabInfo) {
   const what = t.type ? `${TYPE_LABELS[t.type]}: ${t.count.toLocaleString()}` : 'new'
-  return `Scan ${t.id} (${what})`
+  return `${t.name || `Scan ${t.id}`} (${what})`
+}
+
+function renameTab() {
+  const t = tabs.value.find((t) => t.id === scan.tab)
+  if (!t) return
+  const name = window.prompt('Name this scan (empty for the default)', t.name || `Scan ${t.id}`)
+  if (name !== null) scan.renameTab(t.id, name === `Scan ${t.id}` ? '' : name)
 }
 
 watch(
@@ -74,8 +82,8 @@ watch(
         label="Detach"
         size="small"
         severity="secondary"
-        :disabled="scan.scanning"
-        title="Release the process: drops results and the watch list, stops freezing"
+        :disabled="scan.running"
+        title="Release the process: drops results and the address list, stops freezing"
         @click="detach"
       />
       <Button label="Disconnect" size="small" severity="secondary" text @click="s.disconnect()" />
@@ -106,6 +114,7 @@ watch(
           title="Start another independent search"
           @click="scan.addTab()"
         />
+        <Button label="Rename" size="small" text severity="secondary" @click="renameTab" />
         <Button
           v-if="tabs.length > 1"
           label="Close scan"
@@ -121,6 +130,7 @@ watch(
       </KeepAlive>
     </section>
     <WatchList />
+    <PointerPanel />
   </main>
   <ConnectForm v-else />
 </template>

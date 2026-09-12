@@ -90,6 +90,17 @@ pub fn pe_image_size(header: &[u8]) -> Option<u64> {
     (size > 0).then_some(size as u64)
 }
 
+/// The PE header's `Machine`: 0x8664 for x86-64, 0x14c for i386 (a 32-bit game).
+pub fn pe_machine(header: &[u8]) -> Option<u16> {
+    let pe = u32::from_le_bytes(header.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    if header.get(..2)? != b"MZ" || header.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    Some(u16::from_le_bytes(
+        header.get(pe + 4..pe + 6)?.try_into().ok()?,
+    ))
+}
+
 pub fn is_pe(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     p.ends_with(".exe") || p.ends_with(".dll")

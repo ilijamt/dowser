@@ -9,4 +9,4 @@ mkfifo /tmp/ctl
 sleep infinity > /tmp/ctl &
 target < /tmp/ctl &
 # DOWSER_FLAGS: extra flags, e.g. --no-auth.
-exec dowserd --listen 0.0.0.0:8787 --uid=-1 --web /web ${DOWSER_FLAGS:-}
+exec dowserd --listen 0.0.0.0:8787 --uid=-1 --web /web --data /tmp/data ${DOWSER_FLAGS:-}

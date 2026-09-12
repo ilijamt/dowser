@@ -113,15 +113,15 @@ pub struct Ctx<'a> {
     pub budget: u64,
 }
 
-struct Chunk {
-    base: u64,
-    owned: usize,
+pub(crate) struct Chunk {
+    pub(crate) base: u64,
+    pub(crate) owned: usize,
     /// Owned bytes plus `size - 1` overlap, clamped to the region end, so values that
     /// straddle the chunk boundary in unaligned mode are still seen.
     len: usize,
 }
 
-fn chunks(
+pub(crate) fn chunks(
     regions: &[Region],
     filter: &RegionFilter,
     size: usize,

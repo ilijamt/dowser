@@ -1,7 +1,10 @@
 pub mod api;
 pub mod engine;
+pub mod files;
+pub mod location;
 pub mod maps;
 pub mod memory;
+pub mod pointers;
 pub mod process;
 pub mod scan;
 pub mod value;

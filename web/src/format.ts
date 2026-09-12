@@ -81,3 +81,9 @@ export const TEXT_TYPES: ValueType[] = ['bytes', 'utf8', 'utf16']
 export const RELATIVE_OPS: Op[] = ['changed', 'unchanged', 'increased', 'decreased', 'increased_by', 'decreased_by']
 export const isRelative = (op: Op) => RELATIVE_OPS.includes(op)
 export const isFloat = (t: ValueType | null | undefined) => t === 'float32' || t === 'float64'
+
+/** Cheat Engine's notation for a pointer path: `[[base]+0x18]+0x20`. */
+export function pointerExpr(base: string, offsets: string[]): string {
+  const add = (o: string) => (o.startsWith('-') ? o : `+${o}`)
+  return offsets.reduce((e, o) => `[${e}]${add(o)}`, base)
+}

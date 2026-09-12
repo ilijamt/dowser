@@ -37,6 +37,11 @@ struct Args {
     /// Memory (MB) a first scan leaves free for the game.
     #[arg(long, default_value_t = 1024)]
     reserve_mb: u64,
+
+    /// Folder for saved lists (pointer paths), one subfolder per game. Without it,
+    /// saving and loading are refused.
+    #[arg(long)]
+    data: Option<PathBuf>,
 }
 
 /// Matches the Decky plugin layout: bin/dowserd next to dist/web.
@@ -75,6 +80,9 @@ async fn main() -> ExitCode {
     let uid = u32::try_from(args.uid).ok();
 
     let engine = Engine::new(Arc::new(LinuxHost { uid }), workers, args.reserve_mb << 20);
+    if let Some(dir) = args.data {
+        engine.set_data_dir(dir);
+    }
     engine.start_freezer();
     let router = api::router(engine, password, web.as_deref());
 
