@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import Button from 'openvue/button'
+import InputText from 'openvue/inputtext'
+import Password from 'openvue/password'
 import { useSessionStore } from '../stores/session'
 
 const s = useSessionStore()
@@ -10,7 +13,7 @@ const s = useSessionStore()
 
     <div class="field">
       <label for="host">IP address or hostname</label>
-      <input
+      <InputText
         id="host"
         v-model="s.host"
         required
@@ -26,6 +29,7 @@ const s = useSessionStore()
       <label for="port">Port</label>
       <input
         id="port"
+        class="p-inputtext p-component"
         v-model.number="s.port"
         type="number"
         required
@@ -38,11 +42,19 @@ const s = useSessionStore()
 
     <div class="field">
       <label for="password">Password</label>
-      <input id="password" v-model="s.password" type="password" autocomplete="current-password" aria-describedby="password-hint" />
+      <Password
+        v-model="s.password"
+        input-id="password"
+        :feedback="false"
+        toggle-mask
+        fluid
+        :input-props="{ autocomplete: 'current-password' }"
+        aria-describedby="password-hint"
+      />
       <small id="password-hint" class="muted">Leave empty if the password is switched off on the Deck.</small>
     </div>
 
-    <button type="submit" class="primary" :disabled="s.busy">{{ s.busy ? 'Connecting…' : 'Connect' }}</button>
+    <Button type="submit" :label="s.busy ? 'Connecting…' : 'Connect'" :loading="s.busy" />
     <p class="muted note">Plain HTTP: the password and memory values are not encrypted. Use trusted networks only.</p>
   </form>
 </template>
@@ -64,11 +76,11 @@ const s = useSessionStore()
 }
 .error-msg {
   display: none;
-  color: var(--danger);
+  color: var(--p-red-500);
   font-size: 0.85rem;
 }
 input:user-invalid {
-  border-color: var(--danger);
+  border-color: var(--p-red-500);
 }
 input:user-invalid + .error-msg {
   display: block;

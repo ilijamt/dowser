@@ -1,5 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import Button from 'openvue/button'
+import Column from 'openvue/column'
+import DataTable from 'openvue/datatable'
+import InputText from 'openvue/inputtext'
 import { useScanStore } from '../stores/scan'
 import { useSessionStore } from '../stores/session'
 import { useWatchStore } from '../stores/watch'
@@ -21,34 +25,31 @@ async function attach(pid: number) {
   await watch.load()
   if (scan.status?.process?.pid === pid) s.picking = false
 }
+
+const rowClass = (p: { pid: number }) => (scan.status?.process?.pid === p.pid ? 'selected' : '')
 </script>
 
 <template>
   <section class="card processes">
     <header class="toolbar">
       <h2>Pick a process</h2>
-      <input v-model="filter" type="search" placeholder="Filter by name or PID" aria-label="Filter processes" />
-      <button :disabled="s.busy" @click="s.loadProcesses()">Refresh</button>
-      <button v-if="scan.status?.process" @click="s.picking = false">Back to {{ scan.status.process.name }}</button>
+      <InputText v-model="filter" type="search" placeholder="Filter by name or PID" aria-label="Filter processes" />
+      <Button label="Refresh" severity="secondary" :disabled="s.busy" @click="s.loadProcesses()" />
+      <Button v-if="scan.status?.process" :label="`Back to ${scan.status.process.name}`" text @click="s.picking = false" />
     </header>
-    <div class="scroll">
-      <table>
-        <thead>
-          <tr>
-            <th scope="col" class="num">PID</th>
-            <th scope="col">Name</th>
-            <th scope="col"><span class="visually-hidden">Action</span></th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="p in shown" :key="p.pid" :class="{ selected: scan.status?.process?.pid === p.pid }">
-            <td class="num mono">{{ p.pid }}</td>
-            <td class="name" :title="p.cmdline">{{ p.name }}</td>
-            <td><button :disabled="scan.scanning" @click="attach(p.pid)">Attach</button></td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+    <DataTable :value="shown" data-key="pid" size="small" striped-rows scrollable scroll-height="34rem" :row-class="rowClass">
+      <Column field="pid" header="PID" class="mono num" />
+      <Column field="name" header="Name">
+        <template #body="{ data }"><span class="name" :title="data.cmdline">{{ data.name }}</span></template>
+      </Column>
+      <Column>
+        <template #header><span class="visually-hidden">Action</span></template>
+        <template #body="{ data }">
+          <Button label="Attach" size="small" :disabled="scan.scanning" @click="attach(data.pid)" />
+        </template>
+      </Column>
+      <template #empty>No processes. Start the game, then Refresh.</template>
+    </DataTable>
   </section>
 </template>
 
@@ -56,12 +57,17 @@ async function attach(pid: number) {
 .processes {
   display: flex;
   flex-direction: column;
-  min-height: 0;
+  gap: 0.75rem;
 }
 .name {
+  display: inline-block;
   max-width: 22rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  vertical-align: bottom;
+}
+:deep(tr.selected) {
+  background: color-mix(in srgb, var(--p-primary-color) 15%, transparent);
 }
 </style>
