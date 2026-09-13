@@ -9,6 +9,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -142,6 +143,48 @@ pub fn rescan(ctx: &Ctx, modules: &Modules, paths: &[Location], want: &Want) -> 
             .collect()
     });
     (!ctx.progress.cancel.load(Relaxed)).then_some(keep)
+}
+
+/// Which of `paths` lead to `address` every time they are resolved, about once a second
+/// for `run`. Progress is the time passed; a stop keeps what was filtered until then.
+pub fn check_stable(
+    ctx: &Ctx,
+    modules: &Modules,
+    paths: &[Location],
+    address: u64,
+    run: Duration,
+) -> Vec<bool> {
+    let started = Instant::now();
+    let total = run.as_millis() as u64;
+    ctx.progress.done.store(0, Relaxed);
+    ctx.progress.total.store(total, Relaxed);
+    let mut keep = vec![true; paths.len()];
+    let mut pass = 0;
+    loop {
+        ctx.pool.install(|| {
+            keep.par_iter_mut().zip(paths).for_each(|(k, l)| {
+                if *k
+                    && !ctx.progress.cancel.load(Relaxed)
+                    && l.resolve(ctx.mem, modules) != Some(address)
+                {
+                    *k = false;
+                }
+            })
+        });
+        if ctx.progress.cancel.load(Relaxed) || started.elapsed() >= run {
+            break;
+        }
+        pass += 1;
+        // Capped at `run`, so the last pass happens when the time is up.
+        let next = Duration::from_secs(pass).min(run);
+        while started.elapsed() < next && !ctx.progress.cancel.load(Relaxed) {
+            let elapsed = started.elapsed();
+            ctx.progress.done.store(elapsed.as_millis() as u64, Relaxed);
+            std::thread::sleep((next - elapsed).min(Duration::from_millis(50)));
+        }
+    }
+    ctx.progress.done.store(total, Relaxed);
+    keep
 }
 
 pub struct Found {

@@ -12,7 +12,7 @@ import Select from 'openvue/select'
 import Tab from 'openvue/tab'
 import TabList from 'openvue/tablist'
 import Tabs from 'openvue/tabs'
-import { api, type Module, type PointerStatus, type ValueType } from '../api'
+import { api, type Module, type PointerStatus, type PointerTargets, type ValueType } from '../api'
 import { MAIN_TYPES, TYPE_LABELS, VARIANT_TYPES, pointerExpr, showValue } from '../format'
 import { PATH_PAGE, usePointerStore } from '../stores/pointers'
 import { useScanStore } from '../stores/scan'
@@ -35,6 +35,10 @@ const modules = ref<Module[]>([])
 const formError = ref('')
 const rescanBy = ref<'value' | 'address'>('value')
 const rescanInput = ref('')
+const keepChecking = ref(false)
+const checkSeconds = ref(60)
+/** Seconds of the stability check last started, 0 for a plain rescan. */
+const checking = ref(0)
 const RESCAN_BY = [
   { value: 'value', label: 'Value is' },
   { value: 'address', label: 'Leads to address' },
@@ -43,7 +47,9 @@ const RESCAN_BY = [
 function rescan() {
   const v = rescanInput.value.trim()
   if (!v) return
-  void p.rescan(rescanBy.value === 'address' ? { address: v } : { value: v })
+  const byAddress = rescanBy.value === 'address'
+  checking.value = byAddress && keepChecking.value ? checkSeconds.value : 0
+  void p.rescan(byAddress ? { address: v, seconds: checking.value || undefined } : { value: v })
 }
 
 const TYPES = [...MAIN_TYPES.filter((t) => t !== 'all'), ...VARIANT_TYPES].map((t) => ({
@@ -61,7 +67,14 @@ const info = computed(() => {
   const i = p.info
   return i && (i.count || i.address || i.error || i.file || i.durationMs) ? i : null
 })
+// A pointer scan that finished with nothing; rescans and loaded lists are not hinted.
+const noPaths = computed(() => {
+  const i = info.value
+  return !!i && !p.running && !i.count && !i.rescans && !i.file && !i.stopped && !i.truncated && !!i.address
+})
 const saveName = ref('')
+const compareWith = ref('')
+const compareOptions = computed(() => p.files.map((f) => f.name).filter((n) => n !== info.value?.file))
 watch(
   () => p.info?.file,
   (f) => {
@@ -116,7 +129,11 @@ function submit() {
 const summary = computed(() => {
   if (p.running) {
     const phase = scan.status?.phase
-    if (phase === 'rescan') return `Checking every path… ${pct.value}%`
+    if (phase === 'rescan') {
+      return checking.value
+        ? `Checking the paths about once a second for ${checking.value} s; keep playing… ${pct.value}%`
+        : `Checking every path… ${pct.value}%`
+    }
     return phase === 'paths'
       ? `Following pointers… ${pct.value}%`
       : `Reading memory into the pointer map… ${pct.value}%`
@@ -132,6 +149,26 @@ const summary = computed(() => {
   const map = i.entries ? `, ${i.entries.toLocaleString()} pointers in memory` : ''
   return `${i.count.toLocaleString()} paths to ${i.address} in ${secs} s${map}`
 })
+
+// Where the paths lead now; on demand only, since it resolves every path.
+const targets = ref<PointerTargets | null>(null)
+const targetsBusy = ref(false)
+watch(
+  [() => p.tab, () => info.value?.count, () => info.value?.durationMs, () => info.value?.rescans, () => p.running],
+  () => (targets.value = null),
+)
+const elsewhere = computed(() =>
+  targets.value ? targets.value.resolved - targets.value.targets.reduce((n, t) => n + t.count, 0) : 0,
+)
+async function loadTargets() {
+  const tab = p.tab
+  targetsBusy.value = true
+  await scan.act(async () => {
+    const t = await api.pointerTargets(tab)
+    if (tab === p.tab) targets.value = t
+  })
+  targetsBusy.value = false
+}
 
 function onPage(e: { first: number }) {
   void p.goto(e.first)
@@ -261,6 +298,20 @@ function onPage(e: { first: number }) {
             :placeholder="rescanBy === 'address' ? '0x2d3f0d528' : '12345'"
           />
         </div>
+        <template v-if="rescanBy === 'address'">
+          <label class="check">
+            <Checkbox v-model="keepChecking" binary /> Keep checking for
+          </label>
+          <InputNumber
+            v-model="checkSeconds"
+            :min="1"
+            :max="300"
+            suffix=" s"
+            :disabled="!keepChecking"
+            class="w-secs"
+            aria-label="Seconds to keep checking"
+          />
+        </template>
         <Button
           type="submit"
           label="Rescan pointers"
@@ -268,6 +319,11 @@ function onPage(e: { first: number }) {
           :disabled="!scan.status?.process || scan.running || !info.count || !rescanInput.trim()"
         />
       </div>
+      <small v-if="rescanBy === 'address' && keepChecking" class="muted">
+        Drops paths that break while you play: a game sometimes clears a link in the chain for a moment, so the paths
+        that lead to the address the whole time are the reliable ones. Stop ends it early and keeps the paths that held
+        until then.
+      </small>
     </form>
 
     <div class="files">
@@ -290,6 +346,28 @@ function onPage(e: { first: number }) {
         @remove="p.deleteFile"
         @uploaded="p.loadFiles"
       />
+      <form
+        v-if="info?.count && compareOptions.length"
+        class="row"
+        title="Paths found again in another game session usually survive restarts"
+        @submit.prevent="p.compare(compareWith)"
+      >
+        <div class="field">
+          <label for="ps-compare">Keep only paths also in</label>
+          <Select
+            v-model="compareWith"
+            input-id="ps-compare"
+            :options="compareOptions"
+            placeholder="a saved list"
+          />
+        </div>
+        <Button
+          type="submit"
+          label="Compare"
+          severity="secondary"
+          :disabled="p.running || !compareOptions.includes(compareWith)"
+        />
+      </form>
       <small v-if="p.filesError && scan.status?.process" class="muted">Saving is unavailable: {{ p.filesError }}</small>
     </div>
 
@@ -299,13 +377,42 @@ function onPage(e: { first: number }) {
       Stopped at the path limit. Lower the depth or the largest offset, or pick a module, to see fewer and shorter
       paths.
     </Message>
-    <Message v-else-if="info?.stopped" severity="warn">Stopped before the end; these are the paths found so far.</Message>
+    <Message v-else-if="noPaths" severity="info">
+      No paths found. Raise the largest offset (to 10000, say: a value deep in an array or a large object sits
+      thousands of bytes into it) or the number of pointers in a chain, and scan again. Some values have no stable
+      pointer at all.
+    </Message>
+    <Message v-else-if="info?.stopped" severity="warn">
+      {{
+        info.rescans
+          ? 'Stopped before the end; these paths held until then.'
+          : 'Stopped before the end; these are the paths found so far.'
+      }}
+    </Message>
 
     <div v-if="p.running || info" class="progress">
       <ProgressBar :value="p.running ? pct : 0" :show-value="false" class="bar" aria-label="Pointer scan progress" />
       <span role="status">{{ summary }}</span>
       <Button v-if="info?.count" type="button" label="Refresh values" size="small" text @click="p.load()" />
+      <Button
+        v-if="info?.count && !p.running"
+        type="button"
+        label="Where do they lead?"
+        size="small"
+        text
+        :loading="targetsBusy"
+        title="Resolves every path now and counts the addresses they lead to"
+        @click="loadTargets"
+      />
     </div>
+    <ul v-if="targets && !p.running" class="targets">
+      <li v-for="t in targets.targets" :key="t.address">
+        {{ t.count.toLocaleString() }} path{{ t.count === 1 ? '' : 's' }} →
+        <span class="mono">{{ t.address }}</span>
+      </li>
+      <li v-if="elsewhere" class="muted">{{ elsewhere.toLocaleString() }} more lead elsewhere</li>
+      <li v-if="targets.unresolved" class="muted">{{ targets.unresolved.toLocaleString() }} unresolved</li>
+    </ul>
 
     <DataTable
       v-if="info?.count && !p.running"
@@ -408,6 +515,14 @@ function onPage(e: { first: number }) {
 }
 .w-off {
   width: 8rem;
+}
+.w-secs :deep(input) {
+  width: 5rem;
+}
+.targets {
+  margin: 0;
+  padding-left: 1.25rem;
+  font-size: 0.9rem;
 }
 .progress {
   display: flex;

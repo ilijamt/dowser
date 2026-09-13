@@ -83,11 +83,13 @@ export const usePointerStore = defineStore('pointers', () => {
 
   const start = (o: PointerOptions) => scan.act(() => api.pointerScan(tab.value, address.value.trim(), o))
   const stop = () => scan.act(() => api.stop())
-  const rescan = (by: { address: string } | { value: string }) =>
+  const rescan = (by: { address: string; seconds?: number } | { value: string }) =>
     scan.act(() =>
       api.rescanPointers(
         tab.value,
-        'address' in by ? { address: by.address.trim() } : { type: type.value, value: by.value.trim() },
+        'address' in by
+          ? { address: by.address.trim(), seconds: by.seconds }
+          : { type: type.value, value: by.value.trim() },
       ),
     )
   const clear = () => scan.act(() => api.clearPointers(tab.value))
@@ -103,6 +105,7 @@ export const usePointerStore = defineStore('pointers', () => {
       await loadFiles()
     })
   const loadFile = (name: string) => scan.act(() => api.loadPointers(tab.value, name))
+  const compare = (name: string) => scan.act(() => api.comparePointers(tab.value, name))
   const deleteFile = (name: string) =>
     scan.act(async () => {
       await api.deletePointerFile(name)
@@ -116,6 +119,6 @@ export const usePointerStore = defineStore('pointers', () => {
 
   return {
     tab, tabs, address, type, items, offset, info, running, files, filesError,
-    load, loadFiles, target, start, stop, rescan, clear, addTab, renameTab, closeTab, save, loadFile, deleteFile, goto,
+    load, loadFiles, target, start, stop, rescan, compare, clear, addTab, renameTab, closeTab, save, loadFile, deleteFile, goto,
   }
 })

@@ -70,6 +70,8 @@ change spans several.
 
 ## Gotchas
 
+- The Deck binary is static musl, built in Docker. glibc and musl disagree on ptrace's request
+  type, so `platform/linux/ptrace.rs` aliases it.
 - Docker on Apple Silicon emulates amd64, which changes `/proc/<pid>/maps` and makes debug
   registers unreliable. Run e2e natively. Proton, Wine and real games can only be checked on a
   Deck. Say so instead of claiming they work.
@@ -83,6 +85,7 @@ change spans several.
 | end-to-end tests and checks on the Deck | `e2e/README.md` |
 | scans, types, results, saved results files | `docs/dev/scanner.md` |
 | locations, pointer map and scan, variables, saved lists | `docs/dev/pointers.md` |
+| ptrace, find what writes, catchers, scripts, speedhack, unrandomizer | `docs/dev/code-injection.md` |
 
 ## Changing this file
 

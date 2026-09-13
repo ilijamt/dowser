@@ -260,6 +260,58 @@ struct Write {
     value: String,
 }
 
+#[derive(Deserialize)]
+struct TraceStart {
+    address: String,
+    #[serde(default = "default_trace_size")]
+    size: u64,
+    kind: crate::trace::Kind,
+    seconds: Option<u64>,
+}
+
+fn default_trace_size() -> u64 {
+    4
+}
+
+async fn start_trace(
+    State(app): State<App>,
+    Body(b): Body<TraceStart>,
+) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    blocking(move || e.start_trace(&b.address, b.size, b.kind, b.seconds)).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn get_trace(State(app): State<App>) -> ApiResult<impl IntoResponse> {
+    Ok(Json(app.engine.trace()?))
+}
+
+async fn clear_trace(State(app): State<App>) -> ApiResult<impl IntoResponse> {
+    app.engine.clear_trace()?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct MemoryQuery {
+    address: String,
+    #[serde(default = "default_view")]
+    length: usize,
+}
+
+fn default_view() -> usize {
+    512
+}
+
+async fn memory(
+    State(app): State<App>,
+    Query(q): Query<MemoryQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    Ok(Json(
+        blocking(move || e.read_memory(&q.address, q.length)).await?,
+    ))
+}
+
 async fn write(State(app): State<App>, Body(b): Body<Write>) -> ApiResult<impl IntoResponse> {
     let e = app.engine.clone();
     blocking(move || e.write(&b.address, b.ty, &b.value)).await?;
@@ -326,6 +378,8 @@ struct PointerRescan {
     #[serde(rename = "type")]
     ty: Option<ValueType>,
     value: Option<String>,
+    /// Keep checking the address for this long.
+    seconds: Option<u64>,
 }
 
 async fn rescan_pointers(
@@ -344,7 +398,7 @@ async fn rescan_pointers(
                 ));
             }
         };
-        e.start_pointer_rescan(q.tab, b.address.as_deref(), value)
+        e.start_pointer_rescan(q.tab, b.address.as_deref(), value, b.seconds)
     })
     .await?;
     Ok(StatusCode::ACCEPTED)
@@ -403,6 +457,38 @@ async fn load_pointers(
     let e = app.engine.clone();
     blocking(move || e.load_pointers(q.tab, &b.name)).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct TargetQuery {
+    tab: Option<u32>,
+    #[serde(default = "default_targets")]
+    limit: usize,
+}
+
+fn default_targets() -> usize {
+    20
+}
+
+async fn pointer_targets(
+    State(app): State<App>,
+    Query(q): Query<TargetQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    let limit = q.limit.min(100);
+    Ok(Json(
+        blocking(move || e.pointer_targets(q.tab, limit)).await?,
+    ))
+}
+
+async fn compare_pointers(
+    State(app): State<App>,
+    Query(q): Query<TabQuery>,
+    Body(b): Body<Save>,
+) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    let kept = blocking(move || e.compare_pointers(q.tab, &b.name)).await?;
+    Ok(Json(serde_json::json!({ "kept": kept })))
 }
 
 async fn watch_files(State(app): State<App>) -> ApiResult<impl IntoResponse> {
@@ -640,6 +726,11 @@ pub fn router(engine: Arc<Engine>, password: Option<&str>, web: Option<&Path>) -
         .route("/saved/{name}", delete(delete_saved))
         .route("/detach", post(detach))
         .route("/results", get(results))
+        .route("/memory", get(memory))
+        .route(
+            "/trace",
+            get(get_trace).post(start_trace).delete(clear_trace),
+        )
         .route("/write", post(write))
         .route("/write-all", post(write_all))
         .route(
@@ -649,6 +740,8 @@ pub fn router(engine: Arc<Engine>, password: Option<&str>, web: Option<&Path>) -
                 .delete(clear_pointers),
         )
         .route("/pointers/rescan", post(rescan_pointers))
+        .route("/pointers/compare", post(compare_pointers))
+        .route("/pointers/targets", get(pointer_targets))
         .route("/pointer-tabs", post(add_pointer_tab))
         .route(
             "/pointer-tabs/{id}",

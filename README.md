@@ -14,6 +14,8 @@ device. On the Deck, a Decky plugin starts and stops it and holds its settings.
   several search tabs.
 - An address list with freeze, groups, `module+offset` addresses and pointer paths.
 - Pointer scans and rescans, to find a value again after the game restarts.
+- A memory viewer with a hex editor.
+- Find what writes / accesses an address.
 
 ## Build
 
@@ -39,7 +41,7 @@ counter from another terminal with `docker exec dowser-dev sh -c 'echo inc > /tm
 
 ## Docs
 
-- `docs/dev/`: how the scanner and pointers work.
+- `docs/dev/`: how the scanner, pointers and code injection work.
 - `AGENTS.md`: rules for working on the code, for people and AI agents.
 
 ## License

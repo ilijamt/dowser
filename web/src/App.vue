@@ -10,6 +10,8 @@ import ConnectForm from './components/ConnectForm.vue'
 import ProcessList from './components/ProcessList.vue'
 import ScanPanel from './components/ScanPanel.vue'
 import PointerPanel from './components/PointerPanel.vue'
+import MemoryViewer from './components/MemoryViewer.vue'
+import TracePanel from './components/TracePanel.vue'
 import WatchList from './components/WatchList.vue'
 import type { TabInfo } from './api'
 import { TYPE_LABELS } from './format'
@@ -130,6 +132,8 @@ watch(
       </KeepAlive>
     </section>
     <WatchList />
+    <MemoryViewer />
+    <TracePanel />
     <PointerPanel />
   </main>
   <ConnectForm v-else />
