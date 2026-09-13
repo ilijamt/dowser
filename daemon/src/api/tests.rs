@@ -1147,6 +1147,8 @@ async fn pointer_stability_check() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let (_, st) = t.call("GET", "/api/status", None).await;
     assert_eq!(st["phase"], "rescan");
+    // The paths still count while they are checked.
+    assert_eq!(st["pointers"][0]["count"], 2);
     let (s, _) = t
         .call(
             "POST",
@@ -1821,4 +1823,208 @@ async fn find_what_writes() {
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (_, v) = t.call("GET", "/api/trace", None).await;
     assert_eq!(v, Value::Null);
+}
+
+#[tokio::test]
+async fn variables_move_every_entry_that_uses_them() {
+    // Game.exe+0x10 points to a table on the heap; entries sit at +0x10c and +0x11c.
+    const HEAP: u64 = 0x20000;
+    let mut image = vec![0u8; 0x1000];
+    image[..2].copy_from_slice(b"MZ");
+    image[0x10..0x18].copy_from_slice(&HEAP.to_le_bytes());
+    let mut heap = vec![0u8; 0x2000];
+    heap[0x10c..0x110].copy_from_slice(&30i32.to_le_bytes());
+    heap[0x11c..0x120].copy_from_slice(&10i32.to_le_bytes());
+    heap[0x110c..0x1110].copy_from_slice(&31i32.to_le_bytes());
+    let dir = std::env::temp_dir().join(format!("dowser-vars-{}", std::process::id()));
+    let t = setup_data(
+        FakeMemory::new()
+            .with_file(0x1000, image, "/games/Game.exe")
+            .with_region(HEAP, heap),
+        Some(dir.clone()),
+    );
+    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
+        .await;
+
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/watch",
+            Some(json!({"base": "$hub+0x10c", "type": "int32", "label": "cogs"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "no such variable yet");
+    let (s, _) = t
+        .call(
+            "PUT",
+            "/api/vars/hub",
+            Some(json!({"base": "Game.exe+0x10", "offsets": ["0"]})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    for bad in [
+        ("/api/vars/1x", json!({"base": "0x10"})),
+        ("/api/vars/other", json!({"base": "$hub"})),
+    ] {
+        let (s, _) = t.call("PUT", bad.0, Some(bad.1)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+    for (base, label) in [("$hub+0x10c", "cogs"), ("$hub+0x11c", "grass")] {
+        t.call(
+            "POST",
+            "/api/watch",
+            Some(json!({"base": base, "type": "int32", "label": label})),
+        )
+        .await;
+    }
+    let (_, v) = t.call("GET", "/api/vars", None).await;
+    assert_eq!(
+        v,
+        json!([{"name": "hub", "base": "Game.exe+0x10", "offsets": ["0x0"], "address": "0x20000"}])
+    );
+    let (_, w) = t.call("GET", "/api/watch", None).await;
+    assert_eq!(w[0]["base"], "$hub+0x10c");
+    assert_eq!(
+        (&w[0]["value"], &w[1]["value"]),
+        (&json!("30"), &json!("10"))
+    );
+
+    // The table moves: changing the variable moves both entries.
+    t.call("PUT", "/api/vars/hub", Some(json!({"base": "0x21000"})))
+        .await;
+    let (_, w) = t.call("GET", "/api/watch", None).await;
+    assert_eq!(w[0]["address"], "0x2110c");
+    assert_eq!(w[0]["value"], "31");
+
+    // The memory viewer takes variables too.
+    let (s, m) = t
+        .call("GET", "/api/memory?address=$hub%2B0x10c&length=4", None)
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(m["address"], "0x2110c");
+
+    let (s, _) = t.call("DELETE", "/api/vars/hub", None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "entries still use it");
+
+    // Saved with the list, and replaced by a load.
+    t.call("POST", "/api/files/watch", Some(json!({"name": "hub"})))
+        .await;
+    t.call("PUT", "/api/vars/extra", Some(json!({"base": "0x1"})))
+        .await;
+    t.call(
+        "POST",
+        "/api/files/watch/load",
+        Some(json!({"name": "hub"})),
+    )
+    .await;
+    let (_, v) = t.call("GET", "/api/vars", None).await;
+    assert_eq!(v.as_array().unwrap().len(), 1);
+    assert_eq!(v[0]["base"], "0x21000");
+    let (_, w) = t.call("GET", "/api/watch", None).await;
+    assert_eq!(w[1]["value"], "0");
+
+    for id in [w[0]["id"].as_u64().unwrap(), w[1]["id"].as_u64().unwrap()] {
+        t.call("DELETE", &format!("/api/watch/{id}"), None).await;
+    }
+    let (s, _) = t.call("DELETE", "/api/vars/hub", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = t.call("DELETE", "/api/vars/hub", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn pointer_catcher_hooks_and_restores_the_code() {
+    // Game.exe+0x200 holds `mov [rax+44h],ebp; mov eax,ebx; ret`; the object is on the heap.
+    const HEAP: u64 = 0x20000;
+    const PAGE: u64 = 0x40000;
+    let code = [0x89, 0x68, 0x44, 0x89, 0xd8, 0xc3];
+    let mut image = vec![0u8; 0x1000];
+    image[..2].copy_from_slice(b"MZ");
+    image[0x200..0x206].copy_from_slice(&code);
+    let mut heap = vec![0u8; 0x1000];
+    heap[0x44..0x48].copy_from_slice(&9700i32.to_le_bytes());
+    let dir = std::env::temp_dir().join(format!("dowser-catch-{}", std::process::id()));
+    let t = setup_data(
+        FakeMemory::new()
+            .with_file(0x1000, image, "/games/Game.exe")
+            .with_region(HEAP, heap)
+            .with_spare_page(PAGE)
+            .with_spare_page(PAGE + 0x1000),
+        Some(dir.clone()),
+    );
+    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
+        .await;
+    let read = |a: u64, n: usize| {
+        let mut b = vec![0u8; n];
+        t.mem.read_at(a, &mut b);
+        b
+    };
+
+    let (s, _) = t
+        .call(
+            "PUT",
+            "/api/vars/obj",
+            Some(json!({"catch": {"code": "Game.exe+0x200", "register": "eax"}})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "64-bit registers only");
+    let (s, _) = t
+        .call(
+            "PUT",
+            "/api/vars/obj",
+            Some(json!({"catch": {"code": "Game.exe+0x200", "register": "rax"}})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    t.call(
+        "POST",
+        "/api/watch",
+        Some(json!({"base": "$obj+0x44", "type": "int32", "label": "shells"})),
+    )
+    .await;
+    let (_, v) = t.call("GET", "/api/vars", None).await;
+    assert_eq!(
+        v[0]["catch"],
+        json!({"code": "Game.exe+0x200", "register": "rax", "installed": false})
+    );
+    assert_eq!(v[0]["address"], Value::Null);
+
+    let (s, _) = t.call("POST", "/api/vars/obj/install", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let patched = read(0x1200, 5);
+    assert_eq!(patched[0], 0xe9, "a jmp to the stub");
+    let rel = i32::from_le_bytes(patched[1..5].try_into().unwrap());
+    assert_eq!(0x1205 + rel as i64, (PAGE + 0x40) as i64);
+    // Nothing caught yet: the slot is 0, so the variable does not resolve.
+    let (_, w) = t.call("GET", "/api/watch", None).await;
+    assert_eq!(w[0]["address"], Value::Null);
+    // As if the hook ran with rax = the object.
+    t.mem.write_at(PAGE, &HEAP.to_le_bytes()).unwrap();
+    let (_, w) = t.call("GET", "/api/watch", None).await;
+    assert_eq!(
+        (&w[0]["address"], &w[0]["value"]),
+        (&json!("0x20044"), &json!("9700"))
+    );
+    let (_, v) = t.call("GET", "/api/vars", None).await;
+    assert_eq!(v[0]["catch"]["installed"], true);
+
+    // Saved with the list as a definition; loading does not install it.
+    t.call("POST", "/api/files/watch", Some(json!({"name": "c"})))
+        .await;
+    let (s, _) = t.call("POST", "/api/vars/obj/uninstall", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(read(0x1200, 6), code, "the original bytes are back");
+    t.call("POST", "/api/files/watch/load", Some(json!({"name": "c"})))
+        .await;
+    let (_, v) = t.call("GET", "/api/vars", None).await;
+    assert_eq!(v[0]["catch"]["installed"], false);
+    assert_eq!(v[0]["catch"]["code"], "Game.exe+0x200");
+
+    // Detach restores the code too.
+    t.call("POST", "/api/vars/obj/install", None).await;
+    assert_eq!(read(0x1200, 1), [0xe9]);
+    t.call("POST", "/api/detach", None).await;
+    assert_eq!(read(0x1200, 6), code);
+    let _ = std::fs::remove_dir_all(&dir);
 }

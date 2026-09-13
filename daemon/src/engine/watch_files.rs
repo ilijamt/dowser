@@ -2,9 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::catchers::{self, CatchDef};
 use super::{Engine, Error, Result, Watch};
 use crate::files::{self, FileInfo};
-use crate::location::Location;
+use crate::location::{Location, MAX_VARS, Vars, check_var_name};
 use crate::value::{MAX_PATTERN, ValueType, format_bytes, parse_bytes};
 
 const EXT: &str = ".json";
@@ -28,6 +29,29 @@ struct Saved {
     frozen: Option<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct SavedVar {
+    name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    base: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    offsets: Vec<String>,
+    /// A pointer catcher instead of a location; loading never installs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catch: Option<CatchDef>,
+}
+
+/// A list with variables; a list without any is saved as a bare array, the older format.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum File {
+    WithVars {
+        vars: Vec<SavedVar>,
+        entries: Vec<Saved>,
+    },
+    Entries(Vec<Saved>),
+}
+
 struct Entry {
     loc: Location,
     ty: ValueType,
@@ -36,10 +60,41 @@ struct Entry {
     group: String,
 }
 
-/// Reads and checks a saved address list.
-fn parse_list(text: &[u8], name: &str) -> Result<Vec<Entry>> {
-    let list: Vec<Saved> = serde_json::from_slice(text)
+/// Catcher definitions by variable name.
+type Catches = std::collections::BTreeMap<String, CatchDef>;
+
+/// Reads and checks a saved address list and its variables.
+fn parse_list(text: &[u8], name: &str) -> Result<(Vec<Entry>, Vars, Catches)> {
+    let file: File = serde_json::from_slice(text)
         .map_err(|e| Error::BadRequest(format!("{name:?} is not an address list: {e}")))?;
+    let (saved_vars, list) = match file {
+        File::WithVars { vars, entries } => (vars, entries),
+        File::Entries(entries) => (Vec::new(), entries),
+    };
+    if saved_vars.len() > MAX_VARS {
+        return Err(Error::BadRequest(format!(
+            "{name:?} holds more than {MAX_VARS} variables"
+        )));
+    }
+    let mut vars = Vars::new();
+    let mut catches = Catches::new();
+    for v in saved_vars {
+        let bad = |e: String| Error::BadRequest(format!("{name:?} variable {:?}: {e}", v.name));
+        check_var_name(&v.name).map_err(bad)?;
+        if let Some(def) = v.catch {
+            catchers::check_def(&def).map_err(|e| match e {
+                Error::BadRequest(m) | Error::Conflict(m) | Error::NotFound(m) => bad(m),
+            })?;
+            vars.insert(v.name.clone(), catchers::unset());
+            catches.insert(v.name, def);
+            continue;
+        }
+        let loc = Location::parse(&v.base, &v.offsets).map_err(bad)?;
+        if loc.var().is_some() {
+            return Err(bad("a variable cannot start from another variable".into()));
+        }
+        vars.insert(v.name, loc);
+    }
     if list.len() > MAX_ENTRIES {
         return Err(Error::BadRequest(format!(
             "{name:?} holds more than {MAX_ENTRIES} entries"
@@ -49,6 +104,9 @@ fn parse_list(text: &[u8], name: &str) -> Result<Vec<Entry>> {
     for (i, s) in list.into_iter().enumerate() {
         let bad = |e: String| Error::BadRequest(format!("{name:?} entry {}: {e}", i + 1));
         let loc = Location::parse(&s.base, &s.offsets).map_err(bad)?;
+        if let Some(v) = loc.var().filter(|v| !vars.contains_key(*v)) {
+            return Err(bad(format!("no variable ${v}")));
+        }
         let size = if s.ty.variable() {
             if !(1..=MAX_PATTERN).contains(&s.length) {
                 return Err(bad(format!("the length must be 1 to {MAX_PATTERN} bytes")));
@@ -71,7 +129,7 @@ fn parse_list(text: &[u8], name: &str) -> Result<Vec<Entry>> {
             group,
         });
     }
-    Ok(entries)
+    Ok((entries, vars, catches))
 }
 
 /// Checks an uploaded address list.
@@ -90,7 +148,7 @@ impl Engine {
         let name = files::check_name(name).map_err(Error::BadRequest)?;
         let st = self.lock();
         let dir = self.game_dir(&st, "watch")?;
-        if st.watch.is_empty() {
+        if st.watch.is_empty() && st.vars.is_empty() {
             return Err(Error::BadRequest("the watch list is empty".into()));
         }
         let list: Vec<Saved> = st
@@ -106,9 +164,34 @@ impl Engine {
                 frozen: w.frozen.as_ref().map(|b| format_bytes(w.ty, b)),
             })
             .collect();
+        let file = if st.vars.is_empty() {
+            File::Entries(list)
+        } else {
+            File::WithVars {
+                vars: st
+                    .vars
+                    .iter()
+                    .map(|(n, l)| match st.catches.get(n) {
+                        Some(def) => SavedVar {
+                            name: n.clone(),
+                            base: String::new(),
+                            offsets: Vec::new(),
+                            catch: Some(def.clone()),
+                        },
+                        None => SavedVar {
+                            name: n.clone(),
+                            base: l.base_string(),
+                            offsets: l.offset_strings(),
+                            catch: None,
+                        },
+                    })
+                    .collect(),
+                entries: list,
+            }
+        };
         drop(st);
         files::write_private(&dir.join(format!("{name}{EXT}")), |w| {
-            serde_json::to_writer_pretty(&mut *w, &list)?;
+            serde_json::to_writer_pretty(&mut *w, &file)?;
             writeln!(w)
         })
         .map_err(|e| Error::BadRequest(format!("saving {name:?}: {e}")))
@@ -125,8 +208,13 @@ impl Engine {
             std::io::ErrorKind::NotFound => Error::NotFound(format!("no saved list {name:?}")),
             _ => Error::BadRequest(format!("opening {name:?}: {e}")),
         })?;
-        let entries = parse_list(&text, name)?;
+        let (entries, vars, catches) = parse_list(&text, name)?;
         let mut st = self.lock();
+        // The list replaces the variables, so take every hook out of the game first.
+        let hooked: Vec<String> = st.catches.keys().cloned().collect();
+        for c in hooked {
+            st.drop_catch(&c)?;
+        }
         let n = entries.len();
         let mut watch = Vec::with_capacity(n);
         for e in entries {
@@ -142,6 +230,8 @@ impl Engine {
             });
         }
         st.watch = watch;
+        st.vars = vars;
+        st.catches = catches;
         Ok(n)
     }
 

@@ -298,7 +298,7 @@ function onPage(e: { first: number }) {
             :placeholder="rescanBy === 'address' ? '0x2d3f0d528' : '12345'"
           />
         </div>
-        <template v-if="rescanBy === 'address'">
+        <div v-if="rescanBy === 'address'" class="keep">
           <label class="check">
             <Checkbox v-model="keepChecking" binary /> Keep checking for
           </label>
@@ -311,7 +311,7 @@ function onPage(e: { first: number }) {
             class="w-secs"
             aria-label="Seconds to keep checking"
           />
-        </template>
+        </div>
         <Button
           type="submit"
           label="Rescan pointers"
@@ -346,12 +346,7 @@ function onPage(e: { first: number }) {
         @remove="p.deleteFile"
         @uploaded="p.loadFiles"
       />
-      <form
-        v-if="info?.count && compareOptions.length"
-        class="row"
-        title="Paths found again in another game session usually survive restarts"
-        @submit.prevent="p.compare(compareWith)"
-      >
+      <form v-if="info?.count && compareOptions.length" class="row" @submit.prevent="p.compare(compareWith)">
         <div class="field">
           <label for="ps-compare">Keep only paths also in</label>
           <Select
@@ -367,6 +362,9 @@ function onPage(e: { first: number }) {
           severity="secondary"
           :disabled="p.running || !compareOptions.includes(compareWith)"
         />
+        <small class="muted hint">
+          Saved a list in an earlier game session? Paths found in both sessions usually survive restarts.
+        </small>
       </form>
       <small v-if="p.filesError && scan.status?.process" class="muted">Saving is unavailable: {{ p.filesError }}</small>
     </div>
@@ -515,6 +513,14 @@ function onPage(e: { first: number }) {
 }
 .w-off {
   width: 8rem;
+}
+.keep {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.hint {
+  flex-basis: 100%;
 }
 .w-secs :deep(input) {
   width: 5rem;

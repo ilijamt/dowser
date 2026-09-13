@@ -1,12 +1,13 @@
 import { defineStore } from 'pinia'
 import { ref, watch } from 'vue'
-import { api, ApiError, type SavedFile, type ValueType, type WatchItem, type WatchPatch } from '../api'
+import { api, ApiError, type SavedFile, type ValueType, type VarItem, type WatchItem, type WatchPatch } from '../api'
 import { useScanStore } from './scan'
 import { useSessionStore } from './session'
 
 export const useWatchStore = defineStore('watch', () => {
   const session = useSessionStore()
   const items = ref<WatchItem[]>([])
+  const vars = ref<VarItem[]>([])
   const scan = useScanStore()
   // Saved lists of the attached game; filesError says why saving is unavailable.
   const files = ref<SavedFile[]>([])
@@ -29,7 +30,7 @@ export const useWatchStore = defineStore('watch', () => {
 
   async function load() {
     try {
-      items.value = await api.watch()
+      ;[items.value, vars.value] = await Promise.all([api.watch(), api.vars()])
     } catch (e) {
       session.report(e)
     }
@@ -47,6 +48,7 @@ export const useWatchStore = defineStore('watch', () => {
   function stop() {
     clearInterval(timer)
     items.value = []
+    vars.value = []
   }
 
   async function mutate(fn: () => Promise<unknown>) {
@@ -73,6 +75,13 @@ export const useWatchStore = defineStore('watch', () => {
       await api.orderWatch(next.map((it) => it.id))
     })
   }
+  const setVar = (name: string, base: string, offsets: string[]) =>
+    mutate(() => api.setVar(name, base, offsets))
+  const deleteVar = (name: string) => mutate(() => api.deleteVar(name))
+  const setCatch = (name: string, code: string, register: string) =>
+    mutate(() => api.setCatch(name, code, register))
+  const installCatch = (name: string) => mutate(() => api.installCatch(name))
+  const uninstallCatch = (name: string) => mutate(() => api.uninstallCatch(name))
   const save = (name: string) =>
     mutate(async () => {
       await api.saveWatch(name.trim())
@@ -85,5 +94,5 @@ export const useWatchStore = defineStore('watch', () => {
       await loadFiles()
     })
 
-  return { items, files, filesError, start, stop, load, loadFiles, add, patch, remove, arrange, save, loadFile, deleteFile }
+  return { items, vars, setVar, deleteVar, setCatch, installCatch, uninstallCatch, files, filesError, start, stop, load, loadFiles, add, patch, remove, arrange, save, loadFile, deleteFile }
 })

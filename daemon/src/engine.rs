@@ -1,22 +1,26 @@
 //! Session state behind the HTTP API: attached process, scan lifecycle, writes, watch list.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::location::{Location, Modules};
+use crate::location::{Location, Modules, Vars};
 use crate::memory::{Memory, Paused};
 use crate::pointers::Phase;
 
+mod catchers;
 mod memory_view;
 mod pointer_tabs;
 pub mod saved;
 mod trace_job;
+mod vars;
 mod watch_files;
 use crate::process::{Host, ProcInfo};
 use crate::scan::{self, Ctx, Progress, Request, ScanError, ScanSet};
 use crate::value::{MAX_PATTERN, ValueType, format_bytes, parse_bytes, parse_hex};
+pub use catchers::CatchDef;
 use pointer_tabs::PointerTab;
 pub use pointer_tabs::{PathItem, PathPage, PointerStatus};
 
@@ -65,6 +69,8 @@ struct Target {
     paused: bool,
     /// Loaded on first use; see `Target::modules`.
     modules: Option<(Modules, Instant)>,
+    /// Pointer catchers installed in the game, by variable name.
+    hooks: BTreeMap<String, catchers::Installed>,
 }
 
 impl Target {
@@ -90,6 +96,10 @@ impl Drop for Target {
     fn drop(&mut self) {
         if self.paused {
             self.mem.resume();
+        }
+        // Put the game's code back; a game that exited has nothing to restore.
+        for h in self.hooks.values() {
+            let _ = h.remove(&*self.mem);
         }
     }
 }
@@ -183,6 +193,11 @@ struct State {
     trace: Option<trace_job::TraceState>,
     tracing: bool,
     watch: Vec<Watch>,
+    /// `$name` bases for watch entries; saved and loaded with the watch list.
+    vars: Vars,
+    /// Variables that are pointer catchers: their definition (installed ones live in
+    /// `Target::hooks`).
+    catches: BTreeMap<String, catchers::CatchDef>,
     next_id: u64,
 }
 
@@ -202,6 +217,8 @@ impl Default for State {
             trace: None,
             tracing: false,
             watch: Vec::new(),
+            vars: Vars::new(),
+            catches: BTreeMap::new(),
             next_id: 0,
         }
     }
@@ -257,6 +274,16 @@ impl State {
             return Err(busy());
         }
         Ok(&mut self.tabs[i])
+    }
+
+    /// A watch location may only name a variable that exists.
+    fn check_var(&self, loc: &Location) -> Result<()> {
+        match loc.var() {
+            Some(v) if !self.vars.contains_key(v) => {
+                Err(Error::BadRequest(format!("no variable ${v}")))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// A fresh state for another process (or none): one empty tab, no watch list.
@@ -538,6 +565,7 @@ impl Engine {
             mem,
             paused: false,
             modules: None,
+            hooks: BTreeMap::new(),
         }));
         Ok((pid, name))
     }
@@ -959,11 +987,19 @@ impl Engine {
 
     /// Resolves every watch entry's location in one go (one module lookup).
     fn resolve_watch(st: &mut State) -> Option<Resolved> {
-        let State { target, watch, .. } = st;
+        let State {
+            target,
+            watch,
+            vars,
+            ..
+        } = st;
         let t = target.as_mut()?;
         let mem = t.mem.clone();
-        let mods = t.modules(watch.iter().filter_map(|w| w.loc.needs_module()));
-        let addrs = watch.iter().map(|w| w.loc.resolve(&*mem, mods)).collect();
+        let mods = t.modules(watch.iter().filter_map(|w| w.loc.needs_module_in(vars)));
+        let addrs = watch
+            .iter()
+            .map(|w| w.loc.resolve_in(&*mem, mods, vars))
+            .collect();
         Some((mem, addrs))
     }
 
@@ -1004,6 +1040,7 @@ impl Engine {
         let group = short_name(group, "group")?;
         let mut st = self.lock();
         Self::target_mem(&st)?;
+        st.check_var(&loc)?;
         let size = match (ty.variable(), size) {
             (false, _) => ty.size(),
             (true, Some(n)) if (1..=MAX_PATTERN).contains(&n) => n,
@@ -1052,7 +1089,9 @@ impl Engine {
                 .offsets
                 .clone()
                 .unwrap_or_else(|| w.loc.offset_strings());
-            st.watch[i].loc = Location::parse(&base, &offsets).map_err(Error::BadRequest)?;
+            let loc = Location::parse(&base, &offsets).map_err(Error::BadRequest)?;
+            st.check_var(&loc)?;
+            st.watch[i].loc = loc;
         }
         let (mem, addrs) = Self::resolve_watch(&mut st)
             .ok_or_else(|| Error::BadRequest("attach to a process first".into()))?;

@@ -9,7 +9,7 @@ use axum::extract::{ConnectInfo, FromRequest, Path as UrlPath, Query, Request, S
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
@@ -613,6 +613,66 @@ async fn watch_patch(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct VarSet {
+    /// A location (`base`, `offsets`), or a pointer catcher (`catch`).
+    #[serde(default)]
+    base: Option<String>,
+    #[serde(default)]
+    offsets: Vec<String>,
+    #[serde(default)]
+    catch: Option<crate::engine::CatchDef>,
+}
+
+async fn vars_list(State(app): State<App>) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    Ok(Json(blocking(move || Ok(e.vars())).await?))
+}
+
+async fn var_set(
+    State(app): State<App>,
+    UrlPath(name): UrlPath<String>,
+    Body(b): Body<VarSet>,
+) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    blocking(move || match (b.catch, b.base) {
+        (Some(c), None) => e.set_catch(&name, c),
+        (None, Some(base)) => e.set_var(&name, &base, &b.offsets),
+        _ => Err(crate::engine::Error::BadRequest(
+            "give either a base or a catch".into(),
+        )),
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn var_install(
+    State(app): State<App>,
+    UrlPath(name): UrlPath<String>,
+) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    blocking(move || e.install_catch(&name)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn var_uninstall(
+    State(app): State<App>,
+    UrlPath(name): UrlPath<String>,
+) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    blocking(move || e.uninstall_catch(&name)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn var_delete(
+    State(app): State<App>,
+    UrlPath(name): UrlPath<String>,
+) -> ApiResult<impl IntoResponse> {
+    let e = app.engine.clone();
+    blocking(move || e.delete_var(&name)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn watch_delete(
     State(app): State<App>,
     UrlPath(id): UrlPath<u64>,
@@ -761,7 +821,11 @@ pub fn router(engine: Arc<Engine>, password: Option<&str>, web: Option<&Path>) -
         .route("/files/watch/{name}", delete(delete_watch_file))
         .route("/watch", get(watch_list).post(watch_add))
         .route("/watch/order", post(watch_order))
-        .route("/watch/{id}", patch(watch_patch).delete(watch_delete));
+        .route("/watch/{id}", patch(watch_patch).delete(watch_delete))
+        .route("/vars", get(vars_list))
+        .route("/vars/{name}", put(var_set).delete(var_delete))
+        .route("/vars/{name}/install", post(var_install))
+        .route("/vars/{name}/uninstall", post(var_uninstall));
     let api = if app.password.is_some() {
         api.route_layer(middleware::from_fn_with_state(app.clone(), auth))
             .layer(cors)

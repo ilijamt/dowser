@@ -51,7 +51,8 @@ export const usePointerStore = defineStore('pointers', () => {
 
   // A finished scan, rescan, load or clear reloads from the first page.
   watch(
-    () => [tab.value, info.value?.durationMs, info.value?.count, info.value?.file, running.value],
+    // One getter per value: a single getter returning a new array would fire on every status poll.
+    [() => tab.value, () => info.value?.durationMs, () => info.value?.count, () => info.value?.file, () => running.value],
     () => {
       offset.value = 0
       void load()

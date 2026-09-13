@@ -15,6 +15,13 @@ static ROOT: Root = Root {
 };
 
 fn main() {
+    // Lets any process of this user trace it, as with yama ptrace_scope 1 (the Steam
+    // Deck) only parents may otherwise; the game needs none of this, dowserd runs as root.
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl with two integer arguments.
+    unsafe {
+        libc::prctl(libc::PR_SET_PTRACER, libc::PR_SET_PTRACER_ANY, 0, 0, 0);
+    }
     // Boxed so the values live in writable heap memory that dowserd can scan.
     let mut counter = Box::into_raw(Box::new(123_456_i32));
     ROOT.counter.store(counter, Ordering::SeqCst);
