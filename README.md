@@ -12,10 +12,12 @@ device. On the Deck, a Decky plugin starts and stops it and holds its settings.
   wildcards, UTF-8 and UTF-16 strings, all types at once; exact, range, unknown initial
   value, changed, increased by and the rest; undo, compare to first scan, saved scans,
   several search tabs.
-- An address list with freeze, groups, `module+offset` addresses and pointer paths.
+- An address list with freeze, groups, `module+offset` addresses, pointer paths and
+  variables.
 - Pointer scans and rescans, to find a value again after the game restarts.
 - A memory viewer with a hex editor.
 - Find what writes / accesses an address.
+- Code injection (64-bit x86 games): pointer catchers.
 
 ## Build
 

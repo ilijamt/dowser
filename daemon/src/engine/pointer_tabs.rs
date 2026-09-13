@@ -435,7 +435,8 @@ impl Engine {
         let mods = t
             .modules(p.paths.iter().filter_map(|l| l.needs_module()))
             .clone();
-        let paths = std::mem::take(&mut p.paths);
+        // Shared, not taken: status keeps counting the paths while the rescan runs.
+        let paths = p.paths.clone();
         let id = pt.id;
         st.pointer_job = Some((id, Phase::Rescan));
         self.progress.start(0);
@@ -473,6 +474,8 @@ impl Engine {
                 p.truncated = false;
                 match keep {
                     Some(keep) => {
+                        // Drop the tab's copy first so the filter below does not clone the list.
+                        p.paths = Arc::default();
                         p.paths = Arc::new(
                             Arc::unwrap_or_clone(paths)
                                 .into_iter()

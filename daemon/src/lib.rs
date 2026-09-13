@@ -2,6 +2,7 @@ pub mod api;
 pub mod disasm;
 pub mod engine;
 pub mod files;
+pub mod inject;
 pub mod location;
 pub mod maps;
 pub mod memory;

@@ -112,6 +112,7 @@ impl Engine {
         let loc = Location::parse(address, &[]).map_err(Error::BadRequest)?;
         let mut st = self.lock();
         st.idle()?;
+        let vars = st.vars.clone();
         let t = st
             .target
             .as_mut()
@@ -122,9 +123,9 @@ impl Engine {
             ));
         }
         let mem = t.mem.clone();
-        let mods = t.modules(loc.needs_module().into_iter());
+        let mods = t.modules(loc.needs_module_in(&vars).into_iter());
         let addr = loc
-            .resolve(&*mem, mods)
+            .resolve_in(&*mem, mods, &vars)
             .ok_or_else(|| Error::BadRequest(format!("no module for {address:?}")))?;
         let req = Request {
             address: addr,

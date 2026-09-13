@@ -6,6 +6,7 @@ import ToggleSwitch from 'openvue/toggleswitch'
 import { TYPE_LABELS, isInt, isText, pointerExpr, showValue, wireValue } from '../format'
 import LocationDialog from './LocationDialog.vue'
 import SavedLists from './SavedLists.vue'
+import VarList from './VarList.vue'
 import { usePointerStore } from '../stores/pointers'
 import { useScanStore } from '../stores/scan'
 import { useTraceStore, watchSize } from '../stores/trace'
@@ -219,6 +220,7 @@ function nudge(e: KeyboardEvent, it: WatchItem, by: number) {
       <small v-if="w.filesError && scan.status?.process" class="muted">Saving is unavailable: {{ w.filesError }}</small>
     </div>
     <LocationDialog v-model:visible="dialog" :entry="editing" />
+    <VarList />
     <table class="wl">
       <thead>
         <tr>

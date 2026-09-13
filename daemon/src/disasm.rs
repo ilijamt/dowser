@@ -1,7 +1,8 @@
 //! x86-64 decoding with iced-x86: the instruction that hit a data watchpoint.
 
 use iced_x86::{
-    Decoder, DecoderOptions, Formatter, InstructionInfoFactory, IntelFormatter, OpAccess, Register,
+    Code, Decoder, DecoderOptions, Formatter, InstructionInfoFactory, IntelFormatter, OpAccess,
+    Register,
 };
 
 use crate::trace::Regs;
@@ -105,11 +106,38 @@ pub fn before(code: &[u8], next_ip: u64, regs: &Regs, watch: (u64, u64)) -> Opti
             effective,
         };
         if covers {
-            return Some(found);
+            return Some(shed_prefixes(found, ins.code(), next_ip));
         }
-        fallback.get_or_insert(found);
+        if fallback.is_none() {
+            fallback = Some(shed_prefixes(found, ins.code(), next_ip));
+        }
     }
     fallback
+}
+
+/// The shortest tail of `found` that decodes to the same instruction. Leading bytes that
+/// change nothing (`40 ff 00` is `ff 00`, `inc dword ptr [rax]`) are far more likely the
+/// end of the instruction before, as compilers do not emit an empty REX; a pointer
+/// catcher placed one byte early would corrupt that instruction.
+fn shed_prefixes(found: Found, code: Code, next_ip: u64) -> Found {
+    for len in 1..found.bytes.len() {
+        let bytes = &found.bytes[found.bytes.len() - len..];
+        let start = next_ip - len as u64;
+        let ins = Decoder::with_ip(64, bytes, start, DecoderOptions::NONE).decode();
+        if ins.is_invalid() || ins.len() != len || ins.code() != code {
+            continue;
+        }
+        let mut text = String::new();
+        IntelFormatter::new().format(&ins, &mut text);
+        if text == found.text {
+            return Found {
+                start,
+                bytes: bytes.to_vec(),
+                ..found
+            };
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -216,5 +244,19 @@ mod tests {
         );
         assert_eq!(f.text, "mov [rcx+8],rax");
         assert_eq!(f.effective, Some(0x3008));
+    }
+
+    #[test]
+    fn leaves_an_empty_rex_to_the_instruction_before() {
+        // mov rax,[rsp+40h] then inc dword ptr [rax]: the 40 before ff 00 is the mov's
+        // displacement, seen on the Deck (a hook placed there crashed the target).
+        let f = run(
+            &[0x48, 0x8b, 0x44, 0x24, 0x40, 0xff, 0x00],
+            &regs(&[(RAX, 0x5000)]),
+            0x5000,
+            4,
+        );
+        assert_eq!(f.text, "inc dword ptr [rax]");
+        assert_eq!(f.bytes, [0xff, 0x00]);
     }
 }

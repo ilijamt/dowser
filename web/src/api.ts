@@ -173,6 +173,16 @@ export interface MemoryView {
   pointerSize: number
 }
 
+export interface VarItem {
+  name: string
+  base: string
+  offsets: string[]
+  /** Where it points now; null when it does not resolve. */
+  address: string | null
+  /** A pointer catcher: the register caught when the code at `code` runs. */
+  catch?: { code: string; register: string; installed: boolean }
+}
+
 export type TraceKind = 'write' | 'access'
 
 export interface Reg {
@@ -331,8 +341,7 @@ export const api = {
   watch: () => request<WatchItem[]>('GET', '/api/watch'),
   addWatch: (w: { base: string; offsets?: string[]; type: ValueType; label: string; length?: number; group?: string }) =>
     request<WatchItem>('POST', '/api/watch', w),
-  patchWatch: (id: number, patch: WatchPatch) =>
-    request<WatchItem>('PATCH', `/api/watch/${id}`, patch),
+  patchWatch: (id: number, patch: WatchPatch) => request<void>('PATCH', `/api/watch/${id}`, patch),
   orderWatch: (ids: number[]) => request<void>('POST', '/api/watch/order', { ids }),
   pointerScan: (tab: number, address: string, o: PointerOptions) =>
     request<void>('POST', `/api/pointers?tab=${tab}`, { address, ...o }),
@@ -366,5 +375,13 @@ export const api = {
     request<void>('POST', '/api/trace', { address, size, kind, seconds }),
   trace: () => request<TraceView | null>('GET', '/api/trace'),
   clearTrace: () => request<void>('DELETE', '/api/trace'),
+  vars: () => request<VarItem[]>('GET', '/api/vars'),
+  setVar: (name: string, base: string, offsets: string[]) =>
+    request<void>('PUT', `/api/vars/${encodeURIComponent(name)}`, { base, offsets }),
+  setCatch: (name: string, code: string, register: string) =>
+    request<void>('PUT', `/api/vars/${encodeURIComponent(name)}`, { catch: { code, register } }),
+  installCatch: (name: string) => request<void>('POST', `/api/vars/${encodeURIComponent(name)}/install`),
+  uninstallCatch: (name: string) => request<void>('POST', `/api/vars/${encodeURIComponent(name)}/uninstall`),
+  deleteVar: (name: string) => request<void>('DELETE', `/api/vars/${encodeURIComponent(name)}`),
   removeWatch: (id: number) => request<void>('DELETE', `/api/watch/${id}`),
 }

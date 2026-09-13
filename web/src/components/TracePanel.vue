@@ -7,10 +7,20 @@ import type { Reg, TraceItem } from '../api'
 import { usePointerStore } from '../stores/pointers'
 import { useTraceStore } from '../stores/trace'
 import { useViewerStore } from '../stores/viewer'
+import { useWatchStore } from '../stores/watch'
 
 const tr = useTraceStore()
 const viewer = useViewerStore()
 const pointers = usePointerStore()
+const w = useWatchStore()
+
+// A variable that keeps this register's value every time the instruction runs.
+async function catchReg(it: TraceItem, reg: string) {
+  const name = window.prompt(`Name the variable that catches ${reg} at ${where(it)}`, 'obj')?.trim()
+  if (!name) return
+  await w.setCatch(name, where(it), reg)
+  await w.installCatch(name)
+}
 
 const readsOnly = ref(false)
 const open = ref<Record<string, boolean>>({})
@@ -116,6 +126,14 @@ const where = (it: TraceItem) => it.static ?? it.address
                         <template v-if="looksLikePointer(r) && r.name !== 'rip' && r.name !== 'rflags'">
                           <Button label="View memory" size="small" text @click="viewMemory(r.value)" />
                           <Button label="Find pointers" size="small" text @click="findPointers(r.value)" />
+                          <Button
+                            v-if="it.instruction && !tr.running"
+                            label="Catch"
+                            size="small"
+                            text
+                            :title="`Hook this instruction and keep ${r.name} in a variable, every session`"
+                            @click="catchReg(it, r.name)"
+                          />
                         </template>
                       </td>
                     </tr>

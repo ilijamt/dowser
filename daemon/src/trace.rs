@@ -410,6 +410,212 @@ pub mod linux {
         }
         Ok(())
     }
+
+    // ---- Code patching for the pointer catcher: every thread stopped for a moment. ----
+
+    fn raw_regs(tid: i32) -> io::Result<libc::user_regs_struct> {
+        let mut r = MaybeUninit::<libc::user_regs_struct>::zeroed();
+        // SAFETY: GETREGS fills a user_regs_struct.
+        unsafe { ptrace(libc::PTRACE_GETREGS, tid, 0, r.as_mut_ptr() as usize) }?;
+        // SAFETY: zeroed and then filled by the kernel.
+        Ok(unsafe { r.assume_init() })
+    }
+
+    fn set_regs(tid: i32, r: &libc::user_regs_struct) -> io::Result<()> {
+        // SAFETY: SETREGS reads a user_regs_struct.
+        unsafe { ptrace(libc::PTRACE_SETREGS, tid, 0, r as *const _ as usize) }.map(|_| ())
+    }
+
+    /// Every thread of a process, ptrace-stopped; dropping it lets them run again and
+    /// hands back any signal that arrived meanwhile.
+    pub struct Stopped {
+        tids: Vec<i32>,
+        pending: HashMap<i32, i32>,
+    }
+
+    impl Stopped {
+        pub fn new(pid: i32) -> io::Result<Self> {
+            let mut s = Self {
+                tids: Vec::new(),
+                pending: HashMap::new(),
+            };
+            let mut waiting: HashSet<i32> = HashSet::new();
+            for tid in threads(pid)? {
+                // SAFETY: SEIZE attaches; TRACECLONE makes a thread started now stop too.
+                let seized = unsafe {
+                    ptrace(
+                        libc::PTRACE_SEIZE,
+                        tid,
+                        0,
+                        libc::PTRACE_O_TRACECLONE as usize,
+                    )
+                };
+                match seized {
+                    Ok(_) => {
+                        s.tids.push(tid);
+                        waiting.insert(tid);
+                        // SAFETY: INTERRUPT stops a seized thread.
+                        let _ = unsafe { ptrace(libc::PTRACE_INTERRUPT, tid, 0, 0) };
+                    }
+                    Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !waiting.is_empty() {
+                if std::time::Instant::now() > deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the game's threads did not stop",
+                    ));
+                }
+                let mut status = 0;
+                // SAFETY: waitpid with WNOHANG on our tracees.
+                let tid = unsafe { libc::waitpid(-1, &mut status, libc::__WALL | libc::WNOHANG) };
+                if tid <= 0 {
+                    std::thread::sleep(Duration::from_micros(200));
+                    continue;
+                }
+                if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                    waiting.remove(&tid);
+                    s.tids.retain(|&t| t != tid);
+                    continue;
+                }
+                if !libc::WIFSTOPPED(status) {
+                    continue;
+                }
+                let sig = libc::WSTOPSIG(status);
+                let event = status >> 16;
+                if event == libc::PTRACE_EVENT_CLONE {
+                    // The parent stopped at the clone; the child reports its own stop.
+                    // SAFETY: GETEVENTMSG gives the new thread's id.
+                    let mut child: libc::c_ulong = 0;
+                    if unsafe {
+                        ptrace(
+                            libc::PTRACE_GETEVENTMSG,
+                            tid,
+                            0,
+                            &mut child as *mut _ as usize,
+                        )
+                    }
+                    .is_ok()
+                    {
+                        let child = child as i32;
+                        if !s.tids.contains(&child) {
+                            s.tids.push(child);
+                            waiting.insert(child);
+                        }
+                    }
+                } else if event == 0 && sig != libc::SIGTRAP {
+                    // A signal for the game: keep it for detach.
+                    s.pending.insert(tid, sig);
+                }
+                if !s.tids.contains(&tid) {
+                    s.tids.push(tid);
+                }
+                waiting.remove(&tid);
+            }
+            Ok(s)
+        }
+
+        /// One instruction of `tid`; a signal that interrupts it is kept for detach.
+        fn step(&mut self, tid: i32) -> io::Result<()> {
+            for _ in 0..8 {
+                // SAFETY: SINGLESTEP runs one instruction of a stopped tracee.
+                unsafe { ptrace(libc::PTRACE_SINGLESTEP, tid, 0, 0) }?;
+                let mut status = 0;
+                // SAFETY: wait for that thread's next stop.
+                if unsafe { libc::waitpid(tid, &mut status, libc::__WALL) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if !libc::WIFSTOPPED(status) {
+                    self.tids.retain(|&t| t != tid);
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "the thread exited"));
+                }
+                let sig = libc::WSTOPSIG(status);
+                if sig == libc::SIGTRAP {
+                    return Ok(());
+                }
+                self.pending.insert(tid, sig);
+            }
+            Err(io::Error::other("the thread kept receiving signals"))
+        }
+
+        /// Single-steps every thread whose RIP lies in one of `avoid` until it is out.
+        pub fn leave(&mut self, avoid: &[(u64, u64)]) -> io::Result<()> {
+            for tid in self.tids.clone() {
+                for _ in 0..256 {
+                    let rip = match raw_regs(tid) {
+                        Ok(r) => r.rip,
+                        Err(_) => break,
+                    };
+                    if !avoid.iter().any(|&(s, e)| (s..e).contains(&rip)) {
+                        break;
+                    }
+                    self.step(tid)?;
+                }
+                let rip = raw_regs(tid).map(|r| r.rip).unwrap_or(0);
+                if avoid.iter().any(|&(s, e)| (s..e).contains(&rip)) {
+                    return Err(io::Error::other(
+                        "a game thread stays inside the code being changed",
+                    ));
+                }
+            }
+            Ok(())
+        }
+
+        /// Runs `mmap(addr, len, RWX, PRIVATE|ANONYMOUS|FIXED_NOREPLACE, -1, 0)` in the
+        /// game on its first thread, writing `syscall` over the 2 bytes at its RIP for
+        /// the moment. Returns the kernel's result (an address, or -errno).
+        pub fn mmap(
+            &mut self,
+            mem: &dyn crate::memory::Memory,
+            addr: u64,
+            len: u64,
+        ) -> io::Result<i64> {
+            const MAP_FIXED_NOREPLACE: u64 = 0x100000;
+            let tid = *self
+                .tids
+                .first()
+                .ok_or_else(|| io::Error::other("no thread to run the call on"))?;
+            let saved = raw_regs(tid)?;
+            let mut code = [0u8; 2];
+            if mem.read_at(saved.rip, &mut code) != 2 {
+                return Err(io::Error::other("cannot read the code at the thread's RIP"));
+            }
+            mem.write_at(saved.rip, &[0x0f, 0x05])?;
+            let mut r = saved;
+            r.rax = 9; // mmap
+            // -1: not inside a syscall, so the kernel does not restart one around ours.
+            r.orig_rax = u64::MAX;
+            r.rdi = addr;
+            r.rsi = len;
+            r.rdx = (libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC) as u64;
+            r.r10 = libc::MAP_PRIVATE as u64 | libc::MAP_ANONYMOUS as u64 | MAP_FIXED_NOREPLACE;
+            r.r8 = u64::MAX;
+            r.r9 = 0;
+            let ran = set_regs(tid, &r)
+                .and_then(|()| self.step(tid))
+                .and_then(|()| raw_regs(tid));
+            // Put everything back whatever happened.
+            let restored = mem.write_at(saved.rip, &code);
+            let reset = set_regs(tid, &saved);
+            let out = ran?;
+            restored?;
+            reset?;
+            Ok(out.rax as i64)
+        }
+    }
+
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            for &tid in &self.tids {
+                let give = self.pending.get(&tid).copied().unwrap_or(0);
+                // SAFETY: DETACH a stopped tracee, passing on its pending signal.
+                let _ = unsafe { ptrace(libc::PTRACE_DETACH, tid, 0, give as usize) };
+            }
+        }
+    }
 }
 
 #[cfg(test)]

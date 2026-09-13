@@ -88,10 +88,16 @@ async function save() {
           required
           autocomplete="off"
           spellcheck="false"
-          placeholder="0x7f12ab or GameAssembly.dll+0x1A2B"
+          placeholder="0x7f12ab, GameAssembly.dll+0x1A2B or $hub+0x10"
           aria-describedby="loc-base-hint"
+          list="loc-vars"
         />
-        <small id="loc-base-hint" class="muted">A module name with an offset stays valid after the game restarts.</small>
+        <datalist id="loc-vars">
+          <option v-for="v in w.vars" :key="v.name" :value="'$' + v.name + '+0x0'" />
+        </datalist>
+        <small id="loc-base-hint" class="muted">
+          A module name with an offset stays valid after the game restarts. <code>$name</code> starts from a variable.
+        </small>
       </div>
 
       <fieldset class="offsets">

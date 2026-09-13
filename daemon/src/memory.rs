@@ -36,11 +36,27 @@ pub trait Memory: Send + Sync {
         _stop: &dyn Fn() -> bool,
         _on_hit: &mut dyn FnMut(RawHit),
     ) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "not supported on this platform (x86-64 Linux only)",
-        ))
+        Err(unsupported())
     }
+
+    /// Maps one read-write-execute page within ±2 GB of `near` (so `jmp rel32` from
+    /// there reaches it) and returns its address.
+    fn alloc_near(&self, _near: u64) -> io::Result<u64> {
+        Err(unsupported())
+    }
+
+    /// With every thread of the target stopped and stepped out of the `avoid` ranges,
+    /// writes each `(address, bytes)`: changes code no thread is executing.
+    fn patch_code(&self, _writes: &[(u64, &[u8])], _avoid: &[(u64, u64)]) -> io::Result<()> {
+        Err(unsupported())
+    }
+}
+
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "not supported on this platform (x86-64 Linux only)",
+    )
 }
 
 /// Pauses the target for its lifetime, so it resumes even if the scan panics.
@@ -134,6 +150,39 @@ impl Memory for ProcMemory {
         }
         crate::trace::linux::watch(self.pid, req, stop, on_hit)
     }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn alloc_near(&self, near: u64) -> io::Result<u64> {
+        use crate::inject::{PAGE, free_near};
+        let mapped: Vec<(u64, u64)> = self.regions()?.iter().map(|r| (r.start, r.end)).collect();
+        let mut st = crate::trace::linux::Stopped::new(self.pid)?;
+        for at in free_near(near, &mapped).into_iter().take(16) {
+            let got = st.mmap(self, at, PAGE)?;
+            if got == at as i64 {
+                return Ok(at);
+            }
+            // -EEXIST: something took the gap since maps was read; try the next one.
+            if got != -(libc::EEXIST as i64) {
+                return Err(io::Error::other(format!(
+                    "mapping a page at 0x{at:x} failed ({got})"
+                )));
+            }
+        }
+        Err(io::Error::other("no free page within 2 GB of the code"))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn patch_code(&self, writes: &[(u64, &[u8])], avoid: &[(u64, u64)]) -> io::Result<()> {
+        if !self.alive() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "process exited"));
+        }
+        let mut st = crate::trace::linux::Stopped::new(self.pid)?;
+        st.leave(avoid)?;
+        for &(at, bytes) in writes {
+            self.write_at(at, bytes)?;
+        }
+        Ok(())
+    }
 }
 
 impl ProcMemory {
@@ -174,6 +223,8 @@ pub struct FakeMemory {
     paused: std::sync::atomic::AtomicBool,
     /// Hits a watch reports, in order, before it waits for `stop`.
     hits: RwLock<Vec<RawHit>>,
+    /// Pages `alloc_near` hands out, in order (added with `with_spare_page`).
+    spare: RwLock<Vec<u64>>,
 }
 
 impl FakeMemory {
@@ -185,7 +236,15 @@ impl FakeMemory {
             delay_us: 0.into(),
             paused: false.into(),
             hits: RwLock::default(),
+            spare: RwLock::default(),
         }
+    }
+
+    /// A zeroed page that `alloc_near` returns, as if it mapped it.
+    pub fn with_spare_page(self, at: u64) -> Self {
+        let me = self.with_region(at, vec![0; crate::inject::PAGE as usize]);
+        me.spare.write().unwrap().push(at);
+        me
     }
 
     /// Adds a readable and writable region; regions must be added in address order.
@@ -320,6 +379,21 @@ impl Memory for FakeMemory {
         }
         while !stop() {
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    fn alloc_near(&self, _near: u64) -> io::Result<u64> {
+        let mut spare = self.spare.write().unwrap();
+        if spare.is_empty() {
+            return Err(io::Error::other("no spare page"));
+        }
+        Ok(spare.remove(0))
+    }
+
+    fn patch_code(&self, writes: &[(u64, &[u8])], _avoid: &[(u64, u64)]) -> io::Result<()> {
+        for &(at, bytes) in writes {
+            self.write_at(at, bytes)?;
         }
         Ok(())
     }
