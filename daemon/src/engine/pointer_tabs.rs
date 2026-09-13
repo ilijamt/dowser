@@ -1,16 +1,19 @@
 //! Pointer scan tabs: each holds one pointer scan's paths, rescanned in place, and can be
 //! saved to and loaded from the data folder.
 
+use std::collections::{BTreeSet, HashMap};
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
 
+use rayon::prelude::*;
 use serde::Serialize;
 
 use super::{Engine, Error, Result, State, fmt_addr, parse_addr, read_value};
 use crate::files::{self, FileInfo};
-use crate::location::{Location, Modules};
+use crate::location::{Base, Location, Modules};
 use crate::memory::Memory;
 use crate::pointers::{self, Phase};
 use crate::scan::{Ctx, ScanError};
@@ -18,6 +21,8 @@ use crate::value::{ValueType, parse_bytes};
 
 /// Most pointer tabs at once.
 pub const MAX_PTABS: usize = 8;
+/// Longest stability check, in seconds.
+pub const MAX_CHECK_SECS: u64 = 300;
 const EXT: &str = ".txt";
 const HEADER: &str = "# dowser pointer list";
 
@@ -34,7 +39,8 @@ struct PointerScan {
     address: Option<u64>,
     /// Rescans since the scan or the load.
     rescans: u32,
-    paths: Vec<Location>,
+    /// Shared, so the paths can be resolved without holding the engine lock.
+    paths: Arc<Vec<Location>>,
     truncated: bool,
     stopped: bool,
     entries: u64,
@@ -49,7 +55,7 @@ impl PointerScan {
         Self {
             address,
             rescans: 0,
-            paths: Vec::new(),
+            paths: Arc::default(),
             truncated: false,
             stopped: false,
             entries: 0,
@@ -94,6 +100,21 @@ pub struct PathItem {
 pub struct PathPage {
     pub total: u64,
     pub items: Vec<PathItem>,
+}
+
+#[derive(Serialize)]
+pub struct Target {
+    pub address: String,
+    pub count: u64,
+}
+
+#[derive(Serialize)]
+pub struct Targets {
+    pub total: u64,
+    pub resolved: u64,
+    pub unresolved: u64,
+    /// Most paths first.
+    pub targets: Vec<Target>,
 }
 
 impl PointerTab {
@@ -169,6 +190,7 @@ impl State {
 /// Reads a saved pointer list: `#` comments (`# address 0x...`), one path per line.
 fn parse_list(r: impl BufRead, name: &str) -> Result<PointerScan> {
     let mut ps = PointerScan::new(None);
+    let mut paths = Vec::new();
     for (n, line) in r.lines().enumerate() {
         let line = line.map_err(|e| Error::BadRequest(format!("reading {name:?}: {e}")))?;
         let line = line.trim();
@@ -184,14 +206,15 @@ fn parse_list(r: impl BufRead, name: &str) -> Result<PointerScan> {
         let offsets: Vec<String> = parts.map(Into::into).collect();
         let loc = Location::parse(base, &offsets)
             .map_err(|e| Error::BadRequest(format!("{name:?} line {}: {e}", n + 1)))?;
-        if ps.paths.len() >= pointers::MAX_RESULTS {
+        if paths.len() >= pointers::MAX_RESULTS {
             return Err(Error::BadRequest(format!(
                 "{name:?} holds more than {} paths",
                 pointers::MAX_RESULTS
             )));
         }
-        ps.paths.push(loc);
+        paths.push(loc);
     }
+    ps.paths = Arc::new(paths);
     Ok(ps)
 }
 
@@ -295,7 +318,7 @@ impl Engine {
         let mut ps = PointerScan::new(Some(target));
         match res {
             Ok(f) => {
-                ps.paths = f.paths;
+                ps.paths = Arc::new(f.paths);
                 ps.truncated = f.truncated;
                 ps.stopped = f.stopped;
                 ps.entries = f.entries;
@@ -354,12 +377,15 @@ impl Engine {
     }
 
     /// Keeps tab `tab`'s paths that lead to `address`, or to `value` read as `ty`, in the
-    /// attached process: run after the game restarts. In the background; poll status.
+    /// attached process: run after the game restarts. With `seconds`, keeps checking the
+    /// address about once a second for that long and drops every path that misses once.
+    /// In the background; poll status.
     pub fn start_pointer_rescan(
         self: &Arc<Self>,
         tab: Option<u32>,
         address: Option<&str>,
         value: Option<(ValueType, &str)>,
+        seconds: Option<u64>,
     ) -> Result<()> {
         let (want, new_address) = match (address, value) {
             (Some(a), None) => {
@@ -374,6 +400,22 @@ impl Engine {
                 return Err(Error::BadRequest(
                     "give either the address the paths should lead to, or a numeric type and value"
                         .into(),
+                ));
+            }
+        };
+        let run = match (seconds, &want) {
+            (None, _) => None,
+            (Some(s @ 1..=MAX_CHECK_SECS), pointers::Want::Address(_)) => {
+                Some(Duration::from_secs(s))
+            }
+            (Some(_), pointers::Want::Address(_)) => {
+                return Err(Error::BadRequest(format!(
+                    "keep checking for 1 to {MAX_CHECK_SECS} seconds"
+                )));
+            }
+            (Some(_), pointers::Want::Value(..)) => {
+                return Err(Error::BadRequest(
+                    "keep checking needs the address the paths lead to".into(),
                 ));
             }
         };
@@ -410,7 +452,13 @@ impl Engine {
                     progress: &me.progress,
                     budget: u64::MAX,
                 };
-                let keep = pointers::rescan(&ctx, &mods, &paths, &want);
+                let (keep, stopped) = match (run, &want) {
+                    (Some(run), pointers::Want::Address(a)) => {
+                        let keep = pointers::check_stable(&ctx, &mods, &paths, *a, run);
+                        (Some(keep), me.progress.cancel.load(Relaxed))
+                    }
+                    _ => (pointers::rescan(&ctx, &mods, &paths, &want), false),
+                };
                 let mut st = me.lock();
                 st.pointer_job = None;
                 let Ok(i) = st.ptab_index(Some(id)) else {
@@ -421,15 +469,17 @@ impl Engine {
                     .as_mut()
                     .expect("kept while the rescan runs");
                 p.duration_ms = started.elapsed().as_millis() as u64;
-                p.stopped = false;
+                p.stopped = stopped;
                 p.truncated = false;
                 match keep {
                     Some(keep) => {
-                        p.paths = paths
-                            .into_iter()
-                            .zip(keep)
-                            .filter_map(|(l, k)| k.then_some(l))
-                            .collect();
+                        p.paths = Arc::new(
+                            Arc::unwrap_or_clone(paths)
+                                .into_iter()
+                                .zip(keep)
+                                .filter_map(|(l, k)| k.then_some(l))
+                                .collect(),
+                        );
                         p.rescans += 1;
                         p.error = None;
                         if new_address.is_some() {
@@ -444,6 +494,56 @@ impl Engine {
             })
             .map_err(|e| Error::BadRequest(format!("starting the rescan: {e}")))?;
         Ok(())
+    }
+
+    /// Where tab `tab`'s paths lead now: the `limit` addresses most paths resolve to.
+    pub fn pointer_targets(&self, tab: Option<u32>, limit: usize) -> Result<Targets> {
+        let (mem, mods, paths) = {
+            let mut st = self.lock();
+            let (t, pt) = st.target_and_ptab(tab)?;
+            let paths = pt
+                .scan
+                .as_ref()
+                .map(|p| p.paths.clone())
+                .unwrap_or_default();
+            let mods = t
+                .modules(paths.iter().filter_map(|l| l.needs_module()))
+                .clone();
+            (t.mem.clone(), mods, paths)
+        };
+        let counts = self.pool.install(|| {
+            paths
+                .par_iter()
+                .fold(HashMap::new, |mut m: HashMap<Option<u64>, u64>, l| {
+                    *m.entry(l.resolve(&*mem, &mods)).or_default() += 1;
+                    m
+                })
+                .reduce(HashMap::new, |mut a, b| {
+                    for (k, v) in b {
+                        *a.entry(k).or_default() += v;
+                    }
+                    a
+                })
+        });
+        let unresolved = counts.get(&None).copied().unwrap_or(0);
+        let mut targets: Vec<(u64, u64)> = counts
+            .into_iter()
+            .filter_map(|(a, n)| Some((a?, n)))
+            .collect();
+        targets.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        Ok(Targets {
+            total: paths.len() as u64,
+            resolved: paths.len() as u64 - unresolved,
+            unresolved,
+            targets: targets
+                .into_iter()
+                .take(limit)
+                .map(|(a, count)| Target {
+                    address: fmt_addr(a),
+                    count,
+                })
+                .collect(),
+        })
     }
 
     pub fn clear_pointers(&self, tab: Option<u32>) -> Result<()> {
@@ -491,7 +591,7 @@ impl Engine {
             if let Some(a) = address {
                 writeln!(w, "# address 0x{a:x}")?;
             }
-            for l in &p.paths {
+            for l in p.paths.iter() {
                 write!(w, "{}", l.base_string())?;
                 for o in l.offset_strings() {
                     write!(w, " {o}")?;
@@ -522,6 +622,44 @@ impl Engine {
         // The tab may have started a job while the file was read.
         self.lock().idle_ptab(tab)?.scan = Some(ps);
         Ok(())
+    }
+
+    /// Keeps tab `tab`'s paths that are also in the saved list `name` (same base and
+    /// offsets): paths found in two game sessions. Returns how many are kept.
+    pub fn compare_pointers(&self, tab: Option<u32>, name: &str) -> Result<u64> {
+        let name = files::check_name(name).map_err(Error::BadRequest)?;
+        let path = {
+            let mut st = self.lock();
+            st.idle_ptab(tab)?;
+            self.pointer_dir(&st)?.join(format!("{name}{EXT}"))
+        };
+        let f = std::fs::File::open(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => Error::NotFound(format!("no saved list {name:?}")),
+            _ => Error::BadRequest(format!("opening {name:?}: {e}")),
+        })?;
+        // Module names match case-insensitively, as when resolving.
+        let key = |l: &Location| {
+            let mut l = l.clone();
+            if let Base::Module { name, .. } = &mut l.base {
+                name.make_ascii_lowercase();
+            }
+            l
+        };
+        let other: BTreeSet<Location> = parse_list(std::io::BufReader::new(f), name)?
+            .paths
+            .iter()
+            .map(key)
+            .collect();
+        let mut st = self.lock();
+        let p = st
+            .idle_ptab(tab)?
+            .scan
+            .as_mut()
+            .filter(|p| !p.paths.is_empty())
+            .ok_or_else(|| Error::BadRequest("no pointer paths to compare".into()))?;
+        Arc::make_mut(&mut p.paths).retain(|l| other.contains(&key(l)));
+        p.rescans += 1;
+        Ok(p.paths.len() as u64)
     }
 
     pub fn delete_pointer_file(&self, name: &str) -> Result<()> {

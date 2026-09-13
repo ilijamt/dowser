@@ -9,8 +9,10 @@ use crate::location::{Location, Modules};
 use crate::memory::{Memory, Paused};
 use crate::pointers::Phase;
 
+mod memory_view;
 mod pointer_tabs;
 pub mod saved;
+mod trace_job;
 mod watch_files;
 use crate::process::{Host, ProcInfo};
 use crate::scan::{self, Ctx, Progress, Request, ScanError, ScanSet};
@@ -177,6 +179,9 @@ struct State {
     /// Pointer scan tabs; never empty.
     ptabs: Vec<PointerTab>,
     next_ptab: u32,
+    /// Find what writes / accesses: the last one's results, and whether it runs.
+    trace: Option<trace_job::TraceState>,
+    tracing: bool,
     watch: Vec<Watch>,
     next_id: u64,
 }
@@ -194,6 +199,8 @@ impl Default for State {
             pointer_job: None,
             ptabs: vec![PointerTab::new(1)],
             next_ptab: 1,
+            trace: None,
+            tracing: false,
             watch: Vec::new(),
             next_id: 0,
         }
@@ -220,6 +227,9 @@ impl State {
         }
         if self.pointer_job.is_some() {
             return Err(pointer_busy());
+        }
+        if self.tracing {
+            return Err(trace_job::busy());
         }
         Ok(())
     }
@@ -557,7 +567,7 @@ impl Engine {
             }),
             paused: st.target.as_ref().is_some_and(|t| t.paused),
             scanning: st.scanning.is_some(),
-            progress: if st.scanning.is_some() || st.pointer_job.is_some() {
+            progress: if st.scanning.is_some() || st.pointer_job.is_some() || st.tracing {
                 self.progress.fraction()
             } else {
                 0.0
@@ -573,6 +583,8 @@ impl Engine {
             duration_ms: t.duration_ms,
             job: if st.scanning.is_some() {
                 Some("scan")
+            } else if st.tracing {
+                Some("trace")
             } else {
                 st.pointer_job.map(|_| "pointers")
             },
@@ -625,6 +637,9 @@ impl Engine {
     /// Stops or resumes the attached process.
     pub fn set_paused(&self, on: bool) -> Result<()> {
         let mut st = self.lock();
+        if st.tracing {
+            return Err(trace_job::busy());
+        }
         let t = st
             .target
             .as_mut()

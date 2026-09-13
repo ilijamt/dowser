@@ -1,4 +1,5 @@
 pub mod api;
+pub mod disasm;
 pub mod engine;
 pub mod files;
 pub mod location;
@@ -7,4 +8,5 @@ pub mod memory;
 pub mod pointers;
 pub mod process;
 pub mod scan;
+pub mod trace;
 pub mod value;

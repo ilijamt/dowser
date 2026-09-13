@@ -6,6 +6,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::RwLock;
 
 use crate::maps::{Region, parse_maps};
+use crate::trace::{RawHit, Request};
 
 pub trait Memory: Send + Sync {
     /// Current memory map of the target.
@@ -26,6 +27,20 @@ pub trait Memory: Send + Sync {
     }
 
     fn resume(&self) {}
+
+    /// Watches `req` with hardware watchpoints in every thread until `stop()`, calling
+    /// `on_hit` while the hitting thread is stopped. Removes them before returning.
+    fn watch(
+        &self,
+        _req: &Request,
+        _stop: &dyn Fn() -> bool,
+        _on_hit: &mut dyn FnMut(RawHit),
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "not supported on this platform (x86-64 Linux only)",
+        ))
+    }
 }
 
 /// Pauses the target for its lifetime, so it resumes even if the scan panics.
@@ -106,6 +121,19 @@ impl Memory for ProcMemory {
     fn resume(&self) {
         let _ = self.signal(libc::SIGCONT);
     }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn watch(
+        &self,
+        req: &Request,
+        stop: &dyn Fn() -> bool,
+        on_hit: &mut dyn FnMut(RawHit),
+    ) -> io::Result<()> {
+        if !self.alive() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "process exited"));
+        }
+        crate::trace::linux::watch(self.pid, req, stop, on_hit)
+    }
 }
 
 impl ProcMemory {
@@ -144,6 +172,8 @@ pub struct FakeMemory {
     /// Sleep per read, in microseconds, to keep scans running in tests.
     delay_us: std::sync::atomic::AtomicU64,
     paused: std::sync::atomic::AtomicBool,
+    /// Hits a watch reports, in order, before it waits for `stop`.
+    hits: RwLock<Vec<RawHit>>,
 }
 
 impl FakeMemory {
@@ -154,6 +184,7 @@ impl FakeMemory {
             alive: true.into(),
             delay_us: 0.into(),
             paused: false.into(),
+            hits: RwLock::default(),
         }
     }
 
@@ -187,6 +218,10 @@ impl FakeMemory {
     pub fn set_read_delay(&self, d: std::time::Duration) {
         self.delay_us
             .store(d.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set_watch_hits(&self, hits: Vec<RawHit>) {
+        *self.hits.write().unwrap() = hits;
     }
 
     pub fn is_paused(&self) -> bool {
@@ -271,6 +306,22 @@ impl Memory for FakeMemory {
 
     fn alive(&self) -> bool {
         self.alive.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn watch(
+        &self,
+        _req: &Request,
+        stop: &dyn Fn() -> bool,
+        on_hit: &mut dyn FnMut(RawHit),
+    ) -> io::Result<()> {
+        let hits = std::mem::take(&mut *self.hits.write().unwrap());
+        for h in hits {
+            on_hit(h);
+        }
+        while !stop() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(())
     }
 }
 

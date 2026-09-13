@@ -8,12 +8,22 @@ import LocationDialog from './LocationDialog.vue'
 import SavedLists from './SavedLists.vue'
 import { usePointerStore } from '../stores/pointers'
 import { useScanStore } from '../stores/scan'
+import { useTraceStore, watchSize } from '../stores/trace'
+import { useViewerStore } from '../stores/viewer'
 import { useWatchStore } from '../stores/watch'
 import type { WatchItem } from '../api'
 
 const w = useWatchStore()
 const pointers = usePointerStore()
 const scan = useScanStore()
+const viewer = useViewerStore()
+const trace = useTraceStore()
+
+function viewMemory(it: WatchItem) {
+  if (!it.address) return
+  viewer.go(it.address)
+  document.getElementById('memory-viewer')?.scrollIntoView({ behavior: 'smooth' })
+}
 // Text being edited, keyed by id; keeps the 500 ms refresh from overwriting it.
 const values = ref<Record<number, string>>({})
 const labels = ref<Record<number, string>>({})
@@ -314,12 +324,36 @@ function nudge(e: KeyboardEvent, it: WatchItem, by: number) {
             <td>
               <div class="actions">
                 <Button
+                  label="View memory"
+                  size="small"
+                  text
+                  :disabled="!data.address"
+                  title="Show the bytes at this address in the memory viewer"
+                  @click="viewMemory(data)"
+                />
+                <Button
                   label="Find pointers"
                   size="small"
                   text
                   :disabled="!data.address || isText(data.type)"
                   title="Fill in the pointer scan with this address"
                   @click="findPointers(data)"
+                />
+                <Button
+                  label="Find what writes"
+                  size="small"
+                  text
+                  :disabled="!data.address || !watchSize(data.type) || scan.running"
+                  title="Watch this address for a few seconds and list the instructions that write it"
+                  @click="trace.start(data.address!, watchSize(data.type)!, 'write')"
+                />
+                <Button
+                  label="Find what accesses"
+                  size="small"
+                  text
+                  :disabled="!data.address || !watchSize(data.type) || scan.running"
+                  title="List the instructions that read or write this address (filter to reads afterwards)"
+                  @click="trace.start(data.address!, watchSize(data.type)!, 'access')"
                 />
                 <Button label="Remove" size="small" severity="danger" text @click="w.remove(data.id)" />
               </div>

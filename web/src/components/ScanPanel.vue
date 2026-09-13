@@ -91,6 +91,16 @@ const summary = computed(() => {
   return `${s.count.toLocaleString()} ${s.count === 1 ? 'match' : 'matches'} in ${t}`
 })
 
+// A few results that kept the same value through several scans are often copies (a
+// display copy, a cached one) of one real value.
+const copies = computed(() => {
+  const s = st.value
+  const items = scan.items
+  if (!s || scan.busy || s.scans < 2 || s.count < 2 || s.count > 10 || items.length !== s.count) return false
+  const v = items[0].value
+  return v !== null && items.every((i) => i.value === v)
+})
+
 const relative = computed(() => isRelative(op.value))
 const savedNames = computed(() => st.value?.saved ?? [])
 const compareOptions = computed(() => [
@@ -334,6 +344,10 @@ const onPage = (e: DataTablePageEvent) => scan.goto(e.first)
       {{ st.process.name }} (PID {{ st.process.pid }}) is no longer running.
     </Message>
     <Message v-if="st?.error" severity="error">{{ st.error }}</Message>
+    <Message v-else-if="copies" severity="info">
+      These addresses move together, so they are probably copies of one value. Write a new value to one of them and see
+      whether the game uses it.
+    </Message>
 
     <div class="progress">
       <ProgressBar :value="scan.busy ? pct : 0" :show-value="false" class="bar" aria-label="Scan progress" />

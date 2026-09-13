@@ -37,7 +37,7 @@ export interface Status {
   error: string
   durationMs: number
   /** The running job, if any; one runs at a time. */
-  job: 'scan' | 'pointers' | null
+  job: 'scan' | 'pointers' | 'trace' | null
   /** A running pointer scan's step: reading memory into the map, or walking paths. */
   phase: 'map' | 'paths' | 'rescan' | null
   /** The pointer tab the pointer job runs in. */
@@ -62,6 +62,14 @@ export interface PointerStatus {
   durationMs: number
   /** The saved list the paths came from or were last saved to. */
   file: string | null
+}
+
+export interface PointerTargets {
+  total: number
+  resolved: number
+  unresolved: number
+  /** Most paths first. */
+  targets: { address: string; count: number }[]
 }
 
 export interface SavedFile {
@@ -154,6 +162,49 @@ export interface Module {
   path: string
   start: string
   end: string
+}
+
+export interface MemoryView {
+  /** The first byte's address. */
+  address: string
+  /** Two hex digits per byte; "??" for a byte that could not be read. */
+  data: string
+  regions: { start: string; end: string; perms: string; path: string }[]
+  pointerSize: number
+}
+
+export type TraceKind = 'write' | 'access'
+
+export interface Reg {
+  name: string
+  value: string
+}
+
+export interface TraceItem {
+  /** The instruction's address (rip after it when it did not decode). */
+  address: string
+  static?: string
+  count: number
+  instruction: string | null
+  bytes: string | null
+  access: 'read' | 'write' | 'read-write' | null
+  /** The memory operand's address, from the registers after the instruction. */
+  effective: string | null
+  first: Reg[]
+  latest: Reg[]
+}
+
+export interface TraceView {
+  address: string
+  size: number
+  kind: TraceKind
+  seconds: number
+  running: boolean
+  hits: number
+  /** Stopped at the hit limit. */
+  limited: boolean
+  error: string | null
+  items: TraceItem[]
 }
 
 export interface ScanRequest {
@@ -273,6 +324,8 @@ export const api = {
     request<void>('DELETE', `/api/saved/${encodeURIComponent(name)}${t(tab)}`),
   results: (tab: number | undefined, offset: number, limit: number) =>
     request<Results>('GET', `/api/results?offset=${offset}&limit=${limit}${t(tab, '&')}`),
+  memory: (address: string, length: number) =>
+    request<MemoryView>('GET', `/api/memory?address=${encodeURIComponent(address)}&length=${length}`),
   write: (address: string, type: ValueType, value: string) =>
     request<void>('POST', '/api/write', { address, type, value }),
   watch: () => request<WatchItem[]>('GET', '/api/watch'),
@@ -294,8 +347,12 @@ export const api = {
   pointerFiles: () => request<SavedFile[]>('GET', '/api/files/pointers'),
   savePointers: (tab: number, name: string) => request<void>('POST', `/api/files/pointers?tab=${tab}`, { name }),
   loadPointers: (tab: number, name: string) => request<void>('POST', `/api/files/pointers/load?tab=${tab}`, { name }),
+  pointerTargets: (tab: number, limit = 20) =>
+    request<PointerTargets>('GET', `/api/pointers/targets?tab=${tab}&limit=${limit}`),
+  comparePointers: (tab: number, name: string) =>
+    request<{ kept: number }>('POST', `/api/pointers/compare?tab=${tab}`, { name }),
   deletePointerFile: (name: string) => request<void>('DELETE', `/api/files/pointers/${encodeURIComponent(name)}`),
-  rescanPointers: (tab: number, by: { address: string } | { type: ValueType; value: string }) =>
+  rescanPointers: (tab: number, by: { address: string; seconds?: number } | { type: ValueType; value: string }) =>
     request<void>('POST', `/api/pointers/rescan?tab=${tab}`, by),
   clearPointers: (tab: number) => request<void>('DELETE', `/api/pointers?tab=${tab}`),
   watchFiles: () => request<SavedFile[]>('GET', '/api/files/watch'),
@@ -305,5 +362,9 @@ export const api = {
   downloadSaved,
   uploadSaved: (kind: SavedKind, name: string, file: Blob) =>
     send('PUT', `/api/files/${kind}/${encodeURIComponent(name)}/content`, file, 'application/octet-stream'),
+  startTrace: (address: string, size: number, kind: TraceKind, seconds: number) =>
+    request<void>('POST', '/api/trace', { address, size, kind, seconds }),
+  trace: () => request<TraceView | null>('GET', '/api/trace'),
+  clearTrace: () => request<void>('DELETE', '/api/trace'),
   removeWatch: (id: number) => request<void>('DELETE', `/api/watch/${id}`),
 }

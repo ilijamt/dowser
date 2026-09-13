@@ -1081,6 +1081,197 @@ async fn pointer_rescan_after_a_restart() {
     assert_eq!(wait().await["pointers"][0]["count"], 0);
 }
 
+/// Two static pointers (Game.exe+0x10, +0x20) to an object at 0x20000 holding 7 at +0x8,
+/// attached and pointer-scanned for 0x20008 into tab 1.
+async fn two_paths(data: Option<std::path::PathBuf>) -> T {
+    const HEAP: u64 = 0x20000;
+    let mut image = vec![0u8; 0x1000];
+    image[..2].copy_from_slice(b"MZ");
+    image[0x10..0x18].copy_from_slice(&HEAP.to_le_bytes());
+    image[0x20..0x28].copy_from_slice(&HEAP.to_le_bytes());
+    let mut heap = vec![0u8; 0x1000];
+    heap[0x8..0xc].copy_from_slice(&7i32.to_le_bytes());
+    let t = setup_data(
+        FakeMemory::new()
+            .with_file(0x1000, image, "/games/Game.exe")
+            .with_region(HEAP, heap),
+        data,
+    );
+    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
+        .await;
+    t.call(
+        "POST",
+        "/api/pointers",
+        Some(json!({"address": "0x20008", "maxDepth": 1})),
+    )
+    .await;
+    assert_eq!(t.wait_job().await["pointers"][0]["count"], 2);
+    t
+}
+
+impl T {
+    /// Polls until no job runs and returns the status.
+    async fn wait_job(&self) -> Value {
+        for _ in 0..1000 {
+            let (_, st) = self.call("GET", "/api/status", None).await;
+            if st["job"].is_null() {
+                return st;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("job did not finish");
+    }
+}
+
+#[tokio::test]
+async fn pointer_stability_check() {
+    let t = two_paths(None).await;
+    for bad in [
+        json!({"address": "0x20008", "seconds": 0}),
+        json!({"address": "0x20008", "seconds": 301}),
+        json!({"type": "int32", "value": "7", "seconds": 5}),
+    ] {
+        let (s, v) = t.call("POST", "/api/pointers/rescan", Some(bad)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    }
+
+    // The pointer at +0x20 breaks for a moment, between the checks at 0 s and 2 s.
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/pointers/rescan",
+            Some(json!({"address": "0x20008", "seconds": 2})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, st) = t.call("GET", "/api/status", None).await;
+    assert_eq!(st["phase"], "rescan");
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/pointers/rescan",
+            Some(json!({"address": "0x20008"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    t.mem.write_at(0x1020, &0u64.to_le_bytes()).unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    t.mem.write_at(0x1020, &0x20000u64.to_le_bytes()).unwrap();
+    let st = t.wait_job().await;
+    assert_eq!(st["pointers"][0]["count"], 1);
+    assert_eq!(st["pointers"][0]["rescans"], 1);
+    assert_eq!(st["pointers"][0]["stopped"], false);
+    let (_, p) = t.call("GET", "/api/pointers", None).await;
+    assert_eq!(p["items"][0]["base"], "Game.exe+0x10");
+
+    // Stop ends it early and keeps the paths.
+    t.call(
+        "POST",
+        "/api/pointers/rescan",
+        Some(json!({"address": "0x20008", "seconds": 300})),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    t.call("POST", "/api/stop", None).await;
+    let st = t.wait_job().await;
+    assert_eq!(st["pointers"][0]["count"], 1);
+    assert_eq!(st["pointers"][0]["stopped"], true);
+    assert_eq!(st["pointers"][0]["error"], Value::Null);
+}
+
+#[tokio::test]
+async fn where_the_paths_lead() {
+    let t = two_paths(None).await;
+    let (s, v) = t.call("GET", "/api/pointers/targets", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        v,
+        json!({"total": 2, "resolved": 2, "unresolved": 0,
+            "targets": [{"address": "0x20008", "count": 2}]})
+    );
+
+    t.mem.write_at(0x1020, &0x20800u64.to_le_bytes()).unwrap();
+    let (_, v) = t.call("GET", "/api/pointers/targets?tab=1", None).await;
+    assert_eq!(
+        v["targets"],
+        json!([{"address": "0x20008", "count": 1}, {"address": "0x20808", "count": 1}])
+    );
+    let (_, v) = t.call("GET", "/api/pointers/targets?limit=1", None).await;
+    assert_eq!(v["targets"].as_array().unwrap().len(), 1);
+
+    // A null pointer ends the chain.
+    t.mem.write_at(0x1020, &0u64.to_le_bytes()).unwrap();
+    let (_, v) = t.call("GET", "/api/pointers/targets", None).await;
+    assert_eq!(
+        (v["resolved"].clone(), v["unresolved"].clone()),
+        (json!(1), json!(1))
+    );
+
+    let (_, v) = t.call("POST", "/api/pointer-tabs", None).await;
+    let (_, v) = t
+        .call(
+            "GET",
+            &format!("/api/pointers/targets?tab={}", v["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(v["total"], 0);
+    let (s, _) = t.call("GET", "/api/pointers/targets?tab=99", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn compare_with_a_saved_list() {
+    let dir = std::env::temp_dir().join(format!("dowser-compare-{}", std::process::id()));
+    let t = two_paths(Some(dir.clone())).await;
+    let lists = dir.join("Game.exe/pointers");
+    std::fs::create_dir_all(&lists).unwrap();
+    std::fs::write(
+        lists.join("other run.txt"),
+        "# dowser pointer list\ngame.exe+0x20 0x8\nGame.exe+0x30 0x8\nGame.exe+0x10 0x8 0x0\n",
+    )
+    .unwrap();
+    let compare = async |tab: u64, name: &str| {
+        t.call(
+            "POST",
+            &format!("/api/pointers/compare?tab={tab}"),
+            Some(json!({ "name": name })),
+        )
+        .await
+    };
+    let (s, _) = compare(1, "missing").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = compare(1, "../x").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, v) = t.call("POST", "/api/pointer-tabs", None).await;
+    let (s, _) = compare(v["id"].as_u64().unwrap(), "other run").await;
+    assert_eq!(
+        s,
+        StatusCode::BAD_REQUEST,
+        "an empty tab has nothing to compare"
+    );
+
+    // Busy while the tab's job runs.
+    t.call(
+        "POST",
+        "/api/pointers/rescan",
+        Some(json!({"address": "0x20008", "seconds": 300})),
+    )
+    .await;
+    let (s, _) = compare(1, "other run").await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    t.call("POST", "/api/stop", None).await;
+    t.wait_job().await;
+
+    let (s, v) = compare(1, "other run").await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"kept": 1})));
+    let (_, p) = t.call("GET", "/api/pointers", None).await;
+    assert_eq!(p["total"], 1);
+    assert_eq!(p["items"][0]["base"], "Game.exe+0x20");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[tokio::test]
 async fn pointer_tabs_save_and_load() {
     const HEAP: u64 = 0x20000;
@@ -1476,4 +1667,158 @@ async fn tabs_can_be_renamed() {
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (_, st) = t.call("GET", "/api/status", None).await;
     assert_eq!(st["tabs"][0]["name"], "");
+}
+
+#[tokio::test]
+async fn memory_view_reads_around_holes() {
+    let mut image = vec![0u8; 0x1000];
+    image[..2].copy_from_slice(b"MZ");
+    image[0x10] = 0xab;
+    // Two regions with an unmapped page between them.
+    let t = setup_with(
+        FakeMemory::new()
+            .with_file(0x1000, image, "/games/Game.exe")
+            .with_region(0x3000, vec![0x11; 0x1000]),
+    );
+    let (s, _) = t.call("GET", "/api/memory?address=0x1000", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "nothing attached");
+    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
+        .await;
+
+    let (s, v) = t
+        .call(
+            "GET",
+            "/api/memory?address=Game.exe%2B0xffe&length=8196",
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["address"], "0x1ffe");
+    assert_eq!(v["pointerSize"], 8);
+    let data = v["data"].as_str().unwrap();
+    assert_eq!(data.len(), 8196 * 2);
+    assert_eq!(&data[..4], "0000");
+    assert!(data[4..4 + 0x1000 * 2].chars().all(|c| c == '?'));
+    assert_eq!(&data[4 + 0x1000 * 2..][..4], "1111");
+    let regions = v["regions"].as_array().unwrap();
+    assert_eq!(regions.len(), 2);
+    assert_eq!(regions[0]["path"], "/games/Game.exe");
+
+    let (_, v) = t
+        .call("GET", "/api/memory?address=0x1010&length=1", None)
+        .await;
+    assert_eq!(v["data"], "ab");
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/write",
+            Some(json!({"address": "0x1010", "type": "bytes", "value": "cd"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, v) = t
+        .call("GET", "/api/memory?address=0x1010&length=1", None)
+        .await;
+    assert_eq!(v["data"], "cd");
+    let (s, _) = t
+        .call("GET", "/api/memory?address=0x1000&length=70000", None)
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn find_what_writes() {
+    use crate::trace::{RawHit, Regs};
+    // Game.exe's code at 0x2000: mov [rax],edx (89 10), so rip after it is 0x2002.
+    let mut image = vec![0x90u8; 0x2000];
+    image[..2].copy_from_slice(b"MZ");
+    image[0x1000..0x1002].copy_from_slice(&[0x89, 0x10]);
+    let t = setup_with(
+        FakeMemory::new()
+            .with_file(0x1000, image, "/games/Game.exe")
+            .with_region(BASE, vec![0u8; 0x1000]),
+    );
+    let mut regs = Regs {
+        rip: 0x2002,
+        ..Regs::default()
+    };
+    regs.gpr[0] = BASE + 0x40;
+    t.mem.set_watch_hits(vec![RawHit { tid: 7, regs }; 3]);
+    let body = json!({"address": "0x10040", "kind": "write", "seconds": 1});
+    let (s, _) = t.call("POST", "/api/trace", Some(body.clone())).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "nothing attached");
+    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
+        .await;
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/trace",
+            Some(json!({"address": "0x10042", "kind": "write"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "misaligned for 4 bytes");
+
+    let (s, v) = t.call("POST", "/api/trace", Some(body)).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let (_, st) = t.call("GET", "/api/status", None).await;
+    assert_eq!(st["job"], "trace");
+    let (s, _) = t
+        .call("POST", "/api/pause", Some(json!({"paused": true})))
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/scan",
+            Some(json!({"type": "int32", "op": "eq", "value": "1"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    let mut v = Value::Null;
+    for _ in 0..300 {
+        (_, v) = t.call("GET", "/api/trace", None).await;
+        if v["running"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(v["running"], false, "{v}");
+    assert_eq!(v["hits"], 3);
+    let it = &v["items"][0];
+    assert_eq!(it["instruction"], "mov [rax],edx");
+    assert_eq!(it["address"], "0x2000");
+    assert_eq!(it["static"], "Game.exe+0x1000");
+    assert_eq!(
+        (it["access"].clone(), it["effective"].clone()),
+        (json!("write"), json!("0x10040"))
+    );
+    assert_eq!(it["count"], 3);
+    assert_eq!(it["latest"][0], json!({"name": "rax", "value": "0x10040"}));
+
+    // Stop ends a long watch early.
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/trace",
+            Some(json!({"address": "0x10040", "kind": "access", "seconds": 60})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    t.call("POST", "/api/stop", None).await;
+    for _ in 0..300 {
+        (_, v) = t.call("GET", "/api/trace", None).await;
+        if v["running"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        (v["running"].clone(), v["kind"].clone()),
+        (json!(false), json!("access"))
+    );
+    let (s, _) = t.call("DELETE", "/api/trace", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, v) = t.call("GET", "/api/trace", None).await;
+    assert_eq!(v, Value::Null);
 }
