@@ -1,10 +1,16 @@
 import type { Op, ValueType } from './api'
 
-const BITS: Partial<Record<ValueType, number>> = {
-  int8: 8, uint8: 8, int16: 16, uint16: 16, int32: 32, uint32: 32, int64: 64, uint64: 64,
+/** Bytes of each number type, in the order the memory viewer's inspector lists them. */
+export const TYPE_SIZE: Partial<Record<ValueType, number>> = {
+  int8: 1, uint8: 1, int16: 2, uint16: 2, int32: 4, uint32: 4, int64: 8, uint64: 8, float32: 4, float64: 8,
 }
+export const NUMBER_TYPES = Object.keys(TYPE_SIZE) as ValueType[]
 
-export const isInt = (t: ValueType | null | undefined): boolean => !!t && t in BITS
+export const isFloat = (t: ValueType | null | undefined) => t === 'float32' || t === 'float64'
+export const isInt = (t: ValueType | null | undefined): boolean => !!t && t in TYPE_SIZE && !isFloat(t)
+
+/** Bytes a watchpoint covers for a value type; null for types it cannot watch whole. */
+export const watchSize = (t: ValueType): number | null => TYPE_SIZE[t] ?? null
 
 export const OPS: { id: Op; label: string; first: boolean }[] = [
   { id: 'eq', label: 'Exact value', first: true },
@@ -43,7 +49,7 @@ export function showValue(v: string | null, type: ValueType | null | undefined, 
   if (!hex || !type || !isInt(type)) return v
   try {
     let n = BigInt(v)
-    if (n < 0n) n += 1n << BigInt(BITS[type]!)
+    if (n < 0n) n += 1n << BigInt(TYPE_SIZE[type]! * 8)
     return '0x' + n.toString(16).toUpperCase()
   } catch {
     return v
@@ -78,12 +84,99 @@ export const MAIN_TYPES: ValueType[] = ['uint8', 'int16', 'int32', 'int64', 'flo
 export const VARIANT_TYPES: ValueType[] = ['int8', 'uint16', 'uint32', 'uint64']
 export const TEXT_TYPES: ValueType[] = ['bytes', 'utf8', 'utf16']
 
+export interface TypeOption {
+  value: ValueType
+  label: string
+}
+export interface TypeGroup {
+  label: string
+  items: TypeOption[]
+}
+
+/** Type select options: common types and variants, plus "All" and byte arrays and text when asked. */
+export function typeOptions(o: { all?: boolean; text?: boolean; grouped: true }): TypeGroup[]
+export function typeOptions(o?: { all?: boolean; text?: boolean; grouped?: false }): TypeOption[]
+export function typeOptions({ all = false, text = false, grouped = false } = {}): TypeGroup[] | TypeOption[] {
+  const opts = (ts: ValueType[]) => ts.map((t) => ({ value: t, label: TYPE_LABELS[t] }))
+  const groups = [
+    { label: 'Common', items: opts(MAIN_TYPES.filter((t) => all || t !== 'all')) },
+    { label: 'Unsigned / signed variants', items: opts(VARIANT_TYPES) },
+    ...(text ? [{ label: 'Byte arrays and text', items: opts(TEXT_TYPES) }] : []),
+  ]
+  return grouped ? groups : groups.flatMap((g) => g.items)
+}
+
 export const RELATIVE_OPS: Op[] = ['changed', 'unchanged', 'increased', 'decreased', 'increased_by', 'decreased_by']
 export const isRelative = (op: Op) => RELATIVE_OPS.includes(op)
-export const isFloat = (t: ValueType | null | undefined) => t === 'float32' || t === 'float64'
 
 /** Cheat Engine's notation for a pointer path: `[[base]+0x18]+0x20`. */
 export function pointerExpr(base: string, offsets: string[]): string {
   const add = (o: string) => (o.startsWith('-') ? o : `+${o}`)
   return offsets.reduce((e, o) => `[${e}]${add(o)}`, base)
+}
+
+export const toHex = (a: bigint) => '0x' + a.toString(16)
+
+/** A hex number with or without 0x; null when it is not one. */
+export function parseHex(s: string): bigint | null {
+  const t = s.trim()
+  return /^(0x)?[0-9a-f]+$/i.test(t) ? BigInt('0x' + t.replace(/^0x/i, '')) : null
+}
+
+/** Address input as sent to the API: hex, with 0x added when missing; empty stays empty. */
+export const hexInput = (v: string) => (v.trim() ? wireValue(v, 'uint64', true) : '')
+
+// User-space addresses on x86-64 Linux; small numbers and kernel halves are not pointers.
+export const isUserPointer = (v: bigint) => v >= 0x10000n && v < 0x8000_0000_0000n
+
+export const percent = (p: number) => Math.round(p * 100)
+
+export const formatDuration = (ms: number) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`)
+
+/** Shortest text that reads back as the same float32. */
+function f32(x: number): string {
+  if (!Number.isFinite(x)) return String(x)
+  for (let p = 1; p <= 9; p++) {
+    const t = x.toPrecision(p)
+    if (Math.fround(Number(t)) === x) return String(Number(t))
+  }
+  return String(x)
+}
+
+/** `n` bytes from index `i`; null when any of them is unreadable (null) or missing. */
+function view(bytes: (number | null)[], i: number, n: number): DataView | null {
+  const out = new Uint8Array(n)
+  for (let k = 0; k < n; k++) {
+    const b = bytes[i + k]
+    if (b === null || b === undefined) return null
+    out[k] = b
+  }
+  return new DataView(out.buffer)
+}
+
+/** The bytes from index `i` read as `t`, little-endian; null when any of them is unreadable. */
+export function decodeLE(bytes: (number | null)[], i: number, t: ValueType): string | null {
+  const size = TYPE_SIZE[t]
+  const d = size ? view(bytes, i, size) : null
+  if (!d) return null
+  switch (t) {
+    case 'int8': return String(d.getInt8(0))
+    case 'uint8': return String(d.getUint8(0))
+    case 'int16': return String(d.getInt16(0, true))
+    case 'uint16': return String(d.getUint16(0, true))
+    case 'int32': return String(d.getInt32(0, true))
+    case 'uint32': return String(d.getUint32(0, true))
+    case 'int64': return String(d.getBigInt64(0, true))
+    case 'uint64': return String(d.getBigUint64(0, true))
+    case 'float32': return f32(d.getFloat32(0, true))
+    case 'float64': return String(d.getFloat64(0, true))
+    default: return null
+  }
+}
+
+/** A pointer of `size` bytes (4 or 8) at index `i`; null when unreadable. */
+export function readPointer(bytes: (number | null)[], i: number, size: number): bigint | null {
+  const d = view(bytes, i, size)
+  if (!d) return null
+  return size === 4 ? BigInt(d.getUint32(0, true)) : d.getBigUint64(0, true)
 }

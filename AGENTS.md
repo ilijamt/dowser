@@ -64,6 +64,25 @@ Never run `git commit` or `git push` unless the user asks.
 | `make dev` | daemon, UI and a test target in Docker at `localhost:8787` |
 | `make plugin` | static musl daemon, UI and plugin, zipped into `build/dowser.zip` |
 
+- Memory logic is tested against the fake memory (cargo feature `fake`), which runs on any OS.
+  API tests drive the router with it. Each route needs a test and an entry in
+  `api/tests/features.rs`.
+
+## Adding a feature
+
+1. Add a variant to `Feature` in `daemon/src/features.rs`, with `built()` if it needs a cargo
+   feature and `requires()` if it needs another feature.
+2. Put its operations in `daemon/src/engine/<feature>.rs` and its state in a field of its own on
+   `State`. Release what it holds in `State::released`. Its status fields are `Option`s, left
+   out when the feature is off.
+3. Put its routes in `daemon/src/api/<feature>.rs`, with one line in `FEATURE_ROUTES` naming the
+   features it needs.
+4. Add the routes to `ROUTES` in `api/tests/features.rs` and the tests to
+   `api/tests/<feature>.rs`.
+5. In the UI, add it to `FEATURES` (`web/src/api.ts`) and a getter in `can`
+   (`web/src/actions.ts`). While the feature is off, its cards, buttons and store requests stay
+   hidden.
+
 ## Commits
 
 `type(scope): summary`, one short line, plus a body only when the reason isn't obvious. Types:
@@ -73,6 +92,8 @@ change spans several.
 
 ## Gotchas
 
+- `make lint` and `make test` also build without default features, so code that needs
+  `debugger`, `mcp` or `repo` must be gated behind that cargo feature.
 - The Deck binary is static musl, built in Docker. glibc and musl disagree on ptrace's request
   type, so `platform/linux/ptrace.rs` aliases it.
 - Docker on Apple Silicon emulates amd64, which changes `/proc/<pid>/maps` and makes debug

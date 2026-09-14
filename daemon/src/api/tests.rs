@@ -13,6 +13,49 @@ use crate::process::{FakeHost, ProcInfo};
 const PASS: &str = "correct-horse-battery";
 const BASE: u64 = 0x10000;
 
+/// A data folder for one test, removed when dropped (also when the test fails).
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("dowser-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Self(dir)
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A Game.exe image (an `MZ` header) of `len` bytes holding 8-byte `pointers` at offsets.
+fn pe_image(len: usize, pointers: &[(usize, u64)]) -> Vec<u8> {
+    let mut image = vec![0u8; len];
+    image[..2].copy_from_slice(b"MZ");
+    for &(at, p) in pointers {
+        image[at..at + 8].copy_from_slice(&p.to_le_bytes());
+    }
+    image
+}
+
+/// A heap region of `len` bytes holding int32 `values` at offsets.
+fn heap(len: usize, values: &[(usize, i32)]) -> Vec<u8> {
+    let mut heap = vec![0u8; len];
+    for &(at, v) in values {
+        heap[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    heap
+}
+
 struct T {
     router: Router,
     mem: Arc<FakeMemory>,
@@ -30,6 +73,11 @@ fn setup_with(mem: FakeMemory) -> T {
 }
 
 fn setup_data(mem: FakeMemory, data: Option<std::path::PathBuf>) -> T {
+    setup_features(mem, data, &[])
+}
+
+/// With every feature this build has, but `disabled` (`--disable`).
+fn setup_features(mem: FakeMemory, data: Option<std::path::PathBuf>, disabled: &[Feature]) -> T {
     let mem = Arc::new(mem);
     let host = FakeHost {
         procs: vec![(
@@ -42,12 +90,13 @@ fn setup_data(mem: FakeMemory, data: Option<std::path::PathBuf>) -> T {
         )],
     };
     let engine = Engine::with_meminfo(Arc::new(host), 2, 0, || None);
+    let has_data = data.is_some();
     if let Some(d) = data {
         engine.set_data_dir(d);
     }
     engine.start_freezer();
     T {
-        router: router(engine, Some(PASS), None),
+        router: router(engine, Some(PASS), None, Features::new(disabled, has_data)),
         mem,
     }
 }
@@ -92,19 +141,26 @@ impl T {
     async fn scan(&self, body: Value) -> Value {
         let (s, v) = self.call("POST", "/api/scan", Some(body)).await;
         assert_eq!(s, StatusCode::ACCEPTED, "{v}");
-        self.wait().await
+        self.wait_idle().await
     }
 
-    /// Polls until no scan runs and returns the status.
-    async fn wait(&self) -> Value {
-        for _ in 0..500 {
+    /// Polls until no job runs and returns the status.
+    async fn wait_idle(&self) -> Value {
+        for _ in 0..1000 {
             let (_, st) = self.call("GET", "/api/status", None).await;
-            if st["scanning"] == false {
+            if st["job"].is_null() {
                 return st;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("scan did not finish");
+        panic!("the job did not finish");
+    }
+
+    async fn attach(&self) {
+        let (s, v) = self
+            .call("POST", "/api/attach", Some(json!({"pid": 42})))
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
     }
 
     fn read_i32(&self, addr: u64) -> i32 {
@@ -191,8 +247,7 @@ async fn bad_input() {
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(v["error"].is_string());
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
 
     for body in [
         json!({"type": "int32", "op": "eq", "value": "1.5"}),
@@ -334,8 +389,7 @@ async fn scan_lifecycle_write_and_freeze() {
 #[tokio::test]
 async fn conflicts_while_scanning_and_stop() {
     let t = setup();
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     t.mem.set_read_delay(Duration::from_millis(400));
     let (s, _) = t
         .call(
@@ -366,7 +420,7 @@ async fn conflicts_while_scanning_and_stop() {
     let (s, _) = t.call("POST", "/api/stop", None).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     t.mem.set_read_delay(Duration::ZERO);
-    let st = t.wait().await;
+    let st = t.wait_idle().await;
     assert_eq!(st["error"], "stopped");
     assert_eq!(st["type"], Value::Null);
     let st = t.scan(json!({"type": "int32", "op": "any"})).await;
@@ -380,6 +434,7 @@ fn open_router() -> Router {
         Engine::with_meminfo(Arc::new(host), 1, 0, || None),
         None,
         None,
+        Features::new(&[], false),
     )
 }
 
@@ -444,8 +499,7 @@ async fn open_mode_needs_no_password_but_stays_same_site() {
 #[tokio::test]
 async fn undo_restores_the_previous_results() {
     let t = setup();
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     let (s, _) = t.call("POST", "/api/undo", None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 
@@ -483,8 +537,7 @@ async fn undo_restores_the_previous_results() {
 #[tokio::test]
 async fn detach_releases_the_process_and_stops_freezing() {
     let t = setup();
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     t.scan(json!({"type": "int32", "op": "eq", "value": "123456"}))
         .await;
     let addr = format!("0x{:x}", BASE + 0x40);
@@ -518,8 +571,7 @@ async fn detach_releases_the_process_and_stops_freezing() {
 #[tokio::test]
 async fn compare_to_first_scan_over_the_api() {
     let t = setup();
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     let st = t
         .scan(json!({"type": "int32", "op": "eq", "value": "123456"}))
         .await;
@@ -544,8 +596,7 @@ async fn modules_need_a_process() {
     let t = setup();
     let (s, _) = t.call("GET", "/api/modules", None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     let (s, v) = t.call("GET", "/api/modules", None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v, json!([])); // fake regions are anonymous
@@ -554,8 +605,7 @@ async fn modules_need_a_process() {
 #[tokio::test]
 async fn pause_holds_the_game_only_while_scanning() {
     let t = setup();
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     t.mem.set_read_delay(Duration::from_millis(200));
     let (s, _) = t
         .call(
@@ -568,7 +618,7 @@ async fn pause_holds_the_game_only_while_scanning() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(t.mem.is_paused());
     t.mem.set_read_delay(Duration::ZERO);
-    let st = t.wait().await;
+    let st = t.wait_idle().await;
     assert_eq!(st["count"], 1);
     assert!(!t.mem.is_paused());
 }
@@ -577,8 +627,7 @@ async fn pause_holds_the_game_only_while_scanning() {
 async fn strings_over_the_api() {
     let t = setup();
     t.mem.write_at(BASE + 0x100, b"dowser!").unwrap();
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     let st = t
         .scan(json!({"type": "utf8", "op": "eq", "value": "dowser"}))
         .await;
@@ -627,8 +676,7 @@ async fn strings_over_the_api() {
 #[tokio::test]
 async fn saved_scans_and_all_types() {
     let t = setup();
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     let (s, _) = t
         .call("POST", "/api/saved", Some(json!({"name": "start"})))
         .await;
@@ -692,8 +740,7 @@ async fn pause_and_resume_by_hand() {
         .call("POST", "/api/pause", Some(json!({"paused": true})))
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "needs a process");
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     t.call("POST", "/api/pause", Some(json!({"paused": true})))
         .await;
     let (_, st) = t.call("GET", "/api/status", None).await;
@@ -716,8 +763,7 @@ async fn pause_and_resume_by_hand() {
 #[tokio::test]
 async fn search_tabs_are_independent() {
     let t = setup();
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     let (s, v) = t.call("POST", "/api/tabs", None).await;
     assert_eq!(s, StatusCode::CREATED);
     let tab2 = v["id"].as_u64().unwrap();
@@ -734,7 +780,7 @@ async fn search_tabs_are_independent() {
         )
         .await;
     assert_eq!(s, StatusCode::ACCEPTED);
-    t.wait().await;
+    t.wait_idle().await;
     let (_, st) = t
         .call("GET", &format!("/api/status?tab={tab2}"), None)
         .await;
@@ -778,7 +824,7 @@ async fn search_tabs_are_independent() {
         .await;
     assert_eq!(s, StatusCode::OK);
     t.mem.set_read_delay(Duration::ZERO);
-    t.wait().await;
+    t.wait_idle().await;
 
     // Reset touches only its own tab; the last tab cannot be closed.
     t.call("POST", &format!("/api/reset?tab={tab2}"), None)
@@ -798,20 +844,15 @@ async fn watch_through_module_and_pointers() {
     // Game.exe's image at 0x1000 holds a pointer at +0x10 to an object on the heap at
     // 0x20000; the value sits at +0x8 in the object.
     const HEAP: u64 = 0x20000;
-    let mut image = vec![0u8; 0x1000];
-    image[..2].copy_from_slice(b"MZ");
-    image[0x10..0x18].copy_from_slice(&HEAP.to_le_bytes());
+    let mut image = pe_image(0x1000, &[(0x10, HEAP)]);
     image[0x100..0x104].copy_from_slice(&777i32.to_le_bytes());
-    let mut heap = vec![0u8; 0x1000];
-    heap[0x8..0xc].copy_from_slice(&50i32.to_le_bytes());
-    heap[0x808..0x80c].copy_from_slice(&60i32.to_le_bytes());
+    let heap = heap(0x1000, &[(0x8, 50), (0x808, 60)]);
     let t = setup_with(
         FakeMemory::new()
             .with_file(0x1000, image, "/games/Game.exe")
             .with_region(HEAP, heap),
     );
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
 
     let (s, _) = t
         .call(
@@ -904,11 +945,8 @@ async fn watch_through_module_and_pointers() {
 #[tokio::test]
 async fn pointer_scan_lifecycle() {
     const HEAP: u64 = 0x20000;
-    let mut image = vec![0u8; 0x1000];
-    image[..2].copy_from_slice(b"MZ");
-    image[0x10..0x18].copy_from_slice(&HEAP.to_le_bytes());
-    let mut heap = vec![0u8; 0x1000];
-    heap[0x8..0xc].copy_from_slice(&50i32.to_le_bytes());
+    let image = pe_image(0x1000, &[(0x10, HEAP)]);
+    let heap = heap(0x1000, &[(0x8, 50)]);
     let t = setup_with(
         FakeMemory::new()
             .with_file(0x1000, image, "/games/Game.exe")
@@ -918,8 +956,7 @@ async fn pointer_scan_lifecycle() {
         .call("POST", "/api/pointers", Some(json!({"address": "0x20008"})))
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "needs a process");
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     for bad in [
         json!({"address": "20008"}),
         json!({"address": "0x20008", "maxDepth": 0}),
@@ -955,13 +992,7 @@ async fn pointer_scan_lifecycle() {
         assert_eq!(s, StatusCode::CONFLICT, "{m} {p}");
     }
     t.mem.set_read_delay(Duration::ZERO);
-    let st = loop {
-        let (_, st) = t.call("GET", "/api/status", None).await;
-        if st["job"].is_null() {
-            break st;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    let st = t.wait_idle().await;
     assert_eq!(st["pointers"][0]["address"], "0x20008");
     assert_eq!(st["pointers"][0]["count"], 1);
     assert_eq!(st["pointers"][0]["error"], Value::Null);
@@ -985,19 +1016,14 @@ async fn pointer_scan_lifecycle() {
 async fn pointer_rescan_after_a_restart() {
     // Two static pointers to the object at 0x20000; the value sits at +0x8.
     const HEAP: u64 = 0x20000;
-    let mut image = vec![0u8; 0x1000];
-    image[..2].copy_from_slice(b"MZ");
-    image[0x10..0x18].copy_from_slice(&HEAP.to_le_bytes());
-    image[0x20..0x28].copy_from_slice(&HEAP.to_le_bytes());
-    let mut heap = vec![0u8; 0x1000];
-    heap[0x8..0xc].copy_from_slice(&12345i32.to_le_bytes());
+    let image = pe_image(0x1000, &[(0x10, HEAP), (0x20, HEAP)]);
+    let heap = heap(0x1000, &[(0x8, 12345)]);
     let t = setup_with(
         FakeMemory::new()
             .with_file(0x1000, image, "/games/Game.exe")
             .with_region(HEAP, heap),
     );
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     let (s, v) = t
         .call(
             "POST",
@@ -1012,21 +1038,11 @@ async fn pointer_rescan_after_a_restart() {
         Some(json!({"address": "0x20008", "maxDepth": 1})),
     )
     .await;
-    let wait = || async {
-        loop {
-            let (_, st) = t.call("GET", "/api/status", None).await;
-            if st["job"].is_null() {
-                return st;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    assert_eq!(wait().await["pointers"][0]["count"], 2);
+    assert_eq!(t.wait_idle().await["pointers"][0]["count"], 2);
 
     // "Restart": attach again (the paths stay), the object now lives at 0x20800 and only
     // the pointer at +0x10 follows it.
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     t.mem
         .write_at(0x1010, &(HEAP + 0x800).to_le_bytes())
         .unwrap();
@@ -1050,7 +1066,7 @@ async fn pointer_rescan_after_a_restart() {
         )
         .await;
     assert_eq!(s, StatusCode::ACCEPTED);
-    let st = wait().await;
+    let st = t.wait_idle().await;
     assert_eq!(st["pointers"][0]["count"], 1);
     assert_eq!(st["pointers"][0]["rescans"], 1);
     let (_, p) = t.call("GET", "/api/pointers?type=int32", None).await;
@@ -1064,7 +1080,7 @@ async fn pointer_rescan_after_a_restart() {
         Some(json!({"address": "0x20808"})),
     )
     .await;
-    let st = wait().await;
+    let st = t.wait_idle().await;
     assert_eq!(
         (
             st["pointers"][0]["count"].clone(),
@@ -1078,49 +1094,30 @@ async fn pointer_rescan_after_a_restart() {
         Some(json!({"address": "0x30000"})),
     )
     .await;
-    assert_eq!(wait().await["pointers"][0]["count"], 0);
+    assert_eq!(t.wait_idle().await["pointers"][0]["count"], 0);
 }
 
 /// Two static pointers (Game.exe+0x10, +0x20) to an object at 0x20000 holding 7 at +0x8,
 /// attached and pointer-scanned for 0x20008 into tab 1.
 async fn two_paths(data: Option<std::path::PathBuf>) -> T {
     const HEAP: u64 = 0x20000;
-    let mut image = vec![0u8; 0x1000];
-    image[..2].copy_from_slice(b"MZ");
-    image[0x10..0x18].copy_from_slice(&HEAP.to_le_bytes());
-    image[0x20..0x28].copy_from_slice(&HEAP.to_le_bytes());
-    let mut heap = vec![0u8; 0x1000];
-    heap[0x8..0xc].copy_from_slice(&7i32.to_le_bytes());
+    let image = pe_image(0x1000, &[(0x10, HEAP), (0x20, HEAP)]);
+    let heap = heap(0x1000, &[(0x8, 7)]);
     let t = setup_data(
         FakeMemory::new()
             .with_file(0x1000, image, "/games/Game.exe")
             .with_region(HEAP, heap),
         data,
     );
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     t.call(
         "POST",
         "/api/pointers",
         Some(json!({"address": "0x20008", "maxDepth": 1})),
     )
     .await;
-    assert_eq!(t.wait_job().await["pointers"][0]["count"], 2);
+    assert_eq!(t.wait_idle().await["pointers"][0]["count"], 2);
     t
-}
-
-impl T {
-    /// Polls until no job runs and returns the status.
-    async fn wait_job(&self) -> Value {
-        for _ in 0..1000 {
-            let (_, st) = self.call("GET", "/api/status", None).await;
-            if st["job"].is_null() {
-                return st;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("job did not finish");
-    }
 }
 
 #[tokio::test]
@@ -1160,7 +1157,7 @@ async fn pointer_stability_check() {
     t.mem.write_at(0x1020, &0u64.to_le_bytes()).unwrap();
     tokio::time::sleep(Duration::from_millis(1200)).await;
     t.mem.write_at(0x1020, &0x20000u64.to_le_bytes()).unwrap();
-    let st = t.wait_job().await;
+    let st = t.wait_idle().await;
     assert_eq!(st["pointers"][0]["count"], 1);
     assert_eq!(st["pointers"][0]["rescans"], 1);
     assert_eq!(st["pointers"][0]["stopped"], false);
@@ -1176,7 +1173,7 @@ async fn pointer_stability_check() {
     .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     t.call("POST", "/api/stop", None).await;
-    let st = t.wait_job().await;
+    let st = t.wait_idle().await;
     assert_eq!(st["pointers"][0]["count"], 1);
     assert_eq!(st["pointers"][0]["stopped"], true);
     assert_eq!(st["pointers"][0]["error"], Value::Null);
@@ -1225,8 +1222,8 @@ async fn where_the_paths_lead() {
 
 #[tokio::test]
 async fn compare_with_a_saved_list() {
-    let dir = std::env::temp_dir().join(format!("dowser-compare-{}", std::process::id()));
-    let t = two_paths(Some(dir.clone())).await;
+    let dir = TempDir::new("compare");
+    let t = two_paths(Some(dir.to_path_buf())).await;
     let lists = dir.join("Game.exe/pointers");
     std::fs::create_dir_all(&lists).unwrap();
     std::fs::write(
@@ -1264,56 +1261,40 @@ async fn compare_with_a_saved_list() {
     let (s, _) = compare(1, "other run").await;
     assert_eq!(s, StatusCode::CONFLICT);
     t.call("POST", "/api/stop", None).await;
-    t.wait_job().await;
+    t.wait_idle().await;
 
     let (s, v) = compare(1, "other run").await;
     assert_eq!((s, v), (StatusCode::OK, json!({"kept": 1})));
     let (_, p) = t.call("GET", "/api/pointers", None).await;
     assert_eq!(p["total"], 1);
     assert_eq!(p["items"][0]["base"], "Game.exe+0x20");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]
 async fn pointer_tabs_save_and_load() {
     const HEAP: u64 = 0x20000;
-    let mut image = vec![0u8; 0x1000];
-    image[..2].copy_from_slice(b"MZ");
-    image[0x10..0x18].copy_from_slice(&HEAP.to_le_bytes());
-    image[0x20..0x28].copy_from_slice(&HEAP.to_le_bytes());
-    let mut heap = vec![0u8; 0x1000];
-    heap[0x8..0xc].copy_from_slice(&7i32.to_le_bytes());
+    let image = pe_image(0x1000, &[(0x10, HEAP), (0x20, HEAP)]);
+    let heap = heap(0x1000, &[(0x8, 7)]);
     let mem = || {
         FakeMemory::new()
             .with_file(0x1000, image.clone(), "/games/Game.exe")
             .with_region(HEAP, heap.clone())
     };
-    // Without --data, files are refused.
+    // Without --data, the files feature is off.
     let t = setup_with(mem());
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     let (s, v) = t.call("GET", "/api/files/pointers", None).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
 
-    let dir = std::env::temp_dir().join(format!("dowser-api-{}", std::process::id()));
-    let t = setup_data(mem(), Some(dir.clone()));
+    let dir = TempDir::new("api");
+    let t = setup_data(mem(), Some(dir.to_path_buf()));
     let (s, _) = t.call("GET", "/api/files/pointers", None).await;
     assert_eq!(
         s,
         StatusCode::BAD_REQUEST,
         "needs a process for the game folder"
     );
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
-    let wait = || async {
-        loop {
-            let (_, st) = t.call("GET", "/api/status", None).await;
-            if st["job"].is_null() {
-                return st;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
+    t.attach().await;
 
     // Two tabs, each with its own paths.
     let (s, v) = t.call("POST", "/api/pointer-tabs", None).await;
@@ -1326,7 +1307,7 @@ async fn pointer_tabs_save_and_load() {
         Some(json!({"address": "0x20008", "maxDepth": 1})),
     )
     .await;
-    let st = wait().await;
+    let st = t.wait_idle().await;
     assert_eq!(st["pointers"][0]["count"], 2);
     assert_eq!(st["pointers"][1]["count"], 0);
     let (_, p) = t
@@ -1383,7 +1364,7 @@ async fn pointer_tabs_save_and_load() {
         Some(json!({"address": "0x20008"})),
     )
     .await;
-    let st = wait().await;
+    let st = t.wait_idle().await;
     assert_eq!(
         (
             st["pointers"][0]["count"].clone(),
@@ -1417,8 +1398,7 @@ async fn pointer_tabs_save_and_load() {
     assert_eq!(files.as_array().unwrap().len(), 1);
 
     // Tabs: closing, the last one stays; attach keeps them.
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     let (_, st) = t.call("GET", "/api/status", None).await;
     assert_eq!(st["pointers"].as_array().unwrap().len(), 2);
     let (s, _) = t.call("DELETE", "/api/pointer-tabs/1", None).await;
@@ -1427,18 +1407,16 @@ async fn pointer_tabs_save_and_load() {
         .call("DELETE", &format!("/api/pointer-tabs/{tab2}"), None)
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]
 async fn watch_lists_save_and_load() {
-    let dir = std::env::temp_dir().join(format!("dowser-watch-{}", std::process::id()));
+    let dir = TempDir::new("watch");
     let t = setup_data(
         FakeMemory::new().with_region(BASE, vec![0u8; 0x1000]),
-        Some(dir.clone()),
+        Some(dir.to_path_buf()),
     );
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     let (s, _) = t
         .call("POST", "/api/files/watch", Some(json!({"name": "empty"})))
         .await;
@@ -1481,8 +1459,7 @@ async fn watch_lists_save_and_load() {
     assert_eq!(files[0]["name"], "run");
 
     // Attaching clears the list; loading brings it back, unfrozen.
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     let (_, w) = t.call("GET", "/api/watch", None).await;
     assert_eq!(w, json!([]));
     let (s, v) = t
@@ -1517,18 +1494,16 @@ async fn watch_lists_save_and_load() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let (s, _) = t.call("DELETE", "/api/files/watch/run", None).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]
 async fn download_and_upload_saved_lists() {
-    let dir = std::env::temp_dir().join(format!("dowser-updown-{}", std::process::id()));
+    let dir = TempDir::new("updown");
     let t = setup_data(
         FakeMemory::new().with_region(BASE, vec![0u8; 0x1000]),
-        Some(dir.clone()),
+        Some(dir.to_path_buf()),
     );
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     t.call(
         "POST",
         "/api/watch",
@@ -1601,7 +1576,7 @@ async fn download_and_upload_saved_lists() {
             "[]",
             StatusCode::BAD_REQUEST,
         ),
-        ("/api/files/other/x/content", "[]", StatusCode::BAD_REQUEST),
+        ("/api/files/other/x/content", "[]", StatusCode::NOT_FOUND),
     ] {
         let res = raw("PUT", path, body).await.unwrap();
         assert_eq!(res.status(), want, "{path}");
@@ -1632,7 +1607,6 @@ async fn download_and_upload_saved_lists() {
         .await
         .unwrap();
     assert_eq!(res.headers()["content-type"], "text/plain; charset=utf-8");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]
@@ -1654,6 +1628,12 @@ async fn tabs_can_be_renamed() {
     assert_eq!(st["tabs"][0]["name"], "Cogs");
     assert_eq!(st["pointers"][0]["name"], "Shells");
 
+    // Reset drops the results, not the label.
+    let (s, _) = t.call("POST", "/api/reset", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, st) = t.call("GET", "/api/status", None).await;
+    assert_eq!(st["tabs"][0]["name"], "Cogs");
+
     let long = "x".repeat(33);
     let (s, _) = t
         .call("PATCH", "/api/tabs/1", Some(json!({"name": long})))
@@ -1673,8 +1653,7 @@ async fn tabs_can_be_renamed() {
 
 #[tokio::test]
 async fn memory_view_reads_around_holes() {
-    let mut image = vec![0u8; 0x1000];
-    image[..2].copy_from_slice(b"MZ");
+    let mut image = pe_image(0x1000, &[]);
     image[0x10] = 0xab;
     // Two regions with an unmapped page between them.
     let t = setup_with(
@@ -1684,8 +1663,7 @@ async fn memory_view_reads_around_holes() {
     );
     let (s, _) = t.call("GET", "/api/memory?address=0x1000", None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "nothing attached");
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
 
     let (s, v) = t
         .call(
@@ -1728,9 +1706,11 @@ async fn memory_view_reads_around_holes() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
+#[cfg(feature = "debugger")]
 #[tokio::test]
 async fn find_what_writes() {
-    use crate::trace::{RawHit, Regs};
+    use crate::regs::Regs;
+    use crate::trace::RawHit;
     // Game.exe's code at 0x2000: mov [rax],edx (89 10), so rip after it is 0x2002.
     let mut image = vec![0x90u8; 0x2000];
     image[..2].copy_from_slice(b"MZ");
@@ -1749,8 +1729,7 @@ async fn find_what_writes() {
     let body = json!({"address": "0x10040", "kind": "write", "seconds": 1});
     let (s, _) = t.call("POST", "/api/trace", Some(body.clone())).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "nothing attached");
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     let (s, _) = t
         .call(
             "POST",
@@ -1829,22 +1808,16 @@ async fn find_what_writes() {
 async fn variables_move_every_entry_that_uses_them() {
     // Game.exe+0x10 points to a table on the heap; entries sit at +0x10c and +0x11c.
     const HEAP: u64 = 0x20000;
-    let mut image = vec![0u8; 0x1000];
-    image[..2].copy_from_slice(b"MZ");
-    image[0x10..0x18].copy_from_slice(&HEAP.to_le_bytes());
-    let mut heap = vec![0u8; 0x2000];
-    heap[0x10c..0x110].copy_from_slice(&30i32.to_le_bytes());
-    heap[0x11c..0x120].copy_from_slice(&10i32.to_le_bytes());
-    heap[0x110c..0x1110].copy_from_slice(&31i32.to_le_bytes());
-    let dir = std::env::temp_dir().join(format!("dowser-vars-{}", std::process::id()));
+    let image = pe_image(0x1000, &[(0x10, HEAP)]);
+    let heap = heap(0x2000, &[(0x10c, 30), (0x11c, 10), (0x110c, 31)]);
+    let dir = TempDir::new("vars");
     let t = setup_data(
         FakeMemory::new()
             .with_file(0x1000, image, "/games/Game.exe")
             .with_region(HEAP, heap),
-        Some(dir.clone()),
+        Some(dir.to_path_buf()),
     );
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
 
     let (s, _) = t
         .call(
@@ -1930,31 +1903,28 @@ async fn variables_move_every_entry_that_uses_them() {
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (s, _) = t.call("DELETE", "/api/vars/hub", None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "debugger")]
 #[tokio::test]
 async fn pointer_catcher_hooks_and_restores_the_code() {
     // Game.exe+0x200 holds `mov [rax+44h],ebp; mov eax,ebx; ret`; the object is on the heap.
     const HEAP: u64 = 0x20000;
     const PAGE: u64 = 0x40000;
     let code = [0x89, 0x68, 0x44, 0x89, 0xd8, 0xc3];
-    let mut image = vec![0u8; 0x1000];
-    image[..2].copy_from_slice(b"MZ");
+    let mut image = pe_image(0x1000, &[]);
     image[0x200..0x206].copy_from_slice(&code);
-    let mut heap = vec![0u8; 0x1000];
-    heap[0x44..0x48].copy_from_slice(&9700i32.to_le_bytes());
-    let dir = std::env::temp_dir().join(format!("dowser-catch-{}", std::process::id()));
+    let heap = heap(0x1000, &[(0x44, 9700)]);
+    let dir = TempDir::new("catch");
     let t = setup_data(
         FakeMemory::new()
             .with_file(0x1000, image, "/games/Game.exe")
             .with_region(HEAP, heap)
             .with_spare_page(PAGE)
             .with_spare_page(PAGE + 0x1000),
-        Some(dir.clone()),
+        Some(dir.to_path_buf()),
     );
-    t.call("POST", "/api/attach", Some(json!({"pid": 42})))
-        .await;
+    t.attach().await;
     let read = |a: u64, n: usize| {
         let mut b = vec![0u8; n];
         t.mem.read_at(a, &mut b);
@@ -2026,5 +1996,6 @@ async fn pointer_catcher_hooks_and_restores_the_code() {
     assert_eq!(read(0x1200, 1), [0xe9]);
     t.call("POST", "/api/detach", None).await;
     assert_eq!(read(0x1200, 6), code);
-    let _ = std::fs::remove_dir_all(&dir);
 }
+
+mod features;

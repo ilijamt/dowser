@@ -6,8 +6,8 @@ import InputNumber from 'openvue/inputnumber'
 import InputText from 'openvue/inputtext'
 import Message from 'openvue/message'
 import Select from 'openvue/select'
-import { api, type ValueType, type WatchItem } from '../api'
-import { MAIN_TYPES, TEXT_TYPES, TYPE_LABELS, VARIANT_TYPES, isText } from '../format'
+import { errorText, type ValueType, type WatchItem } from '../api'
+import { isText, typeOptions } from '../format'
 import { useWatchStore } from '../stores/watch'
 
 // Adds a watch entry, or edits the location of `entry`: a base (address or module+offset)
@@ -25,10 +25,7 @@ const group = ref('')
 const error = ref('')
 const busy = ref(false)
 
-const TYPES = [...MAIN_TYPES.filter((t) => t !== 'all'), ...VARIANT_TYPES, ...TEXT_TYPES].map((t) => ({
-  value: t,
-  label: TYPE_LABELS[t],
-}))
+const TYPES = typeOptions({ text: true })
 const editing = computed(() => !!props.entry)
 const groups = computed(() => [...new Set(w.items.map((it) => it.group).filter(Boolean))])
 
@@ -49,27 +46,17 @@ async function save() {
   busy.value = true
   const offs = offsets.value.map((o) => o.trim()).filter(Boolean)
   try {
-    if (props.entry) {
-      await api.patchWatch(props.entry.id, {
-        base: base.value.trim(),
-        offsets: offs,
-        label: label.value,
-        group: group.value,
-      })
-    } else {
-      await api.addWatch({
-        base: base.value.trim(),
-        offsets: offs,
-        type: type.value,
-        label: label.value,
-        group: group.value,
-        length: isText(type.value) ? (length.value ?? undefined) : undefined,
-      })
-    }
+    await w.put(props.entry?.id ?? null, {
+      base: base.value.trim(),
+      offsets: offs,
+      type: type.value,
+      label: label.value,
+      group: group.value,
+      length: isText(type.value) ? (length.value ?? undefined) : undefined,
+    })
     visible.value = false
-    await w.load()
   } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e)
+    error.value = errorText(e)
   } finally {
     busy.value = false
   }

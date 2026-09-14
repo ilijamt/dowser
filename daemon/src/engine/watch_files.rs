@@ -2,13 +2,14 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::catchers::{self, CatchDef};
+use super::saved::{Kind, file_error};
+use super::vars::{Catches, SavedVar, import_vars};
 use super::{Engine, Error, Result, Watch};
-use crate::files::{self, FileInfo};
-use crate::location::{Location, MAX_VARS, Vars, check_var_name};
+use crate::files;
+use crate::location::{Location, Vars};
+
 use crate::value::{MAX_PATTERN, ValueType, format_bytes, parse_bytes};
 
-const EXT: &str = ".json";
 /// Most entries a saved list may hold.
 const MAX_ENTRIES: usize = 10_000;
 
@@ -27,18 +28,6 @@ struct Saved {
     /// The frozen value when saved; loading does not freeze again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     frozen: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SavedVar {
-    name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    base: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    offsets: Vec<String>,
-    /// A pointer catcher instead of a location; loading never installs it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    catch: Option<CatchDef>,
 }
 
 /// A list with variables; a list without any is saved as a bare array, the older format.
@@ -60,9 +49,6 @@ struct Entry {
     group: String,
 }
 
-/// Catcher definitions by variable name.
-type Catches = std::collections::BTreeMap<String, CatchDef>;
-
 /// Reads and checks a saved address list and its variables.
 fn parse_list(text: &[u8], name: &str) -> Result<(Vec<Entry>, Vars, Catches)> {
     let file: File = serde_json::from_slice(text)
@@ -71,30 +57,7 @@ fn parse_list(text: &[u8], name: &str) -> Result<(Vec<Entry>, Vars, Catches)> {
         File::WithVars { vars, entries } => (vars, entries),
         File::Entries(entries) => (Vec::new(), entries),
     };
-    if saved_vars.len() > MAX_VARS {
-        return Err(Error::BadRequest(format!(
-            "{name:?} holds more than {MAX_VARS} variables"
-        )));
-    }
-    let mut vars = Vars::new();
-    let mut catches = Catches::new();
-    for v in saved_vars {
-        let bad = |e: String| Error::BadRequest(format!("{name:?} variable {:?}: {e}", v.name));
-        check_var_name(&v.name).map_err(bad)?;
-        if let Some(def) = v.catch {
-            catchers::check_def(&def).map_err(|e| match e {
-                Error::BadRequest(m) | Error::Conflict(m) | Error::NotFound(m) => bad(m),
-            })?;
-            vars.insert(v.name.clone(), catchers::unset());
-            catches.insert(v.name, def);
-            continue;
-        }
-        let loc = Location::parse(&v.base, &v.offsets).map_err(bad)?;
-        if loc.var().is_some() {
-            return Err(bad("a variable cannot start from another variable".into()));
-        }
-        vars.insert(v.name, loc);
-    }
+    let (vars, catches) = import_vars(saved_vars, name)?;
     if list.len() > MAX_ENTRIES {
         return Err(Error::BadRequest(format!(
             "{name:?} holds more than {MAX_ENTRIES} entries"
@@ -118,9 +81,7 @@ fn parse_list(text: &[u8], name: &str) -> Result<(Vec<Entry>, Vars, Catches)> {
         if let Some(v) = &s.frozen {
             parse_bytes(s.ty, v).map_err(bad)?;
         }
-        let group = super::short_name(&s.group, "group").map_err(|e| match e {
-            Error::BadRequest(m) | Error::Conflict(m) | Error::NotFound(m) => bad(m),
-        })?;
+        let group = super::short_name(&s.group, "group").map_err(|e| bad(e.message()))?;
         entries.push(Entry {
             loc,
             ty: s.ty,
@@ -138,16 +99,10 @@ pub(super) fn check_list(bytes: &[u8], name: &str) -> Result<()> {
 }
 
 impl Engine {
-    pub fn watch_files(&self) -> Result<Vec<FileInfo>> {
-        let dir = self.game_dir(&self.lock(), "watch")?;
-        files::list(&dir, EXT).map_err(|e| Error::BadRequest(format!("listing saved lists: {e}")))
-    }
-
     /// Saves the watch list as `name` for the attached game, replacing one of that name.
     pub fn save_watch(&self, name: &str) -> Result<()> {
-        let name = files::check_name(name).map_err(Error::BadRequest)?;
         let st = self.lock();
-        let dir = self.game_dir(&st, "watch")?;
+        let (path, name) = self.saved_path(&st, Kind::Watch, name)?;
         if st.watch.is_empty() && st.vars.is_empty() {
             return Err(Error::BadRequest("the watch list is empty".into()));
         }
@@ -168,29 +123,12 @@ impl Engine {
             File::Entries(list)
         } else {
             File::WithVars {
-                vars: st
-                    .vars
-                    .iter()
-                    .map(|(n, l)| match st.catches.get(n) {
-                        Some(def) => SavedVar {
-                            name: n.clone(),
-                            base: String::new(),
-                            offsets: Vec::new(),
-                            catch: Some(def.clone()),
-                        },
-                        None => SavedVar {
-                            name: n.clone(),
-                            base: l.base_string(),
-                            offsets: l.offset_strings(),
-                            catch: None,
-                        },
-                    })
-                    .collect(),
+                vars: st.export_vars(),
                 entries: list,
             }
         };
         drop(st);
-        files::write_private(&dir.join(format!("{name}{EXT}")), |w| {
+        files::write_private(&path, |w| {
             serde_json::to_writer_pretty(&mut *w, &file)?;
             writeln!(w)
         })
@@ -200,27 +138,33 @@ impl Engine {
     /// Replaces the watch list with the saved list `name`. Freezes are not restored:
     /// writing on load could change a game that is not where it was when saved.
     pub fn load_watch(&self, name: &str) -> Result<usize> {
-        let name = files::check_name(name).map_err(Error::BadRequest)?;
-        let path = self
-            .game_dir(&self.lock(), "watch")?
-            .join(format!("{name}{EXT}"));
-        let text = std::fs::read(&path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => Error::NotFound(format!("no saved list {name:?}")),
-            _ => Error::BadRequest(format!("opening {name:?}: {e}")),
-        })?;
+        let (path, name, mem) = {
+            let st = self.lock();
+            let (path, name) = self.saved_path(&st, Kind::Watch, name)?;
+            (path, name, st.target()?.mem.clone())
+        };
+        let text = std::fs::read(&path).map_err(|e| file_error(name, "opening", e))?;
         let (entries, vars, catches) = parse_list(&text, name)?;
         let mut st = self.lock();
+        // Read outside the lock: the game may have been switched meanwhile.
+        if !st
+            .target()
+            .is_ok_and(|t| std::sync::Arc::ptr_eq(&t.mem, &mem))
+        {
+            return Err(Error::Conflict(
+                "the process changed while loading; load again".into(),
+            ));
+        }
         // The list replaces the variables, so take every hook out of the game first.
-        let hooked: Vec<String> = st.catches.keys().cloned().collect();
+        let hooked: Vec<String> = st.catchers.defs.keys().cloned().collect();
         for c in hooked {
             st.drop_catch(&c)?;
         }
         let n = entries.len();
-        let mut watch = Vec::with_capacity(n);
+        let mut watch = st.watch.cleared();
         for e in entries {
-            st.next_id += 1;
             watch.push(Watch {
-                id: st.next_id,
+                id: 0,
                 loc: e.loc,
                 ty: e.ty,
                 size: e.size,
@@ -231,18 +175,7 @@ impl Engine {
         }
         st.watch = watch;
         st.vars = vars;
-        st.catches = catches;
+        st.catchers.defs = catches;
         Ok(n)
-    }
-
-    pub fn delete_watch_file(&self, name: &str) -> Result<()> {
-        let name = files::check_name(name).map_err(Error::BadRequest)?;
-        let path = self
-            .game_dir(&self.lock(), "watch")?
-            .join(format!("{name}{EXT}"));
-        std::fs::remove_file(&path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => Error::NotFound(format!("no saved list {name:?}")),
-            _ => Error::BadRequest(format!("deleting {name:?}: {e}")),
-        })
     }
 }

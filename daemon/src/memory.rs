@@ -3,10 +3,15 @@
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::sync::RwLock;
 
 use crate::maps::{Region, parse_maps};
-use crate::trace::{RawHit, Request};
+#[cfg(feature = "debugger")]
+use crate::trace::Tracee;
+
+#[cfg(any(test, feature = "fake"))]
+mod fake;
+#[cfg(any(test, feature = "fake"))]
+pub use fake::FakeMemory;
 
 pub trait Memory: Send + Sync {
     /// Current memory map of the target.
@@ -28,35 +33,11 @@ pub trait Memory: Send + Sync {
 
     fn resume(&self) {}
 
-    /// Watches `req` with hardware watchpoints in every thread until `stop()`, calling
-    /// `on_hit` while the hitting thread is stopped. Removes them before returning.
-    fn watch(
-        &self,
-        _req: &Request,
-        _stop: &dyn Fn() -> bool,
-        _on_hit: &mut dyn FnMut(RawHit),
-    ) -> io::Result<()> {
-        Err(unsupported())
+    /// Debugger operations, where the target supports them.
+    #[cfg(feature = "debugger")]
+    fn tracee(&self) -> Option<&dyn Tracee> {
+        None
     }
-
-    /// Maps one read-write-execute page within ±2 GB of `near` (so `jmp rel32` from
-    /// there reaches it) and returns its address.
-    fn alloc_near(&self, _near: u64) -> io::Result<u64> {
-        Err(unsupported())
-    }
-
-    /// With every thread of the target stopped and stepped out of the `avoid` ranges,
-    /// writes each `(address, bytes)`: changes code no thread is executing.
-    fn patch_code(&self, _writes: &[(u64, &[u8])], _avoid: &[(u64, u64)]) -> io::Result<()> {
-        Err(unsupported())
-    }
-}
-
-fn unsupported() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "not supported on this platform (x86-64 Linux only)",
-    )
 }
 
 /// Pauses the target for its lifetime, so it resumes even if the scan panics.
@@ -102,9 +83,7 @@ impl ProcMemory {
 
 impl Memory for ProcMemory {
     fn regions(&self) -> io::Result<Vec<Region>> {
-        if !self.alive() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "process exited"));
-        }
+        self.ensure_alive()?;
         let text = std::fs::read_to_string(format!("/proc/{}/maps", self.pid))?;
         Ok(parse_maps(&text))
     }
@@ -138,59 +117,33 @@ impl Memory for ProcMemory {
         let _ = self.signal(libc::SIGCONT);
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn watch(
-        &self,
-        req: &Request,
-        stop: &dyn Fn() -> bool,
-        on_hit: &mut dyn FnMut(RawHit),
-    ) -> io::Result<()> {
-        if !self.alive() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "process exited"));
-        }
-        crate::trace::linux::watch(self.pid, req, stop, on_hit)
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn alloc_near(&self, near: u64) -> io::Result<u64> {
-        use crate::inject::{PAGE, free_near};
-        let mapped: Vec<(u64, u64)> = self.regions()?.iter().map(|r| (r.start, r.end)).collect();
-        let mut st = crate::trace::linux::Stopped::new(self.pid)?;
-        for at in free_near(near, &mapped).into_iter().take(16) {
-            let got = st.mmap(self, at, PAGE)?;
-            if got == at as i64 {
-                return Ok(at);
-            }
-            // -EEXIST: something took the gap since maps was read; try the next one.
-            if got != -(libc::EEXIST as i64) {
-                return Err(io::Error::other(format!(
-                    "mapping a page at 0x{at:x} failed ({got})"
-                )));
-            }
-        }
-        Err(io::Error::other("no free page within 2 GB of the code"))
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn patch_code(&self, writes: &[(u64, &[u8])], avoid: &[(u64, u64)]) -> io::Result<()> {
-        if !self.alive() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "process exited"));
-        }
-        let mut st = crate::trace::linux::Stopped::new(self.pid)?;
-        st.leave(avoid)?;
-        for &(at, bytes) in writes {
-            self.write_at(at, bytes)?;
-        }
-        Ok(())
+    #[cfg(all(feature = "debugger", target_os = "linux", target_arch = "x86_64"))]
+    fn tracee(&self) -> Option<&dyn Tracee> {
+        Some(self)
     }
 }
 
 impl ProcMemory {
+    #[cfg_attr(
+        not(all(feature = "debugger", target_os = "linux", target_arch = "x86_64")),
+        expect(dead_code)
+    )]
+    pub(crate) fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    /// Fails once the attached process has exited (its PID may name another by now).
+    pub(crate) fn ensure_alive(&self) -> io::Result<()> {
+        if self.alive() {
+            Ok(())
+        } else {
+            Err(io::Error::new(io::ErrorKind::NotFound, "process exited"))
+        }
+    }
+
     /// Signals by PID, so check first that the PID still names the attached process.
     fn signal(&self, sig: i32) -> io::Result<()> {
-        if !self.alive() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "process exited"));
-        }
+        self.ensure_alive()?;
         // SAFETY: kill has no memory-safety preconditions.
         if unsafe { libc::kill(self.pid, sig) } != 0 {
             return Err(io::Error::last_os_error());
@@ -210,193 +163,6 @@ fn parse_start_time(stat: &str) -> Option<u64> {
     // comm (field 2) may contain spaces and parentheses; fields after the last ')' are fixed.
     let rest = &stat[stat.rfind(')')? + 1..];
     rest.split_ascii_whitespace().nth(19)?.parse().ok()
-}
-
-/// In-memory target for tests and benchmarks.
-pub struct FakeMemory {
-    regions: Vec<(Region, RwLock<Vec<u8>>)>,
-    /// Address ranges that fail to read, to simulate memory unmapped mid-scan.
-    holes: RwLock<Vec<(u64, u64)>>,
-    alive: std::sync::atomic::AtomicBool,
-    /// Sleep per read, in microseconds, to keep scans running in tests.
-    delay_us: std::sync::atomic::AtomicU64,
-    paused: std::sync::atomic::AtomicBool,
-    /// Hits a watch reports, in order, before it waits for `stop`.
-    hits: RwLock<Vec<RawHit>>,
-    /// Pages `alloc_near` hands out, in order (added with `with_spare_page`).
-    spare: RwLock<Vec<u64>>,
-}
-
-impl FakeMemory {
-    pub fn new() -> Self {
-        Self {
-            regions: Vec::new(),
-            holes: RwLock::new(Vec::new()),
-            alive: true.into(),
-            delay_us: 0.into(),
-            paused: false.into(),
-            hits: RwLock::default(),
-            spare: RwLock::default(),
-        }
-    }
-
-    /// A zeroed page that `alloc_near` returns, as if it mapped it.
-    pub fn with_spare_page(self, at: u64) -> Self {
-        let me = self.with_region(at, vec![0; crate::inject::PAGE as usize]);
-        me.spare.write().unwrap().push(at);
-        me
-    }
-
-    /// Adds a readable and writable region; regions must be added in address order.
-    pub fn with_region(mut self, start: u64, bytes: Vec<u8>) -> Self {
-        let region = Region {
-            start,
-            end: start + bytes.len() as u64,
-            read: true,
-            write: true,
-            exec: false,
-            shared: false,
-            offset: 0,
-            path: String::new(),
-        };
-        self.regions.push((region, RwLock::new(bytes)));
-        self
-    }
-
-    /// Like `with_region`, as a mapping of the file at `path` (a module).
-    pub fn with_file(self, start: u64, bytes: Vec<u8>, path: &str) -> Self {
-        let mut me = self.with_region(start, bytes);
-        me.regions.last_mut().unwrap().0.path = path.into();
-        me
-    }
-
-    pub fn add_hole(&self, start: u64, end: u64) {
-        self.holes.write().unwrap().push((start, end));
-    }
-
-    pub fn set_read_delay(&self, d: std::time::Duration) {
-        self.delay_us
-            .store(d.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    pub fn set_watch_hits(&self, hits: Vec<RawHit>) {
-        *self.hits.write().unwrap() = hits;
-    }
-
-    pub fn is_paused(&self) -> bool {
-        self.paused.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn kill(&self) {
-        self.alive
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn find(&self, addr: u64) -> Option<&(Region, RwLock<Vec<u8>>)> {
-        self.regions
-            .iter()
-            .find(|(r, _)| addr >= r.start && addr < r.end)
-    }
-
-    /// Readable length from `addr`, stopping at the region end or the first hole.
-    fn readable(&self, addr: u64, want: usize) -> usize {
-        let Some((r, _)) = self.find(addr) else {
-            return 0;
-        };
-        let mut end = r.end.min(addr + want as u64);
-        for &(hs, he) in self.holes.read().unwrap().iter() {
-            if hs <= addr && addr < he {
-                return 0;
-            }
-            if hs > addr && hs < end {
-                end = hs;
-            }
-        }
-        (end - addr) as usize
-    }
-}
-
-impl Default for FakeMemory {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Memory for FakeMemory {
-    fn regions(&self) -> io::Result<Vec<Region>> {
-        Ok(self.regions.iter().map(|(r, _)| r.clone()).collect())
-    }
-
-    fn read_at(&self, addr: u64, buf: &mut [u8]) -> usize {
-        let delay = self.delay_us.load(std::sync::atomic::Ordering::Relaxed);
-        if delay > 0 {
-            std::thread::sleep(std::time::Duration::from_micros(delay));
-        }
-        let n = self.readable(addr, buf.len());
-        if n == 0 {
-            return 0;
-        }
-        let (r, bytes) = self.find(addr).unwrap();
-        let off = (addr - r.start) as usize;
-        buf[..n].copy_from_slice(&bytes.read().unwrap()[off..off + n]);
-        n
-    }
-
-    fn write_at(&self, addr: u64, buf: &[u8]) -> io::Result<()> {
-        if self.readable(addr, buf.len()) < buf.len() {
-            return Err(io::Error::other("write outside mapped memory"));
-        }
-        let (r, bytes) = self.find(addr).unwrap();
-        let off = (addr - r.start) as usize;
-        bytes.write().unwrap()[off..off + buf.len()].copy_from_slice(buf);
-        Ok(())
-    }
-
-    fn pause(&self) -> io::Result<()> {
-        self.paused
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
-    }
-
-    fn resume(&self) {
-        self.paused
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn alive(&self) -> bool {
-        self.alive.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    fn watch(
-        &self,
-        _req: &Request,
-        stop: &dyn Fn() -> bool,
-        on_hit: &mut dyn FnMut(RawHit),
-    ) -> io::Result<()> {
-        let hits = std::mem::take(&mut *self.hits.write().unwrap());
-        for h in hits {
-            on_hit(h);
-        }
-        while !stop() {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        Ok(())
-    }
-
-    fn alloc_near(&self, _near: u64) -> io::Result<u64> {
-        let mut spare = self.spare.write().unwrap();
-        if spare.is_empty() {
-            return Err(io::Error::other("no spare page"));
-        }
-        Ok(spare.remove(0))
-    }
-
-    fn patch_code(&self, writes: &[(u64, &[u8])], _avoid: &[(u64, u64)]) -> io::Result<()> {
-        for &(at, bytes) in writes {
-            self.write_at(at, bytes)?;
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

@@ -41,69 +41,33 @@ impl Default for RegionFilter {
     }
 }
 
-/// A mapped file and the address range its mappings span.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Module {
-    pub name: String,
-    pub path: String,
-    pub start: u64,
-    pub end: u64,
-}
+/// Address ranges `[start, end)`, sorted and merged.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RangeSet(Vec<(u64, u64)>);
 
-/// Mapped files (shared libraries, and the .exe/.dll files Wine maps), by start address.
-pub fn modules(regions: &[Region]) -> Vec<Module> {
-    let mut out: Vec<Module> = Vec::new();
-    for r in regions.iter().filter(|r| r.file_backed()) {
-        match out.iter_mut().find(|m| m.path == r.path) {
-            Some(m) => {
-                m.start = m.start.min(r.start);
-                m.end = m.end.max(r.end);
+impl RangeSet {
+    /// Overlapping and touching ranges become one.
+    pub fn merge(ranges: impl IntoIterator<Item = (u64, u64)>) -> Self {
+        let mut sorted: Vec<(u64, u64)> = ranges.into_iter().collect();
+        sorted.sort_unstable();
+        let mut out: Vec<(u64, u64)> = Vec::with_capacity(sorted.len());
+        for (s, e) in sorted {
+            match out.last_mut() {
+                Some(last) if last.1 >= s => last.1 = last.1.max(e),
+                _ => out.push((s, e)),
             }
-            None => out.push(Module {
-                name: r.path.rsplit('/').next().unwrap_or(&r.path).to_string(),
-                path: r.path.clone(),
-                start: r.start,
-                end: r.end,
-            }),
         }
+        Self(out)
     }
-    out.sort_by_key(|m| m.start);
-    out
-}
 
-/// `SizeOfImage` from a PE header (the first page of an .exe/.dll image in memory).
-///
-/// Wine maps only the header page of many PE images from the file and the sections as
-/// anonymous memory, so /proc/<pid>/maps alone understates the module's range.
-pub fn pe_image_size(header: &[u8]) -> Option<u64> {
-    let u32_at = |o: usize| Some(u32::from_le_bytes(header.get(o..o + 4)?.try_into().ok()?));
-    if header.get(..2)? != b"MZ" {
-        return None;
+    pub fn contains(&self, a: u64) -> bool {
+        let k = self.0.partition_point(|r| r.1 <= a);
+        k < self.0.len() && self.0[k].0 <= a
     }
-    let pe = u32_at(0x3c)? as usize;
-    if header.get(pe..pe + 4)? != b"PE\0\0" {
-        return None;
-    }
-    // Optional header after the 4-byte signature and 20-byte COFF header; SizeOfImage
-    // sits at offset 56 in both PE32 and PE32+.
-    let size = u32_at(pe + 24 + 56)?;
-    (size > 0).then_some(size as u64)
-}
 
-/// The PE header's `Machine`: 0x8664 for x86-64, 0x14c for i386 (a 32-bit game).
-pub fn pe_machine(header: &[u8]) -> Option<u16> {
-    let pe = u32::from_le_bytes(header.get(0x3c..0x40)?.try_into().ok()?) as usize;
-    if header.get(..2)? != b"MZ" || header.get(pe..pe + 4)? != b"PE\0\0" {
-        return None;
+    pub fn ranges(&self) -> &[(u64, u64)] {
+        &self.0
     }
-    Some(u16::from_le_bytes(
-        header.get(pe + 4..pe + 6)?.try_into().ok()?,
-    ))
-}
-
-pub fn is_pe(path: &str) -> bool {
-    let p = path.to_ascii_lowercase();
-    p.ends_with(".exe") || p.ends_with(".dll")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,7 +111,7 @@ impl Region {
             && f.copy_on_write.allows(self.copy_on_write())
     }
 
-    fn file_backed(&self) -> bool {
+    pub(crate) fn file_backed(&self) -> bool {
         self.path.starts_with('/') && !self.path.starts_with("/dev/")
     }
 
@@ -262,36 +226,11 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsysca
     }
 
     #[test]
-    fn groups_modules() {
-        let maps = "\
-1000-2000 r--p 00000000 08:01 1 /games/Game.exe
-2000-3000 r-xp 00001000 08:01 1 /games/Game.exe
-3000-4000 rw-p 00002000 08:01 1 /games/Game.exe
-4000-5000 rw-p 00000000 00:00 0
-5000-6000 r--p 00000000 08:01 2 /usr/lib/libc.so.6
-6000-7000 rw-s 00000000 00:06 3 /dev/dri/card0
-";
-        let m = modules(&parse_maps(maps));
-        assert_eq!(m.len(), 2);
-        assert_eq!(
-            (m[0].name.as_str(), m[0].start, m[0].end),
-            ("Game.exe", 0x1000, 0x4000)
-        );
-        assert_eq!(m[1].name, "libc.so.6");
-    }
-
-    #[test]
-    fn reads_pe_image_size() {
-        let mut h = vec![0u8; 512];
-        h[..2].copy_from_slice(b"MZ");
-        h[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-        h[0x80..0x84].copy_from_slice(b"PE\0\0");
-        h[0x80 + 24 + 56..0x80 + 24 + 60].copy_from_slice(&0x2a000u32.to_le_bytes());
-        assert_eq!(pe_image_size(&h), Some(0x2a000));
-        h[0x80] = b'X';
-        assert_eq!(pe_image_size(&h), None);
-        assert_eq!(pe_image_size(b"MZ"), None);
-        assert!(is_pe("/x/GameAssembly.DLL") && !is_pe("/usr/lib/libc.so.6"));
+    fn range_sets_merge() {
+        let r = RangeSet::merge([(0x30, 0x40), (0x10, 0x20), (0x20, 0x28), (0x35, 0x50)]);
+        assert_eq!(r.ranges(), &[(0x10, 0x28), (0x30, 0x50)]);
+        assert!(r.contains(0x10) && r.contains(0x27) && r.contains(0x4f));
+        assert!(!r.contains(0x28) && !r.contains(0x2f) && !r.contains(0x50) && !r.contains(0));
     }
 
     #[test]

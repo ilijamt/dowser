@@ -5,16 +5,11 @@ import InputText from 'openvue/inputtext'
 import Message from 'openvue/message'
 import Select from 'openvue/select'
 import type { ValueType } from '../api'
-import { TYPE_LABELS } from '../format'
-import { VIEW_BYTES, hex, useViewerStore, type ViewMode } from '../stores/viewer'
-import { useWatchStore } from '../stores/watch'
-import { useScanStore } from '../stores/scan'
-import { useTraceStore } from '../stores/trace'
+import { TYPE_SIZE, decodeLE } from '../format'
+import { VIEW_BYTES, useViewerStore, type ViewMode } from '../stores/viewer'
+import ByteInspector from './ByteInspector.vue'
 
 const v = useViewerStore()
-const w = useWatchStore()
-const scan = useScanStore()
-const trace = useTraceStore()
 const input = ref(v.expr)
 watch(
   () => v.expr,
@@ -38,13 +33,6 @@ const cell = (i: number) => {
 }
 const ascii = (b: number | null) => (b !== null && b >= 0x20 && b < 0x7f ? String.fromCharCode(b) : '.')
 
-const selAddr = computed(() => at(v.selected))
-const selStatic = computed(() => (selAddr.value === null ? null : v.staticName(selAddr.value)))
-const region = computed(() => {
-  const a = selAddr.value
-  if (a === null || !v.view) return null
-  return v.view.regions.find((r) => a >= BigInt(r.start) && a < BigInt(r.end)) ?? null
-})
 
 const MODES: { value: ViewMode; label: string }[] = [
   { value: 'hex', label: 'Hex' },
@@ -53,7 +41,7 @@ const MODES: { value: ViewMode; label: string }[] = [
   { value: 'int64', label: '8 Bytes' },
 ]
 // Bytes per grid cell: 1 in hex mode, else the number type's size.
-const width = computed(() => (v.mode === 'hex' ? 1 : SIZE[v.mode]))
+const width = computed(() => (v.mode === 'hex' ? 1 : TYPE_SIZE[v.mode]!))
 const cols = computed(() => ROW / width.value)
 const modeLabel = computed(() => MODES.find((m) => m.value === v.mode)?.label ?? '')
 const cellCh = computed(() => ({ hex: 2, int32: 11, float32: 14, int64: 20 })[v.mode])
@@ -145,65 +133,7 @@ function onKey(e: KeyboardEvent) {
   }
 }
 
-// The selected bytes read as each number type, little-endian.
-const INSPECT: ValueType[] = ['int8', 'uint8', 'int16', 'uint16', 'int32', 'uint32', 'int64', 'uint64', 'float32', 'float64']
-const SIZE: Record<string, number> = { int8: 1, uint8: 1, int16: 2, uint16: 2, int32: 4, uint32: 4, int64: 8, uint64: 8, float32: 4, float64: 8 }
-
-function f32(x: number): string {
-  if (!Number.isFinite(x)) return String(x)
-  // Shortest text that reads back as the same float32.
-  for (let p = 1; p <= 9; p++) {
-    const t = x.toPrecision(p)
-    if (Math.fround(Number(t)) === x) return String(Number(t))
-  }
-  return String(x)
-}
-
-function slice(i: number, n: number): DataView | null {
-  const out = new Uint8Array(n)
-  for (let k = 0; k < n; k++) {
-    const b = v.bytes[i + k]
-    if (b === null || b === undefined) return null
-    out[k] = b
-  }
-  return new DataView(out.buffer)
-}
-
-/** The bytes from index `i` read as `t`; null when any of them is unreadable. */
-function decodeAt(i: number, t: ValueType): string | null {
-  const d = slice(i, SIZE[t])
-  if (!d) return null
-  switch (t) {
-    case 'int8': return String(d.getInt8(0))
-    case 'uint8': return String(d.getUint8(0))
-    case 'int16': return String(d.getInt16(0, true))
-    case 'uint16': return String(d.getUint16(0, true))
-    case 'int32': return String(d.getInt32(0, true))
-    case 'uint32': return String(d.getUint32(0, true))
-    case 'int64': return String(d.getBigInt64(0, true))
-    case 'uint64': return String(d.getBigUint64(0, true))
-    case 'float32': return f32(d.getFloat32(0, true))
-    case 'float64': return String(d.getFloat64(0, true))
-    default: return null
-  }
-}
-
-const decode = (t: ValueType) => decodeAt(v.selected, t)
-
-const pointer = computed(() => {
-  const n = v.view?.pointerSize ?? 8
-  const d = slice(v.selected, n)
-  if (!d) return null
-  return n === 4 ? BigInt(d.getUint32(0, true)) : d.getBigUint64(0, true)
-})
-
-/** Where the address list should point: module+offset survives a restart. */
-const baseOf = (a: bigint) => v.staticName(a) ?? hex(a)
-
-function addToList(t: ValueType) {
-  if (selAddr.value === null) return
-  void w.add(baseOf(selAddr.value), t, '')
-}
+const decodeAt = (i: number, t: ValueType) => decodeLE(v.bytes, i, t)
 </script>
 
 <template>
@@ -313,68 +243,7 @@ function addToList(t: ValueType) {
         </div>
       </div>
 
-      <aside class="inspect">
-        <h3 class="mono">
-          {{ selAddr === null ? '' : hex(selAddr) }}
-          <small v-if="selStatic" class="muted">{{ selStatic }}</small>
-        </h3>
-        <p v-if="region" class="muted small mono">
-          {{ region.perms }} {{ region.start }}–{{ region.end }} {{ region.path }}
-        </p>
-        <table>
-          <tbody>
-            <tr v-for="t in INSPECT" :key="t">
-              <th scope="row">{{ TYPE_LABELS[t] }}</th>
-              <td class="mono">{{ decode(t) ?? '–' }}</td>
-              <td>
-                <Button
-                  label="Add"
-                  size="small"
-                  text
-                  :disabled="decode(t) === null"
-                  :title="`Add ${TYPE_LABELS[t]} at this address to the address list`"
-                  @click="addToList(t)"
-                />
-              </td>
-            </tr>
-            <tr>
-              <th scope="row">Pointer</th>
-              <td class="mono">
-                {{ pointer === null ? '–' : hex(pointer) }}
-                <small v-if="pointer !== null && v.staticName(pointer)" class="muted">{{ v.staticName(pointer) }}</small>
-              </td>
-              <td>
-                <Button
-                  label="Follow"
-                  size="small"
-                  text
-                  :disabled="!pointer"
-                  title="View the memory this pointer points to"
-                  @click="pointer && v.go(hex(pointer))"
-                />
-              </td>
-            </tr>
-          </tbody>
-        </table>
-        <div class="trace-btns">
-          <Button
-            label="Find what writes"
-            size="small"
-            text
-            :disabled="selAddr === null || v.bytes[v.selected] === null || scan.running"
-            title="Watch this byte for a few seconds and list the instructions that write it"
-            @click="selAddr !== null && trace.start(hex(selAddr), 1, 'write')"
-          />
-          <Button
-            label="Find what accesses"
-            size="small"
-            text
-            :disabled="selAddr === null || v.bytes[v.selected] === null || scan.running"
-            title="List the instructions that read or write this byte"
-            @click="selAddr !== null && trace.start(hex(selAddr), 1, 'access')"
-          />
-        </div>
-      </aside>
+      <ByteInspector />
     </div>
     <small v-if="v.view && v.mode === 'hex'" class="muted">
       Click a byte, then type two hex digits to write it. Arrows move; PageUp/PageDown scroll. Changed bytes are
@@ -388,10 +257,6 @@ function addToList(t: ValueType) {
 </template>
 
 <style scoped>
-.trace-btns {
-  display: flex;
-  flex-wrap: wrap;
-}
 .mv {
   display: flex;
   flex-direction: column;
@@ -460,33 +325,5 @@ function addToList(t: ValueType) {
 }
 .ascii span {
   cursor: pointer;
-}
-.inspect {
-  min-width: 18rem;
-}
-.inspect h3 {
-  margin: 0 0 0.25rem;
-  font-size: 0.95rem;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-  align-items: baseline;
-}
-.inspect table {
-  border-collapse: collapse;
-}
-.inspect th {
-  text-align: left;
-  font-weight: 500;
-  padding-right: 1rem;
-  color: var(--p-text-muted-color);
-}
-.inspect td {
-  padding: 0.1rem 0.5rem 0.1rem 0;
-}
-.small {
-  font-size: 0.8rem;
-  margin: 0 0 0.5rem;
-  word-break: break-all;
 }
 </style>

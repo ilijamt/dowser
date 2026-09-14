@@ -1,32 +1,17 @@
 import { defineStore } from 'pinia'
-import { ref, watch } from 'vue'
-import { api, ApiError, type SavedFile, type ValueType, type VarItem, type WatchItem, type WatchPatch } from '../api'
-import { useScanStore } from './scan'
+import { ref } from 'vue'
+import { api, type NewWatch, type ValueType, type VarItem, type WatchItem, type WatchPatch } from '../api'
+import { useSavedFiles } from '../composables/savedFiles'
+import { usePoll } from '../poll'
+import { useDaemonStore } from './daemon'
 import { useSessionStore } from './session'
 
 export const useWatchStore = defineStore('watch', () => {
   const session = useSessionStore()
+  const daemon = useDaemonStore()
   const items = ref<WatchItem[]>([])
   const vars = ref<VarItem[]>([])
-  const scan = useScanStore()
-  // Saved lists of the attached game; filesError says why saving is unavailable.
-  const files = ref<SavedFile[]>([])
-  const filesError = ref('')
-
-  async function loadFiles() {
-    try {
-      files.value = await api.watchFiles()
-      filesError.value = ''
-    } catch (e) {
-      files.value = []
-      filesError.value = e instanceof ApiError ? e.message : String(e)
-    }
-  }
-  watch(
-    () => scan.status?.process?.name,
-    (name) => (name ? void loadFiles() : (files.value = [])),
-    { immediate: true },
-  )
+  const { files, error: filesError, load: loadFiles } = useSavedFiles('watch', { enabled: () => daemon.has('files') })
 
   async function load() {
     try {
@@ -37,31 +22,27 @@ export const useWatchStore = defineStore('watch', () => {
   }
 
   // Poll only while the tab is visible.
-  let timer: ReturnType<typeof setInterval> | undefined
+  const poll = usePoll(load, 500, { visibleOnly: true })
   function start() {
     stop()
-    void load()
-    timer = setInterval(() => {
-      if (document.visibilityState === 'visible') void load()
-    }, 500)
+    void poll.start()
   }
   function stop() {
-    clearInterval(timer)
+    poll.stop()
     items.value = []
     vars.value = []
   }
 
-  async function mutate(fn: () => Promise<unknown>) {
-    try {
-      await fn()
-    } catch (e) {
-      session.report(e)
-    }
-    await load()
-  }
+  const mutate = session.withReload(load)
 
   const add = (base: string, type: ValueType, label: string, offsets?: string[], length?: number) =>
     mutate(() => api.addWatch({ base, offsets, type, label, length }))
+  /** Adds an entry (id null) or changes one; throws, so a form can show the error itself. */
+  async function put(id: number | null, e: NewWatch) {
+    if (id === null) await api.addWatch(e)
+    else await api.patchWatch(id, { base: e.base, offsets: e.offsets, label: e.label, group: e.group })
+    await load()
+  }
   const patch = (id: number, p: WatchPatch) => mutate(() => api.patchWatch(id, p))
   const remove = (id: number) => mutate(() => api.removeWatch(id))
   /** Shows `next` at once, then stores its order and any group changes. */
@@ -90,9 +71,9 @@ export const useWatchStore = defineStore('watch', () => {
   const loadFile = (name: string) => mutate(() => api.loadWatch(name))
   const deleteFile = (name: string) =>
     mutate(async () => {
-      await api.deleteWatchFile(name)
+      await api.deleteFile('watch', name)
       await loadFiles()
     })
 
-  return { items, vars, setVar, deleteVar, setCatch, installCatch, uninstallCatch, files, filesError, start, stop, load, loadFiles, add, patch, remove, arrange, save, loadFile, deleteFile }
+  return { items, vars, setVar, deleteVar, setCatch, installCatch, uninstallCatch, files, filesError, start, stop, load, loadFiles, add, put, patch, remove, arrange, save, loadFile, deleteFile }
 })

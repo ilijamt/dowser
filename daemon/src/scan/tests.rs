@@ -45,38 +45,28 @@ fn rescan(
     results: &mut Results,
     first: Option<&Results>,
 ) -> Result<(), ScanError> {
-    let mut set = ScanSet::from(results.clone());
-    let base = first.map(|f| ScanSet::from(f.clone()));
+    let mut set = set_of(results.clone());
+    let base = first.map(|f| set_of(f.clone()));
     let out = rescan_set(ctx, req, &mut set, base.as_ref());
     *results = set.parts.remove(0);
     out
 }
 
 struct Env {
-    pool: rayon::ThreadPool,
-    progress: Progress,
+    job: TestJob,
     budget: u64,
 }
 
 impl Env {
     fn new() -> Self {
         Self {
-            pool: rayon::ThreadPoolBuilder::new()
-                .num_threads(4)
-                .build()
-                .unwrap(),
-            progress: Progress::default(),
+            job: TestJob::new(),
             budget: u64::MAX,
         }
     }
 
     fn ctx<'a>(&'a self, mem: &'a FakeMemory) -> Ctx<'a> {
-        Ctx {
-            mem,
-            pool: &self.pool,
-            progress: &self.progress,
-            budget: self.budget,
-        }
+        self.job.ctx(mem, self.budget)
     }
 
     fn first(&self, mem: &FakeMemory, r: Request) -> Results {
@@ -171,7 +161,7 @@ fn relative_ops_from_snapshot_and_from_list() {
         put(&mem, BASE + 8, 7i32); // -3
         put(&mem, BASE + 12, 11i32); // +1
         let check = |op, v: &str, want: &[u64]| {
-            let mut copy = Results::new(r.ty, r.size, r.aligned, r.scans, clone_segments(&r));
+            let mut copy = r.clone();
             env.next(&mem, &mut copy, req(t, op, v, "", true));
             assert_eq!(addrs(&copy), at(want, 4), "{op:?} from_list={from_list}");
         };
@@ -188,34 +178,18 @@ fn relative_ops_from_snapshot_and_from_list() {
         put(&mem, BASE + 4, 16i32);
         env.next(&mem, &mut r, req(t, Op::IncreasedBy, "1", "", true));
         assert_eq!(addrs(&r), at(&[1], 4));
-        assert_eq!(r.scans, 3);
         assert_eq!(r.page(0, 1)[0].1, 16i32.to_le_bytes());
     }
 }
 
-fn clone_segments(r: &Results) -> Vec<Segment> {
-    r.segments
-        .iter()
-        .map(|s| match s {
-            Segment::Dense {
-                base,
-                owned,
-                bytes,
-                bits,
-                count,
-            } => Segment::Dense {
-                base: *base,
-                owned: *owned,
-                bytes: bytes.clone(),
-                bits: bits.clone(),
-                count: *count,
-            },
-            Segment::Sparse { addrs, vals } => Segment::Sparse {
-                addrs: addrs.clone(),
-                vals: vals.clone(),
-            },
-        })
-        .collect()
+/// One type's results as a scan of it; the tests' scans are aligned.
+fn set_of(r: Results) -> ScanSet {
+    ScanSet {
+        ty: r.ty,
+        aligned: true,
+        scans: 1,
+        parts: vec![r],
+    }
 }
 
 #[test]
@@ -225,7 +199,7 @@ fn wrapping_by_on_unsigned() {
     let mut r = env.first(&mem, req(ValueType::Uint8, Op::Any, "", "", true));
     put(&mem, BASE, 2u8); // 250 + 8 wraps to 2
     put(&mem, BASE + 1, 255u8); // 3 - 4 wraps to 255
-    let mut up = Results::new(r.ty, r.size, r.aligned, r.scans, clone_segments(&r));
+    let mut up = r.clone();
     env.next(
         &mem,
         &mut up,
@@ -344,6 +318,11 @@ fn dense_and_sparse_segments() {
         tail.iter().map(|p| p.0).collect::<Vec<_>>(),
         at(&[n as u64 - 2, n as u64 - 1], 4)
     );
+    let all = addrs(&r);
+    for off in [0, 63, 64, 65, 200, all.len() - 70] {
+        let page: Vec<u64> = r.page(off as u64, 70).into_iter().map(|p| p.0).collect();
+        assert_eq!(page, all[off..(off + 70).min(all.len())], "offset {off}");
+    }
 
     // Few changes: converts to sparse.
     put(&mem, BASE + 12, 5i32);
@@ -376,10 +355,9 @@ fn budget_and_cancel() {
     env.budget = u64::MAX;
     let r = env.first(&mem, req(ValueType::Int32, Op::Eq, "1", "", true));
     // A stop during a rescan leaves the segments not yet visited as they were.
-    // (rescan() clears the flag when it starts, so drive the visitor directly.)
     let ctx = env.ctx(&mem);
-    ctx.progress.cancel.store(true, Relaxed);
-    let mut segs = clone_segments(&r);
+    ctx.progress.cancel();
+    let mut segs = r.segments.clone();
     let q = prepare::<i32>(&req(ValueType::Int32, Op::Changed, "", "", true)).unwrap();
     with_pred(
         &q,
@@ -391,10 +369,7 @@ fn budget_and_cancel() {
             first: None,
         },
     );
-    assert_eq!(
-        Results::new(r.ty, r.size, r.aligned, r.scans, segs).count(),
-        r.count()
-    );
+    assert_eq!(Results::new(r.ty, r.layout(), segs).count(), r.count());
 }
 
 #[test]
@@ -417,34 +392,16 @@ fn checks_requests() {
     assert!(check(&req(t, Op::Eq, "", "", true), None).is_err());
     assert!(check(&req(t, Op::Range, "1", "", true), None).is_err());
     assert!(check(&req(t, Op::Eq, "1.5", "", true), None).is_err());
-    assert!(
-        check(
-            &req(t, Op::Any, "", "", true),
-            Some(&ScanSet::from(r.clone()))
-        )
-        .is_err()
-    );
+    assert!(check(&req(t, Op::Any, "", "", true), Some(&set_of(r.clone()))).is_err());
     assert!(
         check(
             &req(ValueType::Int16, Op::Eq, "1", "", true),
-            Some(&ScanSet::from(r.clone()))
+            Some(&set_of(r.clone()))
         )
         .is_err()
     );
-    assert!(
-        check(
-            &req(t, Op::Eq, "1", "", false),
-            Some(&ScanSet::from(r.clone()))
-        )
-        .is_err()
-    );
-    assert!(
-        check(
-            &req(t, Op::Changed, "", "", true),
-            Some(&ScanSet::from(r.clone()))
-        )
-        .is_ok()
-    );
+    assert!(check(&req(t, Op::Eq, "1", "", false), Some(&set_of(r.clone()))).is_err());
+    assert!(check(&req(t, Op::Changed, "", "", true), Some(&set_of(r.clone()))).is_ok());
     assert!(check(&req(t, Op::Any, "", "", true), None).is_ok());
 }
 
@@ -604,6 +561,7 @@ fn alignment_and_last_digits() {
     assert!(bad(Some("4"), Some("8")).contains("either"));
     assert!(bad(Some("0"), None).contains("at least 1"));
     assert!(bad(None, Some("123456789")).contains("1 to 8"));
+    assert!(bad(None, Some("0x0x10")).contains("1 to 8"));
 }
 
 #[test]
@@ -692,7 +650,7 @@ fn byte_checks() {
     let mem = FakeMemory::new().with_region(BASE, b"abcdef".to_vec());
     let r = env.first(&mem, req(ValueType::Utf8, Op::Eq, "abc", "", true));
     let bad = |op, v: &str, prev: Option<&Results>| {
-        let prev = prev.map(|r| ScanSet::from(r.clone()));
+        let prev = prev.map(|r| set_of(r.clone()));
         check(&req(ValueType::Utf8, op, v, "", true), prev.as_ref()).unwrap_err()
     };
     assert!(bad(Op::Gt, "a", None).contains("byte arrays and strings support"));
@@ -702,14 +660,14 @@ fn byte_checks() {
     assert!(
         check(
             &req(ValueType::Utf8, Op::Eq, "xyz", "", true),
-            Some(&ScanSet::from(r.clone()))
+            Some(&set_of(r.clone()))
         )
         .is_ok()
     );
     assert!(
         check(
             &req(ValueType::Utf8, Op::Changed, "", "", true),
-            Some(&ScanSet::from(r.clone()))
+            Some(&set_of(r.clone()))
         )
         .is_ok()
     );

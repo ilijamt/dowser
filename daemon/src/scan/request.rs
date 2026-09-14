@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Results, ScanSet, step};
 use crate::maps::RegionFilter;
-use crate::value::{Num, Pattern, Rounding, ValueType, parse_hex, parse_pattern};
+use crate::value::{Num, Pattern, Rounding, ValueType, parse_hex, parse_pattern, strip_0x};
 use crate::with_type;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,8 +151,11 @@ impl Request {
                 m => (m, 0),
             },
             (None, Some(d)) => {
-                let digits = d.trim_start_matches("0x").trim_start_matches("0X");
-                if digits.is_empty() || digits.len() > 8 {
+                let digits = strip_0x(d);
+                if digits.is_empty()
+                    || digits.len() > 8
+                    || !digits.bytes().all(|b| b.is_ascii_hexdigit())
+                {
                     return Err("last digits: give 1 to 8 hex digits".into());
                 }
                 let r = parse_hex(digits)?;

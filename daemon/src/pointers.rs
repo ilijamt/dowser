@@ -8,15 +8,16 @@
 //! a plain backwards walk explode on a large heap: its work grows with the paths found.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use serde::Deserialize;
 
-use crate::location::{Base, Location, Modules};
-use crate::maps::{RegionFilter, Tri};
-use crate::scan::{CHUNK, Ctx, ScanError, chunks};
+use crate::location::{Base, Location};
+use crate::maps::{RangeSet, RegionFilter, Tri};
+use crate::modules::Modules;
+use crate::scan::{Ctx, Halt, Progress, ScanError, chunks, walk_chunks};
 
 pub const MAX_DEPTH: u32 = 10;
 pub const MAX_RESULTS: usize = 1_000_000;
@@ -119,30 +120,41 @@ pub enum Want {
 
 /// Which of `paths` still lead to what is wanted, resolved now; None when stopped.
 pub fn rescan(ctx: &Ctx, modules: &Modules, paths: &[Location], want: &Want) -> Option<Vec<bool>> {
-    ctx.progress.done.store(0, Relaxed);
-    ctx.progress.total.store(paths.len() as u64, Relaxed);
-    let keep = ctx.pool.install(|| {
-        paths
-            .par_iter()
-            .map_init(Vec::new, |buf, l| {
-                if ctx.progress.cancel.load(Relaxed) {
-                    return false;
-                }
-                ctx.progress.done.fetch_add(1, Relaxed);
-                let Some(a) = l.resolve(ctx.mem, modules) else {
-                    return false;
-                };
-                match want {
-                    Want::Address(w) => a == *w,
-                    Want::Value(size, bytes) => {
-                        buf.resize(*size, 0);
-                        ctx.mem.read_at(a, buf) == *size && buf == bytes
-                    }
+    ctx.progress.set_total(paths.len() as u64);
+    let mut keep = vec![true; paths.len()];
+    keep_paths(ctx, paths, &mut keep, |l, buf| {
+        ctx.progress.add(1);
+        let Some(a) = l.resolve(ctx.mem, modules) else {
+            return false;
+        };
+        match want {
+            Want::Address(w) => a == *w,
+            Want::Value(size, bytes) => {
+                buf.resize(*size, 0);
+                ctx.mem.read_at(a, buf) == *size && buf == bytes
+            }
+        }
+    });
+    (!ctx.progress.cancelled()).then_some(keep)
+}
+
+/// Clears `keep[i]`, in parallel, for every kept path that fails `pred` (which gets a
+/// scratch buffer per worker). A stop leaves the paths not yet tested as they were.
+fn keep_paths(
+    ctx: &Ctx,
+    paths: &[Location],
+    keep: &mut [bool],
+    pred: impl Fn(&Location, &mut Vec<u8>) -> bool + Sync + Send,
+) {
+    ctx.pool.install(|| {
+        keep.par_iter_mut()
+            .zip(paths)
+            .for_each_init(Vec::new, |buf, (k, l)| {
+                if *k && !ctx.progress.cancelled() && !pred(l, buf) {
+                    *k = false;
                 }
             })
-            .collect()
     });
-    (!ctx.progress.cancel.load(Relaxed)).then_some(keep)
 }
 
 /// Which of `paths` lead to `address` every time they are resolved, about once a second
@@ -156,34 +168,26 @@ pub fn check_stable(
 ) -> Vec<bool> {
     let started = Instant::now();
     let total = run.as_millis() as u64;
-    ctx.progress.done.store(0, Relaxed);
-    ctx.progress.total.store(total, Relaxed);
+    ctx.progress.set_total(total);
     let mut keep = vec![true; paths.len()];
     let mut pass = 0;
     loop {
-        ctx.pool.install(|| {
-            keep.par_iter_mut().zip(paths).for_each(|(k, l)| {
-                if *k
-                    && !ctx.progress.cancel.load(Relaxed)
-                    && l.resolve(ctx.mem, modules) != Some(address)
-                {
-                    *k = false;
-                }
-            })
+        keep_paths(ctx, paths, &mut keep, |l, _| {
+            l.resolve(ctx.mem, modules) == Some(address)
         });
-        if ctx.progress.cancel.load(Relaxed) || started.elapsed() >= run {
+        if ctx.progress.cancelled() || started.elapsed() >= run {
             break;
         }
         pass += 1;
         // Capped at `run`, so the last pass happens when the time is up.
         let next = Duration::from_secs(pass).min(run);
-        while started.elapsed() < next && !ctx.progress.cancel.load(Relaxed) {
+        while started.elapsed() < next && !ctx.progress.cancelled() {
             let elapsed = started.elapsed();
-            ctx.progress.done.store(elapsed.as_millis() as u64, Relaxed);
+            ctx.progress.set_done(elapsed.as_millis() as u64);
             std::thread::sleep((next - elapsed).min(Duration::from_millis(50)));
         }
     }
-    ctx.progress.done.store(total, Relaxed);
+    ctx.progress.set_done(total);
     keep
 }
 
@@ -210,71 +214,55 @@ pub fn build_map(ctx: &Ctx, ptr_size: usize) -> Result<PointerMap, ScanError> {
         executable: Tri::Any,
         copy_on_write: Tri::Any,
     };
-    let mut targets: Vec<(u64, u64)> = Vec::new();
-    for r in regions.iter().filter(|r| r.matches(&anywhere)) {
-        match targets.last_mut() {
-            Some(last) if last.1 >= r.start => last.1 = last.1.max(r.end),
-            _ => targets.push((r.start, r.end)),
-        }
-    }
-    let (Some(&(lo, _)), Some(&(_, hi))) = (targets.first(), targets.last()) else {
+    let targets = RangeSet::merge(
+        regions
+            .iter()
+            .filter(|r| r.matches(&anywhere))
+            .map(|r| (r.start, r.end)),
+    );
+    let (Some(&(lo, _)), Some(&(_, hi))) = (targets.ranges().first(), targets.ranges().last())
+    else {
         return Err(ScanError::Failed(
             "the process has no readable memory".into(),
         ));
     };
 
     let list = chunks(&regions, &RegionFilter::default(), ptr_size, (0, u64::MAX));
-    ctx.progress
-        .total
-        .store(list.iter().map(|c| c.owned as u64).sum(), Relaxed);
-    let count = AtomicUsize::new(0);
-    let over = AtomicBool::new(false);
-    let cancelled = || ctx.progress.cancel.load(Relaxed);
-
-    let rows: Vec<Vec<(u64, u64)>> = ctx.pool.install(|| {
-        list.par_iter()
-            .map_init(
-                || vec![0u8; CHUNK],
-                |buf, c| {
-                    if cancelled() || over.load(Relaxed) {
-                        return Vec::new();
-                    }
-                    let n = ctx.mem.read_at(c.base, &mut buf[..c.owned]);
-                    let mut out = Vec::new();
-                    // Chunk bases are region starts plus multiples of CHUNK: pointer-aligned.
-                    for (i, w) in buf[..n].chunks_exact(ptr_size).enumerate() {
-                        let v = match *w {
-                            [a, b, c, d] => u32::from_le_bytes([a, b, c, d]) as u64,
-                            _ => u64::from_le_bytes(w.try_into().expect("8 bytes")),
-                        };
-                        if v < lo || v >= hi {
-                            continue;
-                        }
-                        let k = targets.partition_point(|t| t.1 <= v);
-                        if k < targets.len() && targets[k].0 <= v {
-                            out.push((c.base + (i * ptr_size) as u64, v));
-                        }
-                    }
-                    let total = count.fetch_add(out.len(), Relaxed) + out.len();
-                    if total as u64 * ENTRY_COST > ctx.budget {
-                        over.store(true, Relaxed);
-                    }
-                    ctx.progress.done.fetch_add(c.owned as u64, Relaxed);
-                    out
-                },
-            )
-            .collect()
-    });
-    if cancelled() {
-        return Err(ScanError::Cancelled);
-    }
-    let n = count.load(Relaxed);
-    if over.load(Relaxed) || n > u32::MAX as usize {
-        return Err(ScanError::Failed(format!(
+    let too_big = |n: u64| {
+        ScanError::Failed(format!(
             "the pointer map does not fit in free memory (over {} million pointers, {} MB)",
             n / 1_000_000,
-            (n as u64 * ENTRY_COST) >> 20
-        )));
+            (n * ENTRY_COST) >> 20
+        ))
+    };
+    let rows = walk_chunks(
+        ctx,
+        &list,
+        || (),
+        |(), c, data| {
+            let mut out = Vec::new();
+            // Chunk bases are region starts plus multiples of CHUNK: pointer-aligned.
+            let owned = &data[..data.len().min(c.owned)];
+            for (i, w) in owned.chunks_exact(ptr_size).enumerate() {
+                let v = match *w {
+                    [a, b, c, d] => u32::from_le_bytes([a, b, c, d]) as u64,
+                    _ => u64::from_le_bytes(w.try_into().expect("8 bytes")),
+                };
+                if v >= lo && v < hi && targets.contains(v) {
+                    out.push((c.base + (i * ptr_size) as u64, v));
+                }
+            }
+            let cost = out.len() as u64 * ENTRY_COST;
+            (out, cost)
+        },
+    )
+    .map_err(|h| match h {
+        Halt::Cancelled => ScanError::Cancelled,
+        Halt::OverBudget(used) => too_big(used / ENTRY_COST),
+    })?;
+    let n: usize = rows.iter().map(Vec::len).sum();
+    if n > u32::MAX as usize {
+        return Err(too_big(n as u64));
     }
     let mut addrs = Vec::with_capacity(n);
     let mut values = Vec::with_capacity(n);
@@ -304,11 +292,9 @@ pub fn build_map(ctx: &Ctx, ptr_size: usize) -> Result<PointerMap, ScanError> {
 /// Module images a path may start in: (start, end, name), by start.
 fn bases(modules: &Modules, only: Option<&str>) -> Vec<(u64, u64, String)> {
     modules
-        .list
-        .iter()
-        .zip(&modules.image)
-        .filter(|(m, img)| **img && only.is_none_or(|n| m.name.eq_ignore_ascii_case(n)))
-        .map(|(m, _)| (m.start, m.end, m.name.clone()))
+        .images()
+        .filter(|m| only.is_none_or(|n| m.name.eq_ignore_ascii_case(n)))
+        .map(|m| (m.start, m.end, m.name.clone()))
         .collect()
 }
 
@@ -317,22 +303,11 @@ fn bases(modules: &Modules, only: Option<&str>) -> Vec<(u64, u64, String)> {
 fn distances(map: &PointerMap, bases: &[(u64, u64, String)], o: &Options) -> Vec<u8> {
     let n = map.len();
     let mut dist = vec![UNREACHED; n];
-    let mut ranges: Vec<(u64, u64)> = Vec::new();
-    for &(s, e, _) in bases {
-        match ranges.last_mut() {
-            Some(last) if last.1 >= s => last.1 = last.1.max(e),
-            _ => ranges.push((s, e)),
-        }
-    }
-    let mut r = 0;
-    for (i, &a) in map.addrs.iter().enumerate() {
-        while r < ranges.len() && ranges[r].1 <= a {
-            r += 1;
-        }
-        if r < ranges.len() && ranges[r].0 <= a {
-            dist[i] = 0;
-        }
-    }
+    let images = RangeSet::merge(bases.iter().map(|&(s, e, _)| (s, e)));
+    dist.par_iter_mut()
+        .zip(&map.addrs)
+        .filter(|(_, a)| images.contains(**a))
+        .for_each(|(d, _)| *d = 0);
 
     // A pointer at distance k with value v reaches every entry in [v - neg, v + max_offset]
     // in one more hop. Collect those windows (in address order, which reads the map
@@ -382,12 +357,12 @@ struct Walk<'a> {
     bases: &'a [(u64, u64, String)],
     o: &'a Options,
     found: AtomicUsize,
-    cancel: &'a AtomicBool,
+    progress: &'a Progress,
 }
 
 impl Walk<'_> {
     fn done(&self) -> bool {
-        self.cancel.load(Relaxed) || self.found.load(Relaxed) >= self.o.max_results
+        self.progress.cancelled() || self.found.load(Relaxed) >= self.o.max_results
     }
 
     /// Pointers to `a` or a little below it (above too with negative offsets) that can
@@ -470,12 +445,11 @@ pub fn scan(
         bases: &bases,
         o,
         found: AtomicUsize::new(0),
-        cancel: &ctx.progress.cancel,
+        progress: ctx.progress,
     };
     // Depth by depth, so a result limit keeps the shortest paths. Each depth repeats the
     // walk of the ones before, which is cheap: the walk only visits nodes on some path.
-    ctx.progress.done.store(0, Relaxed);
-    ctx.progress.total.store(o.max_depth as u64, Relaxed);
+    ctx.progress.set_total(o.max_depth as u64);
     let found = Mutex::new(Vec::new());
     for depth in 1..=o.max_depth {
         let first: Vec<(usize, i64)> = walk.parents(target, 1, depth).collect();
@@ -489,7 +463,7 @@ pub fn scan(
                 found.lock().unwrap_or_else(|e| e.into_inner()).extend(out);
             })
         });
-        ctx.progress.done.store(depth as u64, Relaxed);
+        ctx.progress.set_done(depth as u64);
         if walk.done() {
             break;
         }
@@ -500,7 +474,7 @@ pub fn scan(
     });
     Ok(Found {
         truncated: walk.found.load(Relaxed) >= o.max_results,
-        stopped: ctx.progress.cancel.load(Relaxed),
+        stopped: ctx.progress.cancelled(),
         entries: map.len() as u64,
         paths,
     })

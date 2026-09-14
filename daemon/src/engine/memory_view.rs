@@ -40,20 +40,8 @@ impl Engine {
             )));
         }
         let loc = Location::parse(address, &[]).map_err(Error::BadRequest)?;
-        let (mem, start, ptr_size) = {
-            let mut st = self.lock();
-            let vars = st.vars.clone();
-            let t = st
-                .target
-                .as_mut()
-                .ok_or_else(|| Error::BadRequest("attach to a process first".into()))?;
-            let mem = t.mem.clone();
-            let mods = t.modules(loc.needs_module_in(&vars).into_iter());
-            let start = loc
-                .resolve_in(&*mem, mods, &vars)
-                .ok_or_else(|| Error::BadRequest(format!("no module for {address:?}")))?;
-            (mem, start, mods.ptr_size)
-        };
+        let (mem, start, ptr_size) = self.lock().resolve_expr(&loc)?;
+
         let end = start
             .checked_add(length as u64)
             .ok_or_else(|| Error::BadRequest("the range runs past the end of memory".into()))?;

@@ -157,10 +157,12 @@ impl Host for LinuxHost {
 }
 
 /// Fixed process list backed by fake memory, for tests.
+#[cfg(any(test, feature = "fake"))]
 pub struct FakeHost {
     pub procs: Vec<(ProcInfo, Arc<dyn Memory>)>,
 }
 
+#[cfg(any(test, feature = "fake"))]
 impl Host for FakeHost {
     fn processes(&self) -> io::Result<Vec<ProcInfo>> {
         Ok(self.procs.iter().map(|(p, _)| p.clone()).collect())

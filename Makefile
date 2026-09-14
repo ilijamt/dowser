@@ -1,7 +1,16 @@
 RUST_IMAGE := rust:1.100.1-alpine
 LINUX_TARGET := x86_64-unknown-linux-musl
 
-.PHONY: build daemon daemon-linux web plugin-ui plugin test test-linux e2e dev lint fmt clean
+# $(call docker-cargo,<platform flag>,<target dir>,<cargo args>)
+define docker-cargo
+docker run --rm $(1) \
+		-v "$(CURDIR)":/src -w /src \
+		-v dowser-cargo-registry:/usr/local/cargo/registry \
+		-e CARGO_TARGET_DIR=/src/target/$(2) \
+		$(RUST_IMAGE) sh -c 'apk add --no-cache musl-dev >/dev/null && cargo $(3)'
+endef
+
+.PHONY: typecheck build daemon daemon-linux web plugin-ui plugin test test-linux e2e dev lint fmt clean
 
 build: daemon web plugin-ui
 
@@ -10,11 +19,7 @@ daemon:
 
 # Static linux/amd64 binary for the Deck, built in Docker so it works from macOS.
 daemon-linux:
-	docker run --rm --platform linux/amd64 \
-		-v "$(CURDIR)":/src -w /src \
-		-v dowser-cargo-registry:/usr/local/cargo/registry \
-		-e CARGO_TARGET_DIR=/src/target/docker \
-		$(RUST_IMAGE) sh -c 'apk add --no-cache musl-dev >/dev/null && cargo build --release --target $(LINUX_TARGET)'
+	$(call docker-cargo,--platform linux/amd64,docker,build --release --target $(LINUX_TARGET))
 	mkdir -p plugin/bin
 	cp target/docker/$(LINUX_TARGET)/release/dowserd plugin/bin/dowserd
 
@@ -34,19 +39,18 @@ plugin: daemon-linux web plugin-ui
 	cd build && rm -f dowser.zip && zip -qr dowser.zip dowser
 	@echo "build/dowser.zip"
 
-test:
-	cargo test
+typecheck:
 	cd web && pnpm typecheck
 	cd plugin && pnpm typecheck
+
+test: typecheck
+	cargo test
+	cargo test --no-default-features
 	cd plugin && python3 -m unittest discover -s tests
 
 # Rust tests on Linux (native architecture), for the /proc code paths.
 test-linux:
-	docker run --rm \
-		-v "$(CURDIR)":/src -w /src \
-		-v dowser-cargo-registry:/usr/local/cargo/registry \
-		-e CARGO_TARGET_DIR=/src/target/docker-native \
-		$(RUST_IMAGE) sh -c 'apk add --no-cache musl-dev >/dev/null && cargo test'
+	$(call docker-cargo,,docker-native,test)
 
 # End-to-end test against a real process, in Docker (native architecture).
 e2e:
@@ -65,8 +69,10 @@ dev: web
 lint:
 	cargo fmt --check
 	cargo clippy --all-targets -- -D warnings
-	cd web && pnpm typecheck
-	cd plugin && pnpm typecheck
+	cargo clippy --all-targets --features fake -- -D warnings
+	cargo clippy --all-targets --no-default-features -- -D warnings
+	cargo clippy --all-targets --no-default-features --features fake -- -D warnings
+	$(MAKE) typecheck
 
 fmt:
 	cargo fmt

@@ -4,12 +4,12 @@ import Button from 'openvue/button'
 import Column from 'openvue/column'
 import DataTable from 'openvue/datatable'
 import InputText from 'openvue/inputtext'
-import { useScanStore } from '../stores/scan'
+import { useDaemonStore } from '../stores/daemon'
 import { useSessionStore } from '../stores/session'
 import { useWatchStore } from '../stores/watch'
 
 const s = useSessionStore()
-const scan = useScanStore()
+const daemon = useDaemonStore()
 const watch = useWatchStore()
 const filter = ref('')
 
@@ -21,12 +21,12 @@ const shown = computed(() => {
 })
 
 async function attach(pid: number) {
-  await scan.attach(pid)
+  await daemon.attach(pid)
   await watch.load()
-  if (scan.status?.process?.pid === pid) s.picking = false
+  if (daemon.proc?.pid === pid) s.picking = false
 }
 
-const rowClass = (p: { pid: number }) => (scan.status?.process?.pid === p.pid ? 'selected' : '')
+const rowClass = (p: { pid: number }) => (daemon.proc?.pid === p.pid ? 'selected' : '')
 </script>
 
 <template>
@@ -35,7 +35,7 @@ const rowClass = (p: { pid: number }) => (scan.status?.process?.pid === p.pid ? 
       <h2>Pick a process</h2>
       <InputText v-model="filter" type="search" placeholder="Filter by name or PID" aria-label="Filter processes" />
       <Button label="Refresh" severity="secondary" :disabled="s.busy" @click="s.loadProcesses()" />
-      <Button v-if="scan.status?.process" :label="`Back to ${scan.status.process.name}`" text @click="s.picking = false" />
+      <Button v-if="daemon.proc" :label="`Back to ${daemon.proc.name}`" text @click="s.picking = false" />
     </header>
     <DataTable :value="shown" data-key="pid" size="small" striped-rows scrollable scroll-height="34rem" :row-class="rowClass">
       <Column field="pid" header="PID" class="mono num" />
@@ -45,7 +45,7 @@ const rowClass = (p: { pid: number }) => (scan.status?.process?.pid === p.pid ? 
       <Column>
         <template #header><span class="visually-hidden">Action</span></template>
         <template #body="{ data }">
-          <Button label="Attach" size="small" :disabled="scan.scanning" @click="attach(data.pid)" />
+          <Button label="Attach" size="small" :disabled="daemon.scanning" @click="attach(data.pid)" />
         </template>
       </Column>
       <template #empty>No processes. Start the game, then Refresh.</template>

@@ -4,14 +4,12 @@ import Button from 'openvue/button'
 import Checkbox from 'openvue/checkbox'
 import Message from 'openvue/message'
 import type { Reg, TraceItem } from '../api'
-import { usePointerStore } from '../stores/pointers'
+import { can, findPointers, viewMemory } from '../actions'
+import { isUserPointer } from '../format'
 import { useTraceStore } from '../stores/trace'
-import { useViewerStore } from '../stores/viewer'
 import { useWatchStore } from '../stores/watch'
 
 const tr = useTraceStore()
-const viewer = useViewerStore()
-const pointers = usePointerStore()
 const w = useWatchStore()
 
 // A variable that keeps this register's value every time the instruction runs.
@@ -30,21 +28,7 @@ const items = computed(() => {
   return readsOnly.value ? all.filter((it) => it.access === 'read') : all
 })
 
-// User-space addresses on x86-64 Linux; small numbers and kernel halves are not pointers.
-const looksLikePointer = (r: Reg) => {
-  const v = BigInt(r.value)
-  return v >= 0x10000n && v < 0x8000_0000_0000n
-}
-
-function viewMemory(addr: string) {
-  viewer.go(addr)
-  document.getElementById('memory-viewer')?.scrollIntoView({ behavior: 'smooth' })
-}
-
-function findPointers(addr: string) {
-  pointers.target(addr, 'int32')
-  document.getElementById('pointer-scan')?.scrollIntoView({ behavior: 'smooth' })
-}
+const looksLikePointer = (r: Reg) => isUserPointer(BigInt(r.value))
 
 const where = (it: TraceItem) => it.static ?? it.address
 </script>
@@ -124,10 +108,10 @@ const where = (it: TraceItem) => it.static ?? it.address
                       </td>
                       <td>
                         <template v-if="looksLikePointer(r) && r.name !== 'rip' && r.name !== 'rflags'">
-                          <Button label="View memory" size="small" text @click="viewMemory(r.value)" />
-                          <Button label="Find pointers" size="small" text @click="findPointers(r.value)" />
+                          <Button v-if="can.viewMemory" label="View memory" size="small" text @click="viewMemory(r.value)" />
+                          <Button v-if="can.pointers" label="Find pointers" size="small" text @click="findPointers(r.value, 'int32')" />
                           <Button
-                            v-if="it.instruction && !tr.running"
+                            v-if="can.catch && it.instruction && !tr.running"
                             label="Catch"
                             size="small"
                             text

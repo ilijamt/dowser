@@ -1,7 +1,6 @@
 use super::*;
-use crate::maps::Module;
 use crate::memory::{FakeMemory, Memory};
-use crate::scan::Progress;
+use crate::scan::TestJob;
 
 const GAME: u64 = 0x10000;
 const HEAP: u64 = 0x100000;
@@ -14,16 +13,7 @@ fn mem() -> FakeMemory {
 }
 
 fn mods(ptr_size: usize) -> Modules {
-    Modules {
-        list: vec![Module {
-            name: "Game.exe".into(),
-            path: "/g/Game.exe".into(),
-            start: GAME,
-            end: GAME + 0x1000,
-        }],
-        image: vec![true],
-        ptr_size,
-    }
+    Modules::one("Game.exe", GAME, GAME + 0x1000, ptr_size)
 }
 
 fn ptr(mem: &FakeMemory, at: u64, to: u64) {
@@ -31,18 +21,8 @@ fn ptr(mem: &FakeMemory, at: u64, to: u64) {
 }
 
 fn run(mem: &FakeMemory, mods: &Modules, target: u64, o: &Options) -> Result<Found, ScanError> {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap();
-    let progress = Progress::default();
-    let ctx = Ctx {
-        mem,
-        pool: &pool,
-        progress: &progress,
-        budget: u64::MAX,
-    };
-    scan(&ctx, mods, target, o, &|_| {})
+    let job = TestJob::new();
+    scan(&job.ctx(mem, u64::MAX), mods, target, o, &|_| {})
 }
 
 /// Paths as `base [offsets]` strings.
@@ -228,24 +208,13 @@ fn map_budget() {
     for i in 0..100 {
         ptr(&m, HEAP + i * 8, HEAP);
     }
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(2)
-        .build()
-        .unwrap();
-    let progress = Progress::default();
-    let ctx = Ctx {
-        mem: &m,
-        pool: &pool,
-        progress: &progress,
-        budget: 50 * ENTRY_COST,
-    };
-    let e = build_map(&ctx, 8).err().unwrap();
+    let job = TestJob::new();
+    let e = build_map(&job.ctx(&m, 50 * ENTRY_COST), 8).err().unwrap();
     assert!(matches!(e, ScanError::Failed(m) if m.contains("does not fit")));
-    let ctx = Ctx {
-        budget: 200 * ENTRY_COST,
-        ..ctx
-    };
-    assert_eq!(build_map(&ctx, 8).unwrap().len(), 100);
+    assert_eq!(
+        build_map(&job.ctx(&m, 200 * ENTRY_COST), 8).unwrap().len(),
+        100
+    );
 }
 
 #[test]

@@ -1,11 +1,13 @@
 //! User variables: named bases (`$hub`) that watch entries, the memory viewer and find
 //! what writes can start from, so one change moves every entry that uses them.
 
-use serde::Serialize;
+use std::collections::BTreeMap;
 
-use super::catchers::CatchDef;
-use super::{Engine, Error, Result, fmt_addr};
-use crate::location::{Location, MAX_VARS, check_var_name};
+use serde::{Deserialize, Serialize};
+
+use super::catchers::{self, CatchDef};
+use super::{Engine, Error, Result, State, fmt_addr};
+use crate::location::{Location, MAX_VARS, Vars, check_var_name};
 
 #[derive(Serialize)]
 pub struct VarItem {
@@ -26,32 +28,115 @@ pub struct CatchInfo {
     pub installed: bool,
 }
 
+/// Catcher definitions by variable name.
+pub(super) type Catches = BTreeMap<String, CatchDef>;
+
+/// A variable in a saved address list: a location, or a pointer catcher.
+#[derive(Serialize, Deserialize)]
+pub(super) struct SavedVar {
+    name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    base: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    offsets: Vec<String>,
+    /// A pointer catcher instead of a location; loading never installs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catch: Option<CatchDef>,
+}
+
+/// Reads and checks the variables of saved list `file`.
+pub(super) fn import_vars(list: Vec<SavedVar>, file: &str) -> Result<(Vars, Catches)> {
+    if list.len() > MAX_VARS {
+        return Err(Error::BadRequest(format!(
+            "{file:?} holds more than {MAX_VARS} variables"
+        )));
+    }
+    let mut vars = Vars::new();
+    let mut catches = Catches::new();
+    for v in list {
+        let bad = |e: String| Error::BadRequest(format!("{file:?} variable {:?}: {e}", v.name));
+        check_var_name(&v.name).map_err(bad)?;
+        if let Some(def) = v.catch {
+            catchers::check_def(&def).map_err(|e| bad(e.message()))?;
+            vars.insert(v.name.clone(), catchers::unset());
+            catches.insert(v.name, def);
+            continue;
+        }
+        let loc = Location::parse(&v.base, &v.offsets).map_err(bad)?;
+        if loc.var().is_some() {
+            return Err(bad("a variable cannot start from another variable".into()));
+        }
+        vars.insert(v.name, loc);
+    }
+    Ok((vars, catches))
+}
+
+impl State {
+    /// The variables as an address list saves them.
+    pub(super) fn export_vars(&self) -> Vec<SavedVar> {
+        self.vars
+            .iter()
+            .map(|(n, l)| match self.catchers.defs.get(n) {
+                Some(def) => SavedVar {
+                    name: n.clone(),
+                    base: String::new(),
+                    offsets: Vec::new(),
+                    catch: Some(def.clone()),
+                },
+                None => SavedVar {
+                    name: n.clone(),
+                    base: l.base_string(),
+                    offsets: l.offset_strings(),
+                    catch: None,
+                },
+            })
+            .collect()
+    }
+
+    /// Refuses a new variable `name` once there are `MAX_VARS`.
+    pub(super) fn reserve_var(&self, name: &str) -> Result<()> {
+        if !self.vars.contains_key(name) && self.vars.len() >= MAX_VARS {
+            return Err(Error::BadRequest(format!("at most {MAX_VARS} variables")));
+        }
+        Ok(())
+    }
+}
+
 impl Engine {
     pub fn vars(&self) -> Vec<VarItem> {
-        let mut st = self.lock();
-        let vars = st.vars.clone();
-        let catches: Vec<Option<CatchInfo>> = vars
-            .keys()
-            .map(|n| {
-                st.catches.get(n).map(|d| CatchInfo {
-                    def: d.clone(),
-                    installed: Self::catch_installed(&st, n),
+        let (items, mem, mods) = {
+            let mut st = self.lock();
+            let items: Vec<(VarItem, Location)> = st
+                .vars
+                .iter()
+                .map(|(name, l)| {
+                    let item = VarItem {
+                        name: name.clone(),
+                        base: l.base_string(),
+                        offsets: l.offset_strings(),
+                        address: None,
+                        catch: st.catchers.defs.get(name).map(|d| CatchInfo {
+                            def: d.clone(),
+                            installed: st.catchers.installed(name),
+                        }),
+                    };
+                    (item, l.clone())
                 })
-            })
-            .collect();
-        let Some(t) = st.target.as_mut() else {
-            return Vec::new();
+                .collect();
+            let State { target, vars, .. } = &mut *st;
+            let Some(t) = target.as_mut() else {
+                return Vec::new();
+            };
+            let mods = t
+                .modules(vars.values().filter_map(|l| l.needs_module()))
+                .clone();
+            (items, t.mem.clone(), mods)
         };
-        let mem = t.mem.clone();
-        let mods = t.modules(vars.values().filter_map(|l| l.needs_module()));
-        vars.iter()
-            .zip(catches)
-            .map(|((name, l), catch)| VarItem {
-                name: name.clone(),
-                base: l.base_string(),
-                offsets: l.offset_strings(),
-                address: l.resolve(&*mem, mods).map(fmt_addr),
-                catch,
+        items
+            .into_iter()
+            .map(|(mut item, l)| {
+                item.address = l.resolve(&*mem, &mods).map(fmt_addr);
+                item
             })
             .collect()
     }
@@ -66,10 +151,8 @@ impl Engine {
             ));
         }
         let mut st = self.lock();
-        Self::target_mem(&st)?;
-        if !st.vars.contains_key(name) && st.vars.len() >= MAX_VARS {
-            return Err(Error::BadRequest(format!("at most {MAX_VARS} variables")));
-        }
+        st.target()?;
+        st.reserve_var(name)?;
         st.drop_catch(name)?;
         st.vars.insert(name.into(), loc);
         Ok(())

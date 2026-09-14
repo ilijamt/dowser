@@ -25,18 +25,42 @@ const MAX_SPAN: u64 = 64 << 10;
 /// Progress weight of one sparse address, relative to one byte of a dense chunk.
 const ADDR_WEIGHT: u64 = 64;
 
+/// How far the running job is, and whether it was asked to stop.
 #[derive(Default)]
 pub struct Progress {
-    pub done: AtomicU64,
-    pub total: AtomicU64,
-    pub cancel: AtomicBool,
+    done: AtomicU64,
+    total: AtomicU64,
+    cancel: AtomicBool,
 }
 
 impl Progress {
-    pub(crate) fn start(&self, total: u64) {
+    /// A new job: nothing done, not stopped. Each step of the job sets its own total.
+    pub(crate) fn start(&self) {
+        self.set_total(0);
+        self.cancel.store(false, Relaxed);
+    }
+
+    /// A step of a job: nothing of `total` done. A stop asked for stays.
+    pub(crate) fn set_total(&self, total: u64) {
         self.done.store(0, Relaxed);
         self.total.store(total, Relaxed);
-        self.cancel.store(false, Relaxed);
+    }
+
+    pub(crate) fn add(&self, n: u64) {
+        self.done.fetch_add(n, Relaxed);
+    }
+
+    pub(crate) fn set_done(&self, n: u64) {
+        self.done.store(n, Relaxed);
+    }
+
+    /// Asks the job to stop.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Relaxed);
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel.load(Relaxed)
     }
 
     pub fn fraction(&self) -> f64 {
@@ -45,10 +69,6 @@ impl Progress {
             return 0.0;
         }
         (self.done.load(Relaxed) as f64 / total as f64).min(1.0)
-    }
-
-    fn cancelled(&self) -> bool {
-        self.cancel.load(Relaxed)
     }
 }
 
@@ -111,6 +131,35 @@ pub struct Ctx<'a> {
     pub progress: &'a Progress,
     /// Bytes the results may use.
     pub budget: u64,
+}
+
+/// A thread pool and progress for tests to build a `Ctx` from.
+#[cfg(test)]
+pub(crate) struct TestJob {
+    pool: rayon::ThreadPool,
+    progress: Progress,
+}
+
+#[cfg(test)]
+impl TestJob {
+    pub(crate) fn new() -> Self {
+        Self {
+            pool: rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap(),
+            progress: Progress::default(),
+        }
+    }
+
+    pub(crate) fn ctx<'a>(&'a self, mem: &'a dyn Memory, budget: u64) -> Ctx<'a> {
+        Ctx {
+            mem,
+            pool: &self.pool,
+            progress: &self.progress,
+            budget,
+        }
+    }
 }
 
 pub(crate) struct Chunk {
@@ -232,51 +281,74 @@ impl<'a> Visit<'a> for Boxed<'a> {
     }
 }
 
+/// Why `walk_chunks` stopped before the end.
+pub(crate) enum Halt {
+    Cancelled,
+    /// The results passed `ctx.budget`; this many bytes were counted.
+    OverBudget(u64),
+}
+
+/// Reads every chunk once, in parallel, and runs `f` on the bytes read, with a scratch
+/// value per worker from `scratch`. `f` returns its output and the bytes the output
+/// holds, which count against `ctx.budget`. Progress counts the chunks' owned bytes.
+pub(crate) fn walk_chunks<S, R: Send>(
+    ctx: &Ctx,
+    chunks: &[Chunk],
+    scratch: impl Fn() -> S + Sync + Send,
+    f: impl Fn(&mut S, &Chunk, &[u8]) -> (R, u64) + Sync + Send,
+) -> Result<Vec<R>, Halt> {
+    ctx.progress
+        .set_total(chunks.iter().map(|c| c.owned as u64).sum());
+    let used = AtomicU64::new(0);
+    let over = AtomicBool::new(false);
+    let max_len = chunks.iter().map(|c| c.len).max().unwrap_or(0);
+    let rows: Vec<Option<R>> = ctx.pool.install(|| {
+        chunks
+            .par_iter()
+            .map_init(
+                || (vec![0u8; max_len], scratch()),
+                |(buf, s), c| {
+                    if ctx.progress.cancelled() || over.load(Relaxed) {
+                        return None;
+                    }
+                    let n = ctx.mem.read_at(c.base, &mut buf[..c.len]);
+                    let (row, cost) = f(s, c, &buf[..n]);
+                    if used.fetch_add(cost, Relaxed) + cost > ctx.budget {
+                        over.store(true, Relaxed);
+                    }
+                    ctx.progress.add(c.owned as u64);
+                    Some(row)
+                },
+            )
+            .collect()
+    });
+    if ctx.progress.cancelled() {
+        return Err(Halt::Cancelled);
+    }
+    if over.load(Relaxed) {
+        return Err(Halt::OverBudget(used.load(Relaxed)));
+    }
+    Ok(rows.into_iter().flatten().collect())
+}
+
 /// Reads every chunk once and runs each test on it. Returns one segment list per test.
 fn first_pass(
     ctx: &Ctx,
     chunks: &[Chunk],
     tests: &[Box<dyn ChunkTest + '_>],
 ) -> Result<Vec<Vec<Segment>>, ScanError> {
-    let used = AtomicU64::new(0);
-    let over = AtomicBool::new(false);
-    let max_len = chunks.iter().map(|c| c.len).max().unwrap_or(0);
-
-    let rows: Vec<Vec<Option<Segment>>> = ctx.pool.install(|| {
-        chunks
-            .par_iter()
-            .map_init(
-                || (vec![0u8; max_len], Vec::new()),
-                |(buf, bits), c| {
-                    if ctx.progress.cancelled() || over.load(Relaxed) {
-                        return Vec::new();
-                    }
-                    let n = ctx.mem.read_at(c.base, &mut buf[..c.len]);
-                    let row = tests
-                        .iter()
-                        .map(|t| {
-                            let seg = t.run(c.base, c.owned, &buf[..n], bits)?;
-                            let cost = seg.cost();
-                            if used.fetch_add(cost, Relaxed) + cost > ctx.budget {
-                                over.store(true, Relaxed);
-                                return None;
-                            }
-                            Some(seg)
-                        })
-                        .collect();
-                    ctx.progress.done.fetch_add(c.owned as u64, Relaxed);
-                    row
-                },
-            )
-            .collect()
-    });
-
-    if over.load(Relaxed) {
-        return Err(ScanError::TooMany);
-    }
-    if ctx.progress.cancelled() {
-        return Err(ScanError::Cancelled);
-    }
+    let rows = walk_chunks(ctx, chunks, Vec::new, |bits, c, data| {
+        let row: Vec<Option<Segment>> = tests
+            .iter()
+            .map(|t| t.run(c.base, c.owned, data, bits))
+            .collect();
+        let cost = row.iter().flatten().map(Segment::cost).sum();
+        (row, cost)
+    })
+    .map_err(|h| match h {
+        Halt::Cancelled => ScanError::Cancelled,
+        Halt::OverBudget(_) => ScanError::TooMany,
+    })?;
     let mut out: Vec<Vec<Segment>> = (0..tests.len()).map(|_| Vec::new()).collect();
     for row in rows {
         for (i, seg) in row.into_iter().enumerate() {
@@ -284,6 +356,30 @@ fn first_pass(
         }
     }
     Ok(out)
+}
+
+/// A dense segment's first-scan values: its chunk as the first scan kept it (dense
+/// segments keep their chunk base), or, when that chunk went sparse, `bytes` with each
+/// candidate's first-scan value put in.
+fn first_values<'a>(
+    f: &'a Results,
+    base: u64,
+    bytes: &[u8],
+    bits: &[u64],
+    Layout { size, step }: Layout,
+    scratch: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    if let Some(b) = f.dense_bytes(base) {
+        return b;
+    }
+    scratch.clear();
+    scratch.extend_from_slice(bytes);
+    for off in set_positions(bits).map(|p| p * step) {
+        if let Some(v) = f.lookup(base + off as u64) {
+            scratch[off..off + size].copy_from_slice(v);
+        }
+    }
+    scratch
 }
 
 struct Again<'a> {
@@ -306,7 +402,7 @@ impl<'a> Visit<'a> for Again<'_> {
             block,
             first,
         } = self;
-        let Layout { size, step } = lay;
+        let size = lay.size;
 
         ctx.pool.install(|| {
             segs.par_iter_mut().for_each_init(
@@ -327,26 +423,7 @@ impl<'a> Visit<'a> for Again<'_> {
                             let mut n = ctx.mem.read_at(*base, &mut buf[..bytes.len()]);
                             let old: &[u8] = match first {
                                 None => bytes,
-                                // Dense segments keep their chunk base from the first scan.
-                                Some(f) => match f.dense_bytes(*base) {
-                                    Some(b) => b,
-                                    None => {
-                                        scratch.clear();
-                                        scratch.extend_from_slice(bytes);
-                                        for (w, &word) in bits.iter().enumerate() {
-                                            let mut m = word;
-                                            while m != 0 {
-                                                let off =
-                                                    (w * 64 + m.trailing_zeros() as usize) * step;
-                                                if let Some(v) = f.lookup(*base + off as u64) {
-                                                    scratch[off..off + size].copy_from_slice(v);
-                                                }
-                                                m &= m - 1;
-                                            }
-                                        }
-                                        scratch
-                                    }
-                                },
+                                Some(f) => first_values(f, *base, bytes, bits, lay, scratch),
                             };
                             n = n.min(old.len());
                             let npos = lay.positions(*owned, n);
@@ -369,7 +446,7 @@ impl<'a> Visit<'a> for Again<'_> {
                             rescan_sparse(ctx.mem, size, addrs, vals, old, buf, p);
                         }
                     }
-                    ctx.progress.done.fetch_add(work, Relaxed);
+                    ctx.progress.add(work);
                 },
             );
         });
@@ -383,51 +460,61 @@ pub fn first_scan_set(ctx: &Ctx, req: &Request) -> Result<ScanSet, ScanError> {
         .mem
         .regions()
         .map_err(|e| fail(format!("reading the memory map: {e}")))?;
-    let types = scan_types(req);
-    if types.is_empty() {
-        return Err(fail("the value fits none of the types".into()));
-    }
-    let size = if req.ty.variable() {
-        req.size().map_err(fail)?
-    } else {
-        0
-    };
-    let layouts: Vec<_> = types
-        .iter()
-        .map(|&t| Layout::new(t, if t.variable() { size } else { t.size() }, req.aligned))
-        .collect();
-    let range = req.range().map_err(fail)?;
-    let max_size = layouts.iter().map(|l| l.size).max().unwrap_or(1);
-    let chunks = chunks(&regions, &req.regions, max_size, range);
-    ctx.progress
-        .start(chunks.iter().map(|c| c.owned as u64).sum());
-    let rule = req.address_rule().map_err(fail)?;
     let pat = if req.ty.variable() {
         Some(req.pattern().map_err(fail)?)
     } else {
         None
     };
-    let tests = types
-        .iter()
-        .zip(&layouts)
-        .map(|(&t, &lay)| {
-            let boxed = |find| Boxed {
-                lay,
-                any: req.op == Op::Any,
-                find,
-            };
-            match &pat {
-                Some(pat) => {
-                    // memmem compares exact bytes, so case-insensitive text tests every
-                    // position.
-                    let fast = req.op == Op::Eq && !req.not && pat.fold == 0;
-                    Ok(with_bytes(req.op, req.not, pat, boxed(fast.then_some(pat))))
-                }
-                None => with_type!(t, T => prepare::<T>(req).map(|q| with_pred(&q, boxed(None)))),
+    let any = req.op == Op::Any;
+    // Each type's layout and test; for "All", the types the value parses as.
+    let mut types = Vec::new();
+    let mut layouts = Vec::new();
+    let mut tests = Vec::new();
+    let candidates = if req.ty == ValueType::All {
+        &ALL_TYPES[..]
+    } else {
+        std::slice::from_ref(&req.ty)
+    };
+    for &t in candidates {
+        let test = match &pat {
+            Some(pat) => {
+                let lay = Layout::new(t, pat.bytes.len(), req.aligned);
+                // memmem compares exact bytes, so case-insensitive text tests every
+                // position.
+                let fast = req.op == Op::Eq && !req.not && pat.fold == 0;
+                let find = fast.then_some(pat);
+                Ok((
+                    lay,
+                    with_bytes(req.op, req.not, pat, Boxed { lay, any, find }),
+                ))
             }
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(fail)?;
+            None => {
+                let lay = Layout::new(t, t.size(), req.aligned);
+                let boxed = Boxed {
+                    lay,
+                    any,
+                    find: None,
+                };
+                with_type!(t, T => prepare::<T>(req).map(|q| (lay, with_pred(&q, boxed))))
+            }
+        };
+        match test {
+            Ok((lay, test)) => {
+                types.push(t);
+                layouts.push(lay);
+                tests.push(test);
+            }
+            Err(_) if req.ty == ValueType::All => {}
+            Err(e) => return Err(fail(e)),
+        }
+    }
+    if types.is_empty() {
+        return Err(fail("the value fits none of the types".into()));
+    }
+    let range = req.range().map_err(fail)?;
+    let max_size = layouts.iter().map(|l| l.size).max().unwrap_or(1);
+    let chunks = chunks(&regions, &req.regions, max_size, range);
+    let rule = req.address_rule().map_err(fail)?;
     let segments = first_pass(ctx, &chunks, &tests)?;
     let parts = types
         .iter()
@@ -439,7 +526,7 @@ pub fn first_scan_set(ctx: &Ctx, req: &Request) -> Result<ScanSet, ScanError> {
                     keep_addresses(seg, lay, m, r);
                 }
             }
-            Results::new(t, lay.size, req.aligned, 1, segs)
+            Results::new(t, lay, segs)
         })
         .collect();
     Ok(ScanSet {
@@ -461,7 +548,7 @@ pub fn rescan_set(
     base: Option<&ScanSet>,
 ) -> Result<(), ScanError> {
     let base = base.filter(|_| req.op.relative());
-    ctx.progress.start(
+    ctx.progress.set_total(
         set.parts
             .iter()
             .flat_map(|p| &p.segments)
@@ -527,13 +614,7 @@ fn rescan_part(
     } else {
         with_type!(req.ty, T => prepare::<T>(req).map(|q| with_pred(&q, again)))
     };
-    *results = Results::new(
-        results.ty,
-        results.size,
-        results.aligned,
-        results.scans + 1,
-        segs,
-    );
+    *results = Results::new(results.ty, results.layout(), segs);
     prepared
 }
 

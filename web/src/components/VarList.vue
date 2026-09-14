@@ -1,15 +1,18 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import Button from 'openvue/button'
 import InputText from 'openvue/inputtext'
 import Select from 'openvue/select'
 import SelectButton from 'openvue/selectbutton'
 import type { VarItem } from '../api'
+import { pointerExpr } from '../format'
+import { useDaemonStore } from '../stores/daemon'
 import { useWatchStore } from '../stores/watch'
 
 // Named bases ($hub) that address list entries start from: change one, and every entry
 // that uses it follows.
 const w = useWatchStore()
+const daemon = useDaemonStore()
 const name = ref('')
 const base = ref('')
 const offsets = ref('')
@@ -18,15 +21,16 @@ const open = ref(false)
 const kind = ref<'location' | 'catch'>('location')
 const code = ref('')
 const register = ref('rax')
-const KINDS = [
-  { value: 'location', label: 'Address' },
-  { value: 'catch', label: 'Catch a register' },
-]
+// Catcher definitions always show and stay editable; creating one needs the feature.
+const KINDS = computed(() => [
+  { value: 'location', label: 'Address', disabled: false },
+  { value: 'catch', label: 'Catch a register', disabled: !daemon.has('catchers') },
+])
 const REGISTERS = ['rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15']
 
 const expr = (v: VarItem) => {
   if (v.catch) return `${v.catch.register} at ${v.catch.code}`
-  return v.offsets.length ? `[${v.base}] ${v.offsets.join(' ')}` : v.base
+  return pointerExpr(v.base, v.offsets)
 }
 const where = (v: VarItem) => {
   if (v.address) return `→ ${v.address}`
@@ -78,7 +82,7 @@ function used(v: VarItem) {
           <td class="muted small">{{ used(v) }} {{ used(v) === 1 ? 'entry' : 'entries' }}</td>
           <td>
             <Button
-              v-if="v.catch && !v.catch.installed"
+              v-if="daemon.has('catchers') && v.catch && !v.catch.installed"
               label="Install"
               size="small"
               text
@@ -86,7 +90,7 @@ function used(v: VarItem) {
               @click="w.installCatch(v.name)"
             />
             <Button
-              v-if="v.catch?.installed"
+              v-if="daemon.has('catchers') && v.catch?.installed"
               label="Uninstall"
               size="small"
               text
@@ -109,7 +113,7 @@ function used(v: VarItem) {
       </tbody>
     </table>
     <form v-if="open" class="row" @submit.prevent="save">
-      <SelectButton v-model="kind" :options="KINDS" option-label="label" option-value="value" :allow-empty="false" size="small" class="kinds" />
+      <SelectButton v-model="kind" :options="KINDS" option-label="label" option-value="value" option-disabled="disabled" :allow-empty="false" size="small" class="kinds" />
       <div class="field">
         <label for="var-name">Name</label>
         <InputText

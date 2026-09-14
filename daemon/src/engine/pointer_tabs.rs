@@ -1,57 +1,87 @@
-//! Pointer scan tabs: each holds one pointer scan's paths, rescanned in place, and can be
-//! saved to and loaded from the data folder.
+//! Pointer scan tabs: each holds one pointer scan's paths, rescanned in place (saved
+//! lists: `pointer_files`).
 
-use std::collections::{BTreeSet, HashMap};
-use std::io::BufRead;
-use std::path::PathBuf;
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+use super::job::{Job, JobGuard};
+use super::tabs::{TabItem, Tabs};
 
 use super::{Engine, Error, Result, State, fmt_addr, parse_addr, read_value};
-use crate::files::{self, FileInfo};
-use crate::location::{Base, Location, Modules};
+use crate::location::Location;
 use crate::memory::Memory;
+use crate::modules::Modules;
 use crate::pointers::{self, Phase};
 use crate::scan::{Ctx, ScanError};
 use crate::value::{ValueType, parse_bytes};
 
-/// Most pointer tabs at once.
-pub const MAX_PTABS: usize = 8;
 /// Longest stability check, in seconds.
 pub const MAX_CHECK_SECS: u64 = 300;
-const EXT: &str = ".txt";
-const HEADER: &str = "# dowser pointer list";
+
+/// The `pointers` feature's state. Attach and detach keep it: paths name modules, not
+/// addresses, so they apply to the game's next run too (Cheat Engine's pointer rescan
+/// after a restart).
+pub(super) struct Pointers {
+    pub(super) tabs: Tabs<PointerTab>,
+}
+
+impl Default for Pointers {
+    fn default() -> Self {
+        Self {
+            tabs: Tabs::new("pointer"),
+        }
+    }
+}
+
+impl Pointers {
+    pub(super) fn status(&self, job: Option<Job>) -> PointersStatus {
+        PointersStatus {
+            pointer_tab: job.and_then(Job::pointer_tab),
+            pointers: self.tabs.iter().map(PointerTab::status).collect(),
+        }
+    }
+}
+
+/// Status fields of the `pointers` feature.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PointersStatus {
+    /// The pointer tab the pointer job runs in.
+    pub pointer_tab: Option<u32>,
+    /// Every pointer tab.
+    pub pointers: Vec<PointerStatus>,
+}
 
 /// One pointer tab: the last scan's (or loaded list's) paths.
 pub(super) struct PointerTab {
     id: u32,
     /// The user's label; empty shows the default.
     name: String,
-    scan: Option<PointerScan>,
+    pub(super) scan: Option<PointerScan>,
 }
 
-struct PointerScan {
+pub(super) struct PointerScan {
     /// Where the paths led at the scan or the last rescan by address.
-    address: Option<u64>,
+    pub(super) address: Option<u64>,
     /// Rescans since the scan or the load.
-    rescans: u32,
+    pub(super) rescans: u32,
     /// Shared, so the paths can be resolved without holding the engine lock.
-    paths: Arc<Vec<Location>>,
+    pub(super) paths: Arc<Vec<Location>>,
     truncated: bool,
     stopped: bool,
     entries: u64,
     error: Option<String>,
     duration_ms: u64,
     /// The saved list these paths were loaded from or last saved to.
-    file: Option<String>,
+    pub(super) file: Option<String>,
 }
 
 impl PointerScan {
-    fn new(address: Option<u64>) -> Self {
+    pub(super) fn new(address: Option<u64>) -> Self {
         Self {
             address,
             rescans: 0,
@@ -117,8 +147,57 @@ pub struct Targets {
     pub targets: Vec<Target>,
 }
 
-impl PointerTab {
-    pub(super) fn new(id: u32) -> Self {
+/// What a pointer rescan keeps: the paths that lead to an address (checked again every
+/// second for `seconds` when given), or to a value.
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "give either the address the paths should lead to (and seconds to keep checking), or a numeric type and value"
+)]
+pub enum RescanBy {
+    Address(ByAddress),
+    Value(ByValue),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ByAddress {
+    pub address: String,
+    pub seconds: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ByValue {
+    #[serde(rename = "type")]
+    pub ty: ValueType,
+    pub value: String,
+}
+
+/// What a pointer scan's thread needs.
+struct ScanJob {
+    tab: u32,
+    mem: Arc<dyn Memory>,
+    mods: Arc<Modules>,
+    target: u64,
+    o: pointers::Options,
+}
+
+/// What a pointer rescan's thread needs.
+struct RescanJob {
+    tab: u32,
+    mem: Arc<dyn Memory>,
+    mods: Arc<Modules>,
+    paths: Arc<Vec<Location>>,
+    want: pointers::Want,
+    /// Keep checking for this long (a stability check).
+    run: Option<Duration>,
+    /// Where the paths lead after a rescan by address.
+    new_address: Option<u64>,
+}
+
+impl TabItem for PointerTab {
+    fn new(id: u32) -> Self {
         Self {
             id,
             name: String::new(),
@@ -126,6 +205,16 @@ impl PointerTab {
         }
     }
 
+    fn id(&self) -> u32 {
+        self.id
+    }
+
+    fn name_mut(&mut self) -> &mut String {
+        &mut self.name
+    }
+}
+
+impl PointerTab {
     pub(super) fn status(&self) -> PointerStatus {
         let s = self.scan.as_ref();
         PointerStatus {
@@ -144,33 +233,15 @@ impl PointerTab {
     }
 }
 
-fn pointer_busy() -> Error {
-    Error::Conflict("a pointer scan is running in this tab; stop it first".into())
-}
-
-fn attach_first() -> Error {
-    Error::BadRequest("attach to a process first".into())
-}
-
 impl State {
-    fn ptab_index(&self, id: Option<u32>) -> Result<usize> {
-        match id {
-            None => Ok(0),
-            Some(id) => self
-                .ptabs
-                .iter()
-                .position(|t| t.id == id)
-                .ok_or_else(|| Error::NotFound(format!("no pointer tab {id}"))),
-        }
-    }
-
     /// Pointer tab `id` (the first when None), unless its pointer job is running.
-    fn idle_ptab(&mut self, id: Option<u32>) -> Result<&mut PointerTab> {
-        let i = self.ptab_index(id)?;
-        if self.pointer_job.is_some_and(|(t, _)| t == self.ptabs[i].id) {
-            return Err(pointer_busy());
+    pub(super) fn idle_ptab(&mut self, id: Option<u32>) -> Result<&mut PointerTab> {
+        let job = self.job;
+        let pt = self.pointers.tabs.get_mut(id)?;
+        match job {
+            Some(j) if j.pointer_tab() == Some(pt.id) => Err(j.busy()),
+            _ => Ok(pt),
         }
-        Ok(&mut self.ptabs[i])
     }
 
     /// The attached target and pointer tab `id`, both mutable.
@@ -178,85 +249,30 @@ impl State {
         &mut self,
         id: Option<u32>,
     ) -> Result<(&mut super::Target, &mut PointerTab)> {
-        let i = self.ptab_index(id)?;
-        if self.pointer_job.is_some_and(|(t, _)| t == self.ptabs[i].id) {
-            return Err(pointer_busy());
-        }
-        let State { target, ptabs, .. } = self;
-        Ok((target.as_mut().ok_or_else(attach_first)?, &mut ptabs[i]))
+        self.idle_ptab(id)?;
+        let State {
+            target, pointers, ..
+        } = self;
+        let pt = pointers.tabs.get_mut(id)?;
+        Ok((target.as_mut().ok_or_else(super::attach_first)?, pt))
     }
-}
-
-/// Reads a saved pointer list: `#` comments (`# address 0x...`), one path per line.
-fn parse_list(r: impl BufRead, name: &str) -> Result<PointerScan> {
-    let mut ps = PointerScan::new(None);
-    let mut paths = Vec::new();
-    for (n, line) in r.lines().enumerate() {
-        let line = line.map_err(|e| Error::BadRequest(format!("reading {name:?}: {e}")))?;
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("# address ") {
-            ps.address = parse_addr(rest).ok();
-            continue;
-        }
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split_ascii_whitespace();
-        let base = parts.next().unwrap_or_default();
-        let offsets: Vec<String> = parts.map(Into::into).collect();
-        let loc = Location::parse(base, &offsets)
-            .map_err(|e| Error::BadRequest(format!("{name:?} line {}: {e}", n + 1)))?;
-        if paths.len() >= pointers::MAX_RESULTS {
-            return Err(Error::BadRequest(format!(
-                "{name:?} holds more than {} paths",
-                pointers::MAX_RESULTS
-            )));
-        }
-        paths.push(loc);
-    }
-    ps.paths = Arc::new(paths);
-    Ok(ps)
-}
-
-/// Checks an uploaded pointer list.
-pub(super) fn check_list(bytes: &[u8], name: &str) -> Result<()> {
-    parse_list(bytes, name).map(|_| ())
 }
 
 impl Engine {
     pub fn add_pointer_tab(&self) -> Result<u32> {
-        let mut st = self.lock();
-        if st.ptabs.len() >= MAX_PTABS {
-            return Err(Error::BadRequest(format!(
-                "at most {MAX_PTABS} pointer tabs"
-            )));
-        }
-        st.next_ptab += 1;
-        let id = st.next_ptab;
-        st.ptabs.push(PointerTab::new(id));
-        Ok(id)
+        self.lock().pointers.tabs.add()
     }
 
     /// Labels a pointer tab; renaming is allowed while its job runs.
     pub fn rename_pointer_tab(&self, id: u32, name: &str) -> Result<()> {
-        let name = super::short_name(name, "tab")?;
-        let mut st = self.lock();
-        let i = st.ptab_index(Some(id))?;
-        st.ptabs[i].name = name;
-        Ok(())
+        self.lock().pointers.tabs.rename(id, name)
     }
 
     /// Closes a pointer tab and frees its paths; the last tab stays.
     pub fn delete_pointer_tab(&self, id: u32) -> Result<()> {
         let mut st = self.lock();
         st.idle_ptab(Some(id))?;
-        if st.ptabs.len() == 1 {
-            return Err(Error::BadRequest(
-                "the last pointer tab cannot be closed".into(),
-            ));
-        }
-        st.ptabs.retain(|t| t.id != id);
-        Ok(())
+        st.pointers.tabs.remove(id)
     }
 
     /// Starts a pointer scan for `address` in tab `tab`, in the background; poll status.
@@ -280,32 +296,35 @@ impl Engine {
         }
         // Free the old paths before measuring memory for the map.
         pt.scan = None;
-        let id = pt.id;
-        st.pointer_job = Some((id, Phase::Map));
-        self.progress.start(0);
-        drop(st);
-
-        let budget = (self.mem_available)().map_or(u64::MAX, |a| a.saturating_sub(self.reserve));
-        let me = self.clone();
-        std::thread::Builder::new()
-            .name("pointers".into())
-            .spawn(move || me.run_pointers(id, mem, mods, target, o, budget))
-            .map_err(|e| {
-                self.lock().pointer_job = None;
-                Error::BadRequest(format!("starting the pointer scan: {e}"))
-            })?;
-        Ok(())
+        let tab = pt.id;
+        let job = ScanJob {
+            tab,
+            mem,
+            mods,
+            target,
+            o,
+        };
+        self.spawn_job(
+            st,
+            Job::Pointers {
+                tab,
+                phase: Phase::Map,
+            },
+            job,
+            Self::run_pointers,
+            |_, _| {},
+        )
     }
 
-    fn run_pointers(
-        &self,
-        tab: u32,
-        mem: Arc<dyn Memory>,
-        mods: Modules,
-        target: u64,
-        o: pointers::Options,
-        budget: u64,
-    ) {
+    fn run_pointers(&self, job: ScanJob, guard: JobGuard<'_>) {
+        let ScanJob {
+            tab,
+            mem,
+            mods,
+            target,
+            o,
+        } = job;
+        let budget = self.free_budget();
         let started = Instant::now();
         let ctx = Ctx {
             mem: &*mem,
@@ -313,7 +332,11 @@ impl Engine {
             progress: &self.progress,
             budget,
         };
-        let phase = |p| self.lock().pointer_job = Some((tab, p));
+        let phase = |p| {
+            if let Some(Job::Pointers { phase, .. }) = &mut self.lock().job {
+                *phase = p;
+            }
+        };
         let res = pointers::scan(&ctx, &mods, target, &o, &phase);
         let mut ps = PointerScan::new(Some(target));
         match res {
@@ -327,11 +350,10 @@ impl Engine {
             Err(e) => ps.error = Some(e.to_string()),
         }
         ps.duration_ms = started.elapsed().as_millis() as u64;
-        let mut st = self.lock();
-        st.pointer_job = None;
+        let mut st = guard.finish();
         // The tab cannot be closed while its job runs.
-        if let Ok(i) = st.ptab_index(Some(tab)) {
-            st.ptabs[i].scan = Some(ps);
+        if let Ok(pt) = st.pointers.tabs.get_mut(Some(tab)) {
+            pt.scan = Some(ps);
         }
     }
 
@@ -343,21 +365,27 @@ impl Engine {
         limit: usize,
         ty: Option<ValueType>,
     ) -> Result<PathPage> {
-        let mut st = self.lock();
-        let (t, pt) = st.target_and_ptab(tab)?;
-        let Some(p) = &pt.scan else {
-            return Ok(PathPage {
-                total: 0,
-                items: Vec::new(),
-            });
+        let (mem, mods, paths) = {
+            let mut st = self.lock();
+            let (t, pt) = st.target_and_ptab(tab)?;
+            let Some(p) = &pt.scan else {
+                return Ok(PathPage {
+                    total: 0,
+                    items: Vec::new(),
+                });
+            };
+            let paths = p.paths.clone();
+            let page = paths.iter().skip(offset as usize).take(limit);
+            let mods = t.modules(page.filter_map(|l| l.needs_module())).clone();
+            (t.mem.clone(), mods, paths)
         };
-        let page: Vec<&Location> = p.paths.iter().skip(offset as usize).take(limit).collect();
-        let mem = t.mem.clone();
-        let mods = t.modules(page.iter().filter_map(|l| l.needs_module()));
-        let items = page
-            .into_iter()
+        // Resolved without the lock: each path reads a pointer per offset.
+        let items = paths
+            .iter()
+            .skip(offset as usize)
+            .take(limit)
             .map(|l| {
-                let addr = l.resolve(&*mem, mods);
+                let addr = l.resolve(&*mem, &mods);
                 PathItem {
                     base: l.base_string(),
                     offsets: l.offset_strings(),
@@ -371,7 +399,7 @@ impl Engine {
             })
             .collect();
         Ok(PathPage {
-            total: p.paths.len() as u64,
+            total: paths.len() as u64,
             items,
         })
     }
@@ -380,43 +408,29 @@ impl Engine {
     /// attached process: run after the game restarts. With `seconds`, keeps checking the
     /// address about once a second for that long and drops every path that misses once.
     /// In the background; poll status.
-    pub fn start_pointer_rescan(
-        self: &Arc<Self>,
-        tab: Option<u32>,
-        address: Option<&str>,
-        value: Option<(ValueType, &str)>,
-        seconds: Option<u64>,
-    ) -> Result<()> {
-        let (want, new_address) = match (address, value) {
-            (Some(a), None) => {
-                let a = parse_addr(a)?;
-                (pointers::Want::Address(a), Some(a))
+    pub fn start_pointer_rescan(self: &Arc<Self>, tab: Option<u32>, by: RescanBy) -> Result<()> {
+        let (want, new_address, run) = match by {
+            RescanBy::Address(ByAddress { address, seconds }) => {
+                let a = parse_addr(&address)?;
+                let run = match seconds {
+                    None => None,
+                    Some(s @ 1..=MAX_CHECK_SECS) => Some(Duration::from_secs(s)),
+                    Some(_) => {
+                        return Err(Error::BadRequest(format!(
+                            "keep checking for 1 to {MAX_CHECK_SECS} seconds"
+                        )));
+                    }
+                };
+                (pointers::Want::Address(a), Some(a), run)
             }
-            (None, Some((ty, v))) if !ty.variable() => {
-                let b = parse_bytes(ty, v).map_err(Error::BadRequest)?;
-                (pointers::Want::Value(b.len(), b), None)
-            }
-            _ => {
-                return Err(Error::BadRequest(
-                    "give either the address the paths should lead to, or a numeric type and value"
-                        .into(),
-                ));
-            }
-        };
-        let run = match (seconds, &want) {
-            (None, _) => None,
-            (Some(s @ 1..=MAX_CHECK_SECS), pointers::Want::Address(_)) => {
-                Some(Duration::from_secs(s))
-            }
-            (Some(_), pointers::Want::Address(_)) => {
-                return Err(Error::BadRequest(format!(
-                    "keep checking for 1 to {MAX_CHECK_SECS} seconds"
-                )));
-            }
-            (Some(_), pointers::Want::Value(..)) => {
-                return Err(Error::BadRequest(
-                    "keep checking needs the address the paths lead to".into(),
-                ));
+            RescanBy::Value(ByValue { ty, value }) => {
+                if ty.variable() {
+                    return Err(Error::BadRequest(
+                        "rescan by value needs a numeric type".into(),
+                    ));
+                }
+                let b = parse_bytes(ty, &value).map_err(Error::BadRequest)?;
+                (pointers::Want::Value(b.len(), b), None, None)
             }
         };
         let mut st = self.lock();
@@ -435,68 +449,82 @@ impl Engine {
         let mods = t
             .modules(p.paths.iter().filter_map(|l| l.needs_module()))
             .clone();
-        // Shared, not taken: status keeps counting the paths while the rescan runs.
-        let paths = p.paths.clone();
-        let id = pt.id;
-        st.pointer_job = Some((id, Phase::Rescan));
-        self.progress.start(0);
-        drop(st);
+        let job = RescanJob {
+            tab: pt.id,
+            mem,
+            mods,
+            // Shared, not taken: status keeps counting the paths while the rescan runs.
+            paths: p.paths.clone(),
+            want,
+            run,
+            new_address,
+        };
+        self.spawn_job(
+            st,
+            Job::Pointers {
+                tab: job.tab,
+                phase: Phase::Rescan,
+            },
+            job,
+            Self::run_pointer_rescan,
+            |_, _| {},
+        )
+    }
 
-        let me = self.clone();
-        std::thread::Builder::new()
-            .name("pointers".into())
-            .spawn(move || {
-                let started = Instant::now();
-                let ctx = Ctx {
-                    mem: &*mem,
-                    pool: &me.pool,
-                    progress: &me.progress,
-                    budget: u64::MAX,
-                };
-                let (keep, stopped) = match (run, &want) {
-                    (Some(run), pointers::Want::Address(a)) => {
-                        let keep = pointers::check_stable(&ctx, &mods, &paths, *a, run);
-                        (Some(keep), me.progress.cancel.load(Relaxed))
-                    }
-                    _ => (pointers::rescan(&ctx, &mods, &paths, &want), false),
-                };
-                let mut st = me.lock();
-                st.pointer_job = None;
-                let Ok(i) = st.ptab_index(Some(id)) else {
-                    return;
-                };
-                let p = st.ptabs[i]
-                    .scan
-                    .as_mut()
-                    .expect("kept while the rescan runs");
-                p.duration_ms = started.elapsed().as_millis() as u64;
-                p.stopped = stopped;
-                p.truncated = false;
-                match keep {
-                    Some(keep) => {
-                        // Drop the tab's copy first so the filter below does not clone the list.
-                        p.paths = Arc::default();
-                        p.paths = Arc::new(
-                            Arc::unwrap_or_clone(paths)
-                                .into_iter()
-                                .zip(keep)
-                                .filter_map(|(l, k)| k.then_some(l))
-                                .collect(),
-                        );
-                        p.rescans += 1;
-                        p.error = None;
-                        if new_address.is_some() {
-                            p.address = new_address;
-                        }
-                    }
-                    None => {
-                        p.paths = paths;
-                        p.error = Some("the rescan was stopped; the paths are unchanged".into());
-                    }
+    fn run_pointer_rescan(&self, job: RescanJob, guard: JobGuard<'_>) {
+        let RescanJob {
+            tab,
+            mem,
+            mods,
+            paths,
+            want,
+            run,
+            new_address,
+        } = job;
+        let started = Instant::now();
+        let ctx = Ctx {
+            mem: &*mem,
+            pool: &self.pool,
+            progress: &self.progress,
+            budget: u64::MAX,
+        };
+        let (keep, stopped) = match (run, &want) {
+            (Some(run), pointers::Want::Address(a)) => {
+                let keep = pointers::check_stable(&ctx, &mods, &paths, *a, run);
+                (Some(keep), self.progress.cancelled())
+            }
+            _ => (pointers::rescan(&ctx, &mods, &paths, &want), false),
+        };
+        let mut st = guard.finish();
+        let Ok(pt) = st.pointers.tabs.get_mut(Some(tab)) else {
+            return;
+        };
+        let p = pt.scan.as_mut().expect("kept while the rescan runs");
+        p.duration_ms = started.elapsed().as_millis() as u64;
+        p.stopped = stopped;
+        p.truncated = false;
+        match keep {
+            Some(keep) => {
+                // Drop the tab's copy first so the filter below does not clone the list.
+                p.paths = Arc::default();
+                p.paths = Arc::new(
+                    Arc::unwrap_or_clone(paths)
+                        .into_iter()
+                        .zip(keep)
+                        .filter_map(|(l, k)| k.then_some(l))
+                        .collect(),
+                );
+                p.rescans += 1;
+                p.error = None;
+                if new_address.is_some() {
+                    p.address = new_address;
                 }
-            })
-            .map_err(|e| Error::BadRequest(format!("starting the rescan: {e}")))?;
-        Ok(())
+            }
+            None => {
+                p.paths = paths;
+                p.error = Some("the rescan was stopped; the paths are unchanged".into());
+            }
+        }
     }
 
     /// Where tab `tab`'s paths lead now: the `limit` addresses most paths resolve to.
@@ -552,125 +580,5 @@ impl Engine {
     pub fn clear_pointers(&self, tab: Option<u32>) -> Result<()> {
         self.lock().idle_ptab(tab)?.scan = None;
         Ok(())
-    }
-
-    /// The attached game's folder for saved pointer lists.
-    fn pointer_dir(&self, st: &State) -> Result<PathBuf> {
-        self.game_dir(st, "pointers")
-    }
-
-    /// `<data>/<game>/<kind>` for the attached game.
-    pub(super) fn game_dir(&self, st: &State, kind: &str) -> Result<PathBuf> {
-        let data = self.data.get().ok_or_else(|| {
-            Error::BadRequest(
-                "saving needs a data folder; dowserd was started without --data".into(),
-            )
-        })?;
-        let t = st.target.as_ref().ok_or_else(attach_first)?;
-        Ok(data.join(files::game_folder(&t.name)).join(kind))
-    }
-
-    /// Saved pointer lists of the attached game.
-    pub fn pointer_files(&self) -> Result<Vec<FileInfo>> {
-        let dir = self.pointer_dir(&self.lock())?;
-        files::list(&dir, EXT).map_err(|e| Error::BadRequest(format!("listing saved lists: {e}")))
-    }
-
-    /// Saves tab `tab`'s paths as `name` for the attached game, replacing a list of that
-    /// name. Text, one path per line: `Module.dll+0x1a2b 0x18 0x20`.
-    pub fn save_pointers(&self, tab: Option<u32>, name: &str) -> Result<()> {
-        let name = files::check_name(name).map_err(Error::BadRequest)?;
-        let mut st = self.lock();
-        let dir = self.pointer_dir(&st)?;
-        let pt = st.idle_ptab(tab)?;
-        let p = pt
-            .scan
-            .as_mut()
-            .filter(|p| !p.paths.is_empty())
-            .ok_or_else(|| Error::BadRequest("no pointer paths to save".into()))?;
-        let address = p.address;
-        files::write_private(&dir.join(format!("{name}{EXT}")), |w| {
-            writeln!(w, "{HEADER}")?;
-            if let Some(a) = address {
-                writeln!(w, "# address 0x{a:x}")?;
-            }
-            for l in p.paths.iter() {
-                write!(w, "{}", l.base_string())?;
-                for o in l.offset_strings() {
-                    write!(w, " {o}")?;
-                }
-                writeln!(w)?;
-            }
-            Ok(())
-        })
-        .map_err(|e| Error::BadRequest(format!("saving {name:?}: {e}")))?;
-        p.file = Some(name.into());
-        Ok(())
-    }
-
-    /// Replaces tab `tab`'s paths with the saved list `name` of the attached game.
-    pub fn load_pointers(&self, tab: Option<u32>, name: &str) -> Result<()> {
-        let name = files::check_name(name).map_err(Error::BadRequest)?;
-        let path = {
-            let mut st = self.lock();
-            st.idle_ptab(tab)?;
-            self.pointer_dir(&st)?.join(format!("{name}{EXT}"))
-        };
-        let f = std::fs::File::open(&path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => Error::NotFound(format!("no saved list {name:?}")),
-            _ => Error::BadRequest(format!("opening {name:?}: {e}")),
-        })?;
-        let mut ps = parse_list(std::io::BufReader::new(f), name)?;
-        ps.file = Some(name.into());
-        // The tab may have started a job while the file was read.
-        self.lock().idle_ptab(tab)?.scan = Some(ps);
-        Ok(())
-    }
-
-    /// Keeps tab `tab`'s paths that are also in the saved list `name` (same base and
-    /// offsets): paths found in two game sessions. Returns how many are kept.
-    pub fn compare_pointers(&self, tab: Option<u32>, name: &str) -> Result<u64> {
-        let name = files::check_name(name).map_err(Error::BadRequest)?;
-        let path = {
-            let mut st = self.lock();
-            st.idle_ptab(tab)?;
-            self.pointer_dir(&st)?.join(format!("{name}{EXT}"))
-        };
-        let f = std::fs::File::open(&path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => Error::NotFound(format!("no saved list {name:?}")),
-            _ => Error::BadRequest(format!("opening {name:?}: {e}")),
-        })?;
-        // Module names match case-insensitively, as when resolving.
-        let key = |l: &Location| {
-            let mut l = l.clone();
-            if let Base::Module { name, .. } = &mut l.base {
-                name.make_ascii_lowercase();
-            }
-            l
-        };
-        let other: BTreeSet<Location> = parse_list(std::io::BufReader::new(f), name)?
-            .paths
-            .iter()
-            .map(key)
-            .collect();
-        let mut st = self.lock();
-        let p = st
-            .idle_ptab(tab)?
-            .scan
-            .as_mut()
-            .filter(|p| !p.paths.is_empty())
-            .ok_or_else(|| Error::BadRequest("no pointer paths to compare".into()))?;
-        Arc::make_mut(&mut p.paths).retain(|l| other.contains(&key(l)));
-        p.rescans += 1;
-        Ok(p.paths.len() as u64)
-    }
-
-    pub fn delete_pointer_file(&self, name: &str) -> Result<()> {
-        let name = files::check_name(name).map_err(Error::BadRequest)?;
-        let path = self.pointer_dir(&self.lock())?.join(format!("{name}{EXT}"));
-        std::fs::remove_file(&path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => Error::NotFound(format!("no saved list {name:?}")),
-            _ => Error::BadRequest(format!("deleting {name:?}: {e}")),
-        })
     }
 }

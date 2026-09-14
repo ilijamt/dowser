@@ -5,7 +5,7 @@ use iced_x86::{
     Register,
 };
 
-use crate::trace::Regs;
+use crate::regs::Regs;
 
 /// Longest x86 instruction.
 pub const MAX_LEN: usize = 15;

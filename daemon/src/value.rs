@@ -271,32 +271,41 @@ pub trait Num: Copy + PartialOrd + Send + Sync + 'static {
 /// Parses decimal or `0x` hex with an optional sign.
 fn parse_int(s: &str) -> Result<i128, String> {
     let t = s.trim();
-    let (neg, digits) = match t.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, t.strip_prefix('+').unwrap_or(t)),
-    };
-    let parsed = match digits
-        .strip_prefix("0x")
-        .or_else(|| digits.strip_prefix("0X"))
-    {
-        Some(hex) => i128::from_str_radix(hex, 16),
-        None => digits.parse::<i128>(),
+    let (neg, digits) = split_sign(t);
+    let hex = strip_0x(digits);
+    // from_str_radix and parse accept a sign of their own: "--5", "0x-10".
+    let parsed = if hex.starts_with(['+', '-']) {
+        Err(())
+    } else if hex.len() < digits.len() {
+        i128::from_str_radix(hex, 16).map_err(drop)
+    } else {
+        digits.parse::<i128>().map_err(drop)
     };
     let v = parsed.map_err(|_| format!("{t:?} is not an integer"))?;
     Ok(if neg { -v } else { v })
 }
 
+/// The `Num` items that only move bytes and format, the same for every type.
+macro_rules! num_bytes {
+    ($t:ty) => {
+        const SIZE: usize = std::mem::size_of::<$t>();
+        #[inline(always)]
+        fn load(b: &[u8]) -> Self {
+            <$t>::from_le_bytes(b[..Self::SIZE].try_into().unwrap())
+        }
+        fn store(self, out: &mut [u8]) {
+            out[..Self::SIZE].copy_from_slice(&self.to_le_bytes());
+        }
+        fn format(self) -> String {
+            self.to_string()
+        }
+    };
+}
+
 macro_rules! int_num {
     ($($t:ty),*) => {$(
         impl Num for $t {
-            const SIZE: usize = std::mem::size_of::<$t>();
-            #[inline(always)]
-            fn load(b: &[u8]) -> Self {
-                <$t>::from_le_bytes(b[..Self::SIZE].try_into().unwrap())
-            }
-            fn store(self, out: &mut [u8]) {
-                out[..Self::SIZE].copy_from_slice(&self.to_le_bytes());
-            }
+            num_bytes!($t);
             #[inline(always)]
             fn same(self, o: Self) -> bool { self == o }
             #[inline(always)]
@@ -309,7 +318,6 @@ macro_rules! int_num {
                 })?;
                 Ok((v, 0))
             }
-            fn format(self) -> String { self.to_string() }
         }
     )*};
 }
@@ -330,14 +338,7 @@ fn decimals(s: &str) -> i32 {
 macro_rules! float_num {
     ($($t:ty),*) => {$(
         impl Num for $t {
-            const SIZE: usize = std::mem::size_of::<$t>();
-            #[inline(always)]
-            fn load(b: &[u8]) -> Self {
-                <$t>::from_le_bytes(b[..Self::SIZE].try_into().unwrap())
-            }
-            fn store(self, out: &mut [u8]) {
-                out[..Self::SIZE].copy_from_slice(&self.to_le_bytes());
-            }
+            num_bytes!($t);
             #[inline(always)]
             fn same(self, o: Self) -> bool { self.to_bits() == o.to_bits() }
             #[inline(always)]
@@ -363,20 +364,59 @@ macro_rules! float_num {
                 let tol = 0.5 * (10.0 as $t).powi(-decimals(t));
                 Ok((v, tol))
             }
-            fn format(self) -> String { self.to_string() }
         }
     )*};
 }
 float_num!(f32, f64);
 
+/// `s` without a leading `0x` or `0X`.
+pub fn strip_0x(s: &str) -> &str {
+    s.strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s)
+}
+
+/// Whether `s` starts with `0x` or `0X`.
+pub fn has_0x(s: &str) -> bool {
+    strip_0x(s).len() < s.len()
+}
+
+/// An optional leading `-` or `+`: whether it was `-`, and the rest.
+pub fn split_sign(s: &str) -> (bool, &str) {
+    match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    }
+}
+
 /// A hex number with an optional `0x` prefix.
 pub fn parse_hex(s: &str) -> Result<u64, String> {
     let t = s.trim();
-    let hex = t
-        .strip_prefix("0x")
-        .or_else(|| t.strip_prefix("0X"))
-        .unwrap_or(t);
-    u64::from_str_radix(hex, 16).map_err(|_| format!("{t:?} is not a hex address"))
+    u64::from_str_radix(strip_0x(t), 16).map_err(|_| format!("{t:?} is not a hex address"))
+}
+
+/// An address as the API takes it: hex with a required `0x`, so a decimal number is
+/// never misread.
+pub fn parse_addr(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    let bad = || format!("{t:?} is not a hex address like 0x7f12ab");
+    if !has_0x(t) {
+        return Err(bad());
+    }
+    parse_hex(t).map_err(|_| bad())
+}
+
+pub fn fmt_addr(a: u64) -> String {
+    format!("0x{a:x}")
+}
+
+/// A signed offset: `0x10`, `-0x8`.
+pub fn fmt_offset(o: i64) -> String {
+    if o < 0 {
+        format!("-0x{:x}", o.unsigned_abs())
+    } else {
+        format!("0x{o:x}")
+    }
 }
 
 /// Parses `s` as `ty` and returns the bytes to write (little-endian for numbers).
@@ -431,6 +471,9 @@ mod tests {
         assert!(u32::parse("-1").unwrap_err().contains("out of range"));
         assert!(i32::parse("1.5").unwrap_err().contains("not an integer"));
         assert_eq!(u64::parse("0xffffffffffffffff"), Ok((u64::MAX, 0)));
+        assert!(i32::parse("--5").unwrap_err().contains("not an integer"));
+        assert!(i32::parse("0x-10").unwrap_err().contains("not an integer"));
+        assert!(i32::parse("+-5").unwrap_err().contains("not an integer"));
     }
 
     #[test]
