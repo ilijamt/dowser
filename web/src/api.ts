@@ -4,11 +4,6 @@ export type ValueType =
   | 'int8' | 'uint8' | 'int16' | 'uint16' | 'int32' | 'uint32' | 'int64' | 'uint64' | 'float32' | 'float64'
   | 'bytes' | 'utf8' | 'utf16' | 'all'
 
-export const VALUE_TYPES: ValueType[] = [
-  'int8', 'uint8', 'int16', 'uint16', 'int32', 'uint32', 'int64', 'uint64', 'float32', 'float64',
-  'bytes', 'utf8', 'utf16',
-]
-
 export type Op =
   | 'eq' | 'ne' | 'gt' | 'lt' | 'range' | 'any'
   | 'changed' | 'unchanged' | 'increased' | 'decreased' | 'increased_by' | 'decreased_by'
@@ -18,6 +13,9 @@ export interface ProcessInfo {
   name: string
   alive?: boolean
 }
+
+/** Optional daemon features, as `GET /api/status` lists the enabled ones. */
+export type Feature = 'memory' | 'pointers' | 'files' | 'trace' | 'catchers'
 
 export interface Status {
   process: ProcessInfo | null
@@ -34,16 +32,17 @@ export interface Status {
   canUndo: boolean
   canCompareFirst: boolean
   saved: string[]
-  error: string
+  error: string | null
   durationMs: number
   /** The running job, if any; one runs at a time. */
   job: 'scan' | 'pointers' | 'trace' | null
   /** A running pointer scan's step: reading memory into the map, or walking paths. */
   phase: 'map' | 'paths' | 'rescan' | null
-  /** The pointer tab the pointer job runs in. */
-  pointerTab: number | null
-  /** Every pointer tab. */
-  pointers: PointerStatus[]
+  /** The pointer tab the pointer job runs in; absent without the pointers feature. */
+  pointerTab?: number | null
+  /** Every pointer tab; absent without the pointers feature. */
+  pointers?: PointerStatus[]
+  features: Feature[]
 }
 
 export interface PointerStatus {
@@ -137,6 +136,15 @@ export interface WatchItem {
   group: string
   frozen: boolean
   value: string | null
+}
+
+export interface NewWatch {
+  base: string
+  offsets?: string[]
+  type: ValueType
+  label: string
+  length?: number
+  group?: string
 }
 
 export interface WatchPatch {
@@ -244,6 +252,9 @@ export class ApiError extends Error {
   }
 }
 
+/** The message to show for a failed call. */
+export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
 let base = ''
 let password = ''
 let onUnauthorized: (() => void) | null = null
@@ -314,6 +325,13 @@ async function downloadSaved(kind: SavedKind, name: string) {
 // Per-search routes take the tab; without one the daemon uses the first tab.
 const t = (tab?: number, sep = '?') => (tab === undefined ? '' : `${sep}tab=${tab}`)
 
+// Search tabs and pointer tabs share their routes' shape.
+const tabRoutes = (base: string) => ({
+  add: () => request<{ id: number }>('POST', base),
+  close: (id: number) => request<void>('DELETE', `${base}/${id}`),
+  rename: (id: number, name: string) => request<void>('PATCH', `${base}/${id}`, { name }),
+})
+
 export const api = {
   status: (tab?: number) => request<Status>('GET', `/api/status${t(tab)}`),
   processes: () => request<Proc[]>('GET', '/api/processes'),
@@ -323,9 +341,7 @@ export const api = {
   stop: () => request<void>('POST', '/api/stop'),
   reset: (tab?: number) => request<void>('POST', `/api/reset${t(tab)}`),
   undo: (tab?: number) => request<void>('POST', `/api/undo${t(tab)}`),
-  addTab: () => request<{ id: number }>('POST', '/api/tabs'),
-  closeTab: (id: number) => request<void>('DELETE', `/api/tabs/${id}`),
-  renameTab: (id: number, name: string) => request<void>('PATCH', `/api/tabs/${id}`, { name }),
+  tabs: tabRoutes('/api/tabs'),
   detach: () => request<void>('POST', '/api/detach'),
   pause: (paused: boolean) => request<void>('POST', '/api/pause', { paused }),
   saveScan: (tab: number | undefined, name: string) => request<void>('POST', `/api/saved${t(tab)}`, { name }),
@@ -338,8 +354,8 @@ export const api = {
   write: (address: string, type: ValueType, value: string) =>
     request<void>('POST', '/api/write', { address, type, value }),
   watch: () => request<WatchItem[]>('GET', '/api/watch'),
-  addWatch: (w: { base: string; offsets?: string[]; type: ValueType; label: string; length?: number; group?: string }) =>
-    request<WatchItem>('POST', '/api/watch', w),
+  addWatch: (w: NewWatch) =>
+    request<{ id: number }>('POST', '/api/watch', w),
   patchWatch: (id: number, patch: WatchPatch) => request<void>('PATCH', `/api/watch/${id}`, patch),
   orderWatch: (ids: number[]) => request<void>('POST', '/api/watch/order', { ids }),
   pointerScan: (tab: number, address: string, o: PointerOptions) =>
@@ -349,24 +365,21 @@ export const api = {
       'GET',
       `/api/pointers?tab=${tab}&offset=${offset}&limit=${limit}&type=${type}`,
     ),
-  addPointerTab: () => request<{ id: number }>('POST', '/api/pointer-tabs'),
-  closePointerTab: (id: number) => request<void>('DELETE', `/api/pointer-tabs/${id}`),
-  renamePointerTab: (id: number, name: string) => request<void>('PATCH', `/api/pointer-tabs/${id}`, { name }),
-  pointerFiles: () => request<SavedFile[]>('GET', '/api/files/pointers'),
+  pointerTabs: tabRoutes('/api/pointer-tabs'),
   savePointers: (tab: number, name: string) => request<void>('POST', `/api/files/pointers?tab=${tab}`, { name }),
   loadPointers: (tab: number, name: string) => request<void>('POST', `/api/files/pointers/load?tab=${tab}`, { name }),
   pointerTargets: (tab: number, limit = 20) =>
     request<PointerTargets>('GET', `/api/pointers/targets?tab=${tab}&limit=${limit}`),
   comparePointers: (tab: number, name: string) =>
     request<{ kept: number }>('POST', `/api/pointers/compare?tab=${tab}`, { name }),
-  deletePointerFile: (name: string) => request<void>('DELETE', `/api/files/pointers/${encodeURIComponent(name)}`),
   rescanPointers: (tab: number, by: { address: string; seconds?: number } | { type: ValueType; value: string }) =>
     request<void>('POST', `/api/pointers/rescan?tab=${tab}`, by),
   clearPointers: (tab: number) => request<void>('DELETE', `/api/pointers?tab=${tab}`),
-  watchFiles: () => request<SavedFile[]>('GET', '/api/files/watch'),
   saveWatch: (name: string) => request<void>('POST', '/api/files/watch', { name }),
   loadWatch: (name: string) => request<{ loaded: number }>('POST', '/api/files/watch/load', { name }),
-  deleteWatchFile: (name: string) => request<void>('DELETE', `/api/files/watch/${encodeURIComponent(name)}`),
+  files: (kind: SavedKind) => request<SavedFile[]>('GET', `/api/files/${kind}`),
+  deleteFile: (kind: SavedKind, name: string) =>
+    request<void>('DELETE', `/api/files/${kind}/${encodeURIComponent(name)}`),
   downloadSaved,
   uploadSaved: (kind: SavedKind, name: string, file: Blob) =>
     send('PUT', `/api/files/${kind}/${encodeURIComponent(name)}/content`, file, 'application/octet-stream'),

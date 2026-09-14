@@ -47,8 +47,8 @@ pub struct Results {
     pub ty: ValueType,
     /// Bytes per value: the type's size, or the pattern length for byte arrays and strings.
     pub size: usize,
-    pub aligned: bool,
-    pub scans: u32,
+    /// Bytes between candidate positions: the type size when aligned, else 1.
+    step: usize,
     pub(super) segments: Vec<Segment>,
     /// Cumulative match count at the end of each segment.
     pub(super) prefix: Vec<u64>,
@@ -57,9 +57,7 @@ pub struct Results {
 impl Results {
     pub(super) fn new(
         ty: ValueType,
-        size: usize,
-        aligned: bool,
-        scans: u32,
+        Layout { size, step }: Layout,
         segments: Vec<Segment>,
     ) -> Self {
         let segments: Vec<_> = segments.into_iter().filter(|s| s.count() > 0).collect();
@@ -74,8 +72,7 @@ impl Results {
         Self {
             ty,
             size,
-            aligned,
-            scans,
+            step,
             segments,
             prefix,
         }
@@ -86,7 +83,7 @@ impl Results {
     }
 
     pub(super) fn clear(&mut self) {
-        *self = Self::new(self.ty, self.size, self.aligned, self.scans, Vec::new());
+        *self = Self::new(self.ty, self.layout(), Vec::new());
     }
 
     /// Bytes held by the results.
@@ -126,7 +123,10 @@ impl Results {
     }
 
     pub(super) fn layout(&self) -> Layout {
-        Layout::new(self.ty, self.size, self.aligned)
+        Layout {
+            size: self.size,
+            step: self.step,
+        }
     }
 
     /// Up to `limit` matches from `offset`: address and value bytes from the last scan.
@@ -148,25 +148,16 @@ impl Results {
                 Segment::Dense {
                     base, bytes, bits, ..
                 } => {
-                    for (w, &word) in bits.iter().enumerate() {
-                        let ones = word.count_ones() as u64;
-                        if skip >= ones {
-                            skip -= ones;
-                            continue;
-                        }
-                        let mut m = word;
-                        for _ in 0..skip {
-                            m &= m - 1;
-                        }
-                        skip = 0;
-                        while m != 0 && out.len() < limit {
-                            let off = (w * 64 + m.trailing_zeros() as usize) * step;
-                            out.push((base + off as u64, bytes[off..off + size].to_vec()));
-                            m &= m - 1;
-                        }
-                        if out.len() == limit {
-                            break;
-                        }
+                    // Whole words before the offset are skipped by their counts.
+                    let mut w = 0;
+                    while w < bits.len() && skip >= bits[w].count_ones() as u64 {
+                        skip -= bits[w].count_ones() as u64;
+                        w += 1;
+                    }
+                    let want = limit - out.len();
+                    for p in set_positions(&bits[w..]).skip(skip as usize).take(want) {
+                        let off = (w * 64 + p) * step;
+                        out.push((base + off as u64, bytes[off..off + size].to_vec()));
                     }
                 }
             }
@@ -185,17 +176,6 @@ pub struct ScanSet {
     pub aligned: bool,
     pub scans: u32,
     pub parts: Vec<Results>,
-}
-
-impl From<Results> for ScanSet {
-    fn from(r: Results) -> Self {
-        Self {
-            ty: r.ty,
-            aligned: r.aligned,
-            scans: r.scans,
-            parts: vec![r],
-        }
-    }
 }
 
 impl ScanSet {
@@ -246,16 +226,25 @@ pub(super) fn to_sparse(
 ) -> Segment {
     let mut addrs = Vec::with_capacity(count as usize);
     let mut vals = Vec::with_capacity(count as usize * size);
-    for (w, &word) in bits.iter().enumerate() {
-        let mut m = word;
-        while m != 0 {
-            let off = (w * 64 + m.trailing_zeros() as usize) * step;
-            addrs.push(base + off as u64);
-            vals.extend_from_slice(&bytes[off..off + size]);
-            m &= m - 1;
-        }
+    for off in set_positions(bits).map(|p| p * step) {
+        addrs.push(base + off as u64);
+        vals.extend_from_slice(&bytes[off..off + size]);
     }
     Segment::Sparse { addrs, vals }
+}
+
+/// Positions of the set bits, ascending. The scan loops in `kernel` walk bits inline.
+pub(super) fn set_positions(bits: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    bits.iter().enumerate().flat_map(|(w, &word)| {
+        let mut m = word;
+        std::iter::from_fn(move || {
+            (m != 0).then(|| {
+                let p = w * 64 + m.trailing_zeros() as usize;
+                m &= m - 1;
+                p
+            })
+        })
+    })
 }
 
 /// Drops the matches whose address is not `r` modulo `m`. Later scans only narrow the

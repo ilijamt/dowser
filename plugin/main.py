@@ -1,4 +1,5 @@
 import asyncio
+import ipaddress
 import json
 import os
 import secrets
@@ -16,6 +17,7 @@ DEFAULTS = {
     "require_password": True,
     "all_users": False,
     "workers": None,
+    "debugger": True,
 }
 # Decky's bundled Python sets these; they break the daemon and anything it spawns.
 SCRUB_ENV = ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONPATH", "PYTHONHOME")
@@ -58,6 +60,66 @@ def cpu_count() -> int:
     return os.cpu_count() or 1
 
 
+def _bool(v):
+    if not isinstance(v, bool):
+        raise ValueError("must be true or false")
+    return v
+
+
+def _port(v):
+    if isinstance(v, bool) or not isinstance(v, int) or not 1024 <= v <= 65535:
+        raise ValueError("port must be 1024-65535")
+    return v
+
+
+def _listen(v):
+    if v not in ("all", "localhost") and v not in lan_ips():
+        raise ValueError("unknown listen address")
+    return v
+
+
+def _password(v):
+    if not isinstance(v, str) or len(v) < 12:
+        raise ValueError("password must be at least 12 characters")
+    if any(c.isspace() for c in v):
+        raise ValueError("password must not contain whitespace")
+    return v
+
+
+def _workers(v):
+    if v is not None and (isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= cpu_count()):
+        raise ValueError(f"workers must be 1-{cpu_count()}")
+    return v
+
+
+def _listen_saved(v):
+    # At boot the network may not be up yet, so a saved LAN IP is kept if it is an
+    # address at all; a wrong one only fails to bind, it never widens what listens.
+    if v in ("all", "localhost"):
+        return v
+    try:
+        ipaddress.IPv4Address(v)
+    except (ValueError, TypeError):
+        raise ValueError("unknown listen address")
+    return v
+
+
+# A saved value that fails its check falls back to this, not to DEFAULTS, where
+# DEFAULTS would expose more than the user chose.
+LOAD_FALLBACK = {"listen": "localhost"}
+
+VALIDATORS = {
+    "enabled": _bool,
+    "port": _port,
+    "listen": _listen,
+    "password": _password,
+    "require_password": _bool,
+    "all_users": _bool,
+    "workers": _workers,
+    "debugger": _bool,
+}
+
+
 class Plugin:
     proc = None
     settings = None
@@ -70,9 +132,20 @@ class Plugin:
         s = dict(DEFAULTS)
         try:
             with open(self._settings_path()) as f:
-                s.update(json.load(f))
+                saved = json.load(f)
         except (OSError, ValueError):
-            pass
+            saved = {}
+        if not isinstance(saved, dict):
+            saved = {}
+        # A hand-edited value must not reach argv.
+        for k, check in VALIDATORS.items():
+            if k in saved:
+                if k == "listen":
+                    check = _listen_saved
+                try:
+                    s[k] = check(saved[k])
+                except ValueError:
+                    s[k] = LOAD_FALLBACK.get(k, DEFAULTS[k])
         if not s.get("password"):
             s["password"] = secrets.token_urlsafe(12)
         self.settings = s
@@ -106,6 +179,8 @@ class Plugin:
             argv += ["--workers", str(s["workers"])]
         if not s["require_password"]:
             argv.append("--no-auth")
+        if not s["debugger"]:
+            argv += ["--disable", "trace,catchers"]
         return argv
 
     def _env(self) -> dict:
@@ -129,9 +204,48 @@ class Plugin:
         self.proc = None
         return False
 
+    def _old_daemons(self) -> list[int]:
+        exe = os.path.join(decky.DECKY_PLUGIN_DIR, "bin", "dowserd").encode()
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return []
+        pids = []
+        for d in entries:
+            if not d.isdigit():
+                continue
+            try:
+                with open(f"/proc/{d}/cmdline", "rb") as f:
+                    argv0 = f.read().split(b"\0", 1)[0]
+            except OSError:
+                continue
+            if argv0 == exe:
+                pids.append(int(d))
+        return pids
+
+    async def _reap(self) -> None:
+        """Stop a dowserd this plugin started before a reinstall: Decky replaces the
+        plugin without unloading it, and the old daemon keeps the port."""
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            pids = self._old_daemons()
+            if not pids:
+                return
+            decky.logger.warning(f"stopping old dowserd {pids}")
+            for pid in pids:
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    pass
+            for _ in range(30):
+                await asyncio.sleep(0.1)
+                if not self._old_daemons():
+                    return
+        decky.logger.error("could not stop the old dowserd")
+
     async def _start(self) -> None:
         if self._running():
             return
+        await self._reap()
         os.makedirs(decky.DECKY_PLUGIN_LOG_DIR, exist_ok=True)
         with open(os.path.join(decky.DECKY_PLUGIN_LOG_DIR, "dowserd.log"), "ab") as log:
             try:
@@ -182,8 +296,13 @@ class Plugin:
             "cpus": cpu_count(),
         }
 
+    async def _set(self, key: str, value) -> dict:
+        self.settings[key] = VALIDATORS[key](value)
+        await self._apply()
+        return await self.get_settings()
+
     async def set_enabled(self, enabled: bool) -> dict:
-        self.settings["enabled"] = bool(enabled)
+        self.settings["enabled"] = _bool(enabled)
         self._save()
         if enabled:
             await self._start()
@@ -192,50 +311,25 @@ class Plugin:
         return await self.get_settings()
 
     async def set_port(self, port: int) -> dict:
-        if isinstance(port, bool) or not isinstance(port, int) or not 1024 <= port <= 65535:
-            raise ValueError("port must be 1024-65535")
-        self.settings["port"] = port
-        await self._apply()
-        return await self.get_settings()
+        return await self._set("port", port)
 
     async def set_listen(self, listen: str) -> dict:
-        if listen not in ("all", "localhost") and listen not in lan_ips():
-            raise ValueError("unknown listen address")
-        self.settings["listen"] = listen
-        await self._apply()
-        return await self.get_settings()
+        return await self._set("listen", listen)
 
     async def set_password(self, password: str) -> dict:
-        if not isinstance(password, str) or len(password) < 12:
-            raise ValueError("password must be at least 12 characters")
-        if any(c.isspace() for c in password):
-            raise ValueError("password must not contain whitespace")
-        self.settings["password"] = password
-        await self._apply()
-        return await self.get_settings()
+        return await self._set("password", password)
 
     async def generate_password(self) -> dict:
-        self.settings["password"] = secrets.token_urlsafe(12)
-        await self._apply()
-        return await self.get_settings()
+        return await self._set("password", secrets.token_urlsafe(12))
 
     async def set_require_password(self, required: bool) -> dict:
-        self.settings["require_password"] = bool(required)
-        await self._apply()
-        return await self.get_settings()
+        return await self._set("require_password", required)
 
     async def set_all_users(self, all_users: bool) -> dict:
-        self.settings["all_users"] = bool(all_users)
-        await self._apply()
-        return await self.get_settings()
+        return await self._set("all_users", all_users)
 
     async def set_workers(self, workers) -> dict:
-        if workers is not None and (
-            isinstance(workers, bool)
-            or not isinstance(workers, int)
-            or not 1 <= workers <= cpu_count()
-        ):
-            raise ValueError(f"workers must be 1-{cpu_count()}")
-        self.settings["workers"] = workers
-        await self._apply()
-        return await self.get_settings()
+        return await self._set("workers", workers)
+
+    async def set_debugger(self, debugger: bool) -> dict:
+        return await self._set("debugger", debugger)

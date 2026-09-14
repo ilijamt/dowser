@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
-import { api, ApiError, clearCredentials, configure, setUnauthorizedHandler, type Proc } from '../api'
+import { api, ApiError, clearCredentials, errorText, configure, setUnauthorizedHandler, type Proc } from '../api'
 
 const LAST_SERVER = 'dowser:last-server'
 
@@ -35,8 +35,20 @@ export const useSessionStore = defineStore('session', () => {
   // Reports an API failure; 401 is already handled by the unauthorized handler.
   function report(e: unknown) {
     if (e instanceof ApiError && e.status === 401) return
-    error.value = e instanceof Error ? e.message : String(e)
+    error.value = errorText(e)
   }
+
+  /** Wraps an action: report its failure, then `reload` either way. */
+  const withReload =
+    (reload: () => Promise<unknown>) =>
+    async (fn: () => Promise<unknown>) => {
+      try {
+        await fn()
+      } catch (e) {
+        report(e)
+      }
+      await reload()
+    }
 
   async function connect(quiet = false) {
     busy.value = true
@@ -69,5 +81,5 @@ export const useSessionStore = defineStore('session', () => {
     }
   }
 
-  return { host, port, password, connected, processes, busy, picking, error, address, connect, disconnect, loadProcesses, report }
+  return { host, port, password, connected, processes, busy, picking, error, address, connect, disconnect, loadProcesses, report, withReload }
 })

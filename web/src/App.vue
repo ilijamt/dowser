@@ -2,33 +2,33 @@
 import { computed, watch } from 'vue'
 import Button from 'openvue/button'
 import Message from 'openvue/message'
-import Tab from 'openvue/tab'
-import TabList from 'openvue/tablist'
-import Tabs from 'openvue/tabs'
 import Tag from 'openvue/tag'
 import ConnectForm from './components/ConnectForm.vue'
 import ProcessList from './components/ProcessList.vue'
 import ScanPanel from './components/ScanPanel.vue'
+import TabBar from './components/TabBar.vue'
 import PointerPanel from './components/PointerPanel.vue'
 import MemoryViewer from './components/MemoryViewer.vue'
 import TracePanel from './components/TracePanel.vue'
 import WatchList from './components/WatchList.vue'
 import type { TabInfo } from './api'
 import { TYPE_LABELS } from './format'
+import { useDaemonStore } from './stores/daemon'
 import { useScanStore } from './stores/scan'
 import { useSessionStore } from './stores/session'
 import { useWatchStore } from './stores/watch'
 
 const s = useSessionStore()
 const scan = useScanStore()
+const daemon = useDaemonStore()
 const watchStore = useWatchStore()
 
-const picker = computed(() => s.picking || !scan.status?.process)
-const proc = computed(() => scan.status?.process)
-const tabs = computed(() => scan.status?.tabs ?? [])
+const picker = computed(() => s.picking || !daemon.proc)
+const proc = computed(() => daemon.proc)
+const tabs = computed(() => daemon.status?.tabs ?? [])
 
 async function detach() {
-  await scan.detach()
+  await daemon.detach()
   watchStore.items = []
   void s.loadProcesses()
 }
@@ -38,22 +38,11 @@ function openPicker() {
   void s.loadProcesses()
 }
 
-// Named by the daemon's tab id, so a tab keeps its name when others close.
-function tabLabel(t: TabInfo) {
-  const what = t.type ? `${TYPE_LABELS[t.type]}: ${t.count.toLocaleString()}` : 'new'
-  return `${t.name || `Scan ${t.id}`} (${what})`
-}
-
-function renameTab() {
-  const t = tabs.value.find((t) => t.id === scan.tab)
-  if (!t) return
-  const name = window.prompt('Name this scan (empty for the default)', t.name || `Scan ${t.id}`)
-  if (name !== null) scan.renameTab(t.id, name === `Scan ${t.id}` ? '' : name)
-}
+const describe = (t: TabInfo) => (t.type ? `${TYPE_LABELS[t.type]}: ${t.count.toLocaleString()}` : 'new')
 
 watch(
   () => s.connected,
-  (on) => (on ? scan.start() : scan.stop()),
+  (on) => (on ? daemon.start() : daemon.stop()),
 )
 </script>
 
@@ -65,26 +54,26 @@ watch(
       <span v-if="proc" class="proc">
         {{ proc.name }} <span class="muted">PID {{ proc.pid }}</span>
         <Tag v-if="proc.alive === false" severity="danger" value="exited" />
-        <Tag v-else-if="scan.status?.paused" severity="warn" value="paused" />
+        <Tag v-else-if="daemon.status?.paused" severity="warn" value="paused" />
       </span>
       <span v-else class="muted">no process attached</span>
       <span class="push"></span>
       <Button v-if="!picker" label="Change process" size="small" severity="secondary" @click="openPicker" />
       <Button
         v-if="proc"
-        :label="scan.status?.paused ? 'Resume game' : 'Pause game'"
-        :aria-pressed="scan.status?.paused"
+        :label="daemon.status?.paused ? 'Resume game' : 'Pause game'"
+        :aria-pressed="daemon.status?.paused"
         size="small"
         severity="secondary"
         title="Stop or resume the game (SIGSTOP / SIGCONT)"
-        @click="scan.setPaused(!scan.status?.paused)"
+        @click="daemon.setPaused(!daemon.status?.paused)"
       />
       <Button
         v-if="proc"
         label="Detach"
         size="small"
         severity="secondary"
-        :disabled="scan.running"
+        :disabled="daemon.running"
         title="Release the process: drops results and the address list, stops freezing"
         @click="detach"
       />
@@ -99,42 +88,32 @@ watch(
   </main>
   <main v-else-if="s.connected" class="layout">
     <section class="card searches">
-      <div class="tabbar">
-        <Tabs :value="scan.tab ?? 0" scrollable @update:value="scan.select(Number($event))">
-          <TabList>
-            <Tab v-for="t in tabs" :key="t.id" :value="t.id">
-              {{ tabLabel(t) }}
-              <span v-if="scan.status?.scanningTab === t.id" class="dot" title="Scanning"></span>
-            </Tab>
-          </TabList>
-        </Tabs>
-        <Button
-          label="New scan"
-          size="small"
-          text
-          :disabled="tabs.length >= 8"
-          title="Start another independent search"
-          @click="scan.addTab()"
-        />
-        <Button label="Rename" size="small" text severity="secondary" @click="renameTab" />
-        <Button
-          v-if="tabs.length > 1"
-          label="Close scan"
-          size="small"
-          text
-          severity="secondary"
-          :disabled="scan.busy"
-          @click="scan.tab !== undefined && scan.closeTab(scan.tab)"
-        />
-      </div>
+      <TabBar
+        class="search-tabs"
+        :tabs="tabs"
+        :active="scan.tab"
+        noun="Scan"
+        what="scan"
+        :describe="describe"
+        :running="daemon.status?.scanningTab"
+        running-title="Scanning"
+        new-label="New scan"
+        new-title="Start another independent search"
+        close-label="Close scan"
+        :close-disabled="scan.busy"
+        @select="scan.select"
+        @add="scan.addTab()"
+        @rename="scan.renameTab"
+        @close="scan.closeTab"
+      />
       <KeepAlive :max="8">
         <ScanPanel :key="scan.tab" />
       </KeepAlive>
     </section>
     <WatchList />
-    <MemoryViewer />
-    <TracePanel />
-    <PointerPanel />
+    <MemoryViewer v-if="daemon.has('memory')" />
+    <TracePanel v-if="daemon.has('trace')" />
+    <PointerPanel v-if="daemon.has('pointers')" />
   </main>
   <ConnectForm v-else />
 </template>
@@ -178,23 +157,7 @@ watch(
 .searches {
   padding-top: 0.25rem;
 }
-.tabbar {
-  display: flex;
-  align-items: center;
-  gap: 0.25rem;
+.search-tabs {
   margin-bottom: 1rem;
-}
-.tabbar :deep(.p-tabs) {
-  flex: 1;
-  min-width: 0;
-}
-.dot {
-  display: inline-block;
-  width: 0.5rem;
-  height: 0.5rem;
-  margin-left: 0.35rem;
-  border-radius: 50%;
-  background: var(--p-primary-color);
-  vertical-align: middle;
 }
 </style>

@@ -9,6 +9,9 @@ use iced_x86::{
     InstructionBlock, MemoryOperand, Register,
 };
 
+use crate::maps::RangeSet;
+use crate::regs::gpr_index;
+
 /// Bytes of `jmp rel32`.
 pub const JMP_LEN: usize = 5;
 pub const PAGE: u64 = 4096;
@@ -18,30 +21,10 @@ pub const STUB: u64 = 0x40;
 /// Bytes read at the hook address: enough for the longest run of stolen instructions.
 pub const READ: usize = JMP_LEN + 15;
 
-const REGS: [(&str, Register); 16] = [
-    ("rax", Register::RAX),
-    ("rcx", Register::RCX),
-    ("rdx", Register::RDX),
-    ("rbx", Register::RBX),
-    ("rsp", Register::RSP),
-    ("rbp", Register::RBP),
-    ("rsi", Register::RSI),
-    ("rdi", Register::RDI),
-    ("r8", Register::R8),
-    ("r9", Register::R9),
-    ("r10", Register::R10),
-    ("r11", Register::R11),
-    ("r12", Register::R12),
-    ("r13", Register::R13),
-    ("r14", Register::R14),
-    ("r15", Register::R15),
-];
-
 /// A 64-bit general register by name (`rax`..`r15`, any case).
 pub fn register(name: &str) -> Option<Register> {
-    REGS.iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(name.trim()))
-        .map(|&(_, r)| r)
+    // iced-x86 numbers RAX..R15 consecutively, in encoding order.
+    Register::try_from(Register::RAX as usize + gpr_index(name)?).ok()
 }
 
 #[derive(Debug)]
@@ -138,11 +121,10 @@ pub fn free_near(at: u64, mapped: &[(u64, u64)]) -> Vec<u64> {
     const REACH: u64 = 0x7fff_0000;
     let lo = at.saturating_sub(REACH).max(0x10000);
     let hi = at.saturating_add(REACH);
-    let mut used: Vec<(u64, u64)> = mapped.to_vec();
-    used.sort_unstable();
+    let used = RangeSet::merge(mapped.iter().copied());
     let mut gaps = Vec::new();
     let mut cursor = lo;
-    for &(s, e) in used.iter().chain([(hi, hi)].iter()) {
+    for &(s, e) in used.ranges().iter().chain([(hi, hi)].iter()) {
         let s = s.min(hi);
         if s > cursor {
             let start = cursor.div_ceil(PAGE) * PAGE;

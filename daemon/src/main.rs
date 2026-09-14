@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
+use dowserd::features::{Feature, Features};
 use dowserd::{api, engine::Engine, process::LinuxHost};
 
 /// Memory scanner daemon for the Steam Deck, driven over HTTP.
@@ -38,10 +39,15 @@ struct Args {
     #[arg(long, default_value_t = 1024)]
     reserve_mb: u64,
 
-    /// Folder for saved lists (pointer paths), one subfolder per game. Without it,
-    /// saving and loading are refused.
+    /// Folder for saved address and pointer lists, one subfolder per game. Without it
+    /// the `files` feature is off.
     #[arg(long)]
     data: Option<PathBuf>,
+
+    /// Features to switch off, comma-separated: their routes and status fields are
+    /// left out.
+    #[arg(long, value_enum, value_delimiter = ',')]
+    disable: Vec<Feature>,
 }
 
 /// Matches the Decky plugin layout: bin/dowserd next to dist/web.
@@ -79,12 +85,19 @@ async fn main() -> ExitCode {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
     let uid = u32::try_from(args.uid).ok();
 
+    let mut disabled = args.disable.clone();
+    // ptrace and the debug registers are only wired up for x86-64 Linux; elsewhere the
+    // UI should not offer them (tests still drive them through the fake memory).
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        disabled.extend([Feature::Trace, Feature::Catchers]);
+    }
+    let features = Features::new(&disabled, args.data.is_some());
     let engine = Engine::new(Arc::new(LinuxHost { uid }), workers, args.reserve_mb << 20);
-    if let Some(dir) = args.data {
+    if let Some(dir) = args.data.filter(|_| features.has(Feature::Files)) {
         engine.set_data_dir(dir);
     }
     engine.start_freezer();
-    let router = api::router(engine, password, web.as_deref());
+    let router = api::router(engine, password, web.as_deref(), features);
 
     let listener = match tokio::net::TcpListener::bind(args.listen).await {
         Ok(l) => l,
@@ -94,10 +107,11 @@ async fn main() -> ExitCode {
         }
     };
     eprintln!(
-        "dowserd {} listening on {} (uid {}, {workers} scan threads{})",
+        "dowserd {} listening on {} (uid {}, {workers} scan threads, features: {}{})",
         env!("CARGO_PKG_VERSION"),
         args.listen,
         uid.map_or("all".into(), |u| u.to_string()),
+        features.names().join(","),
         if args.no_auth { ", NO PASSWORD" } else { "" },
     );
     if let Err(e) = api::serve(listener, router).await {
@@ -115,6 +129,14 @@ mod tests {
     fn web_dir_is_next_to_bin() {
         let dir = default_web_dir(Path::new("/plugins/dowser/bin/dowserd"));
         assert_eq!(dir, PathBuf::from("/plugins/dowser/bin/../dist/web"));
+    }
+
+    #[test]
+    fn disable_takes_known_feature_names() {
+        let args = Args::try_parse_from(["dowserd", "--disable", "trace,catchers"]).unwrap();
+        assert_eq!(args.disable, [Feature::Trace, Feature::Catchers]);
+        let err = Args::try_parse_from(["dowserd", "--disable", "trace,debug"]).unwrap_err();
+        assert!(err.to_string().contains("invalid value 'debug'"), "{err}");
     }
 
     #[test]

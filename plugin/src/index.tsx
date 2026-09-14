@@ -10,7 +10,7 @@ import {
   staticClasses,
 } from "@decky/ui";
 import { callable, definePlugin, toaster } from "@decky/api";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 interface Settings {
   enabled: boolean;
@@ -20,6 +20,7 @@ interface Settings {
   require_password: boolean;
   all_users: boolean;
   workers: number | null;
+  debugger: boolean;
   running: boolean;
   ips: string[];
   cpus: number;
@@ -34,6 +35,7 @@ const generatePassword = callable<[], Settings>("generate_password");
 const setAllUsers = callable<[boolean], Settings>("set_all_users");
 const setRequirePassword = callable<[boolean], Settings>("set_require_password");
 const setWorkers = callable<[number | null], Settings>("set_workers");
+const setDebugger = callable<[boolean], Settings>("set_debugger");
 
 function errorText(e: unknown): string {
   const m = e instanceof Error ? e.message : String(e);
@@ -45,6 +47,8 @@ function Content() {
   const [reveal, setReveal] = useState(false);
   const [portText, setPortText] = useState("");
   const [pwText, setPwText] = useState("");
+  const [workersDraft, setWorkersDraft] = useState<number | null>(null);
+  const workersTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   const apply = async (p: Promise<Settings>) => {
     try {
@@ -73,6 +77,26 @@ function Content() {
       clearInterval(t);
     };
   }, []);
+
+  // The value waiting for the timer, applied at once if the panel closes first.
+  const workersPending = useRef<{ workers: number | null } | null>(null);
+  const flushWorkers = () => {
+    clearTimeout(workersTimer.current);
+    const p = workersPending.current;
+    workersPending.current = null;
+    return p ? apply(setWorkers(p.workers)) : Promise.resolve();
+  };
+  useEffect(() => () => void flushWorkers(), []);
+
+  // Each change restarts dowserd, so wait until the slider stops moving.
+  const changeWorkers = (cpus: number, v: number) => {
+    setWorkersDraft(v);
+    clearTimeout(workersTimer.current);
+    workersPending.current = { workers: v >= cpus ? null : v };
+    workersTimer.current = setTimeout(() => {
+      flushWorkers().then(() => setWorkersDraft((d) => (d === v ? null : d)));
+    }, 500);
+  };
 
   useEffect(() => {
     if (s) setPortText(String(s.port));
@@ -189,16 +213,24 @@ function Content() {
           />
         </PanelSectionRow>
         <PanelSectionRow>
+          <ToggleField
+            label="Find what writes and code injection"
+            description="Off disables the ptrace-based features"
+            checked={s.debugger}
+            onChange={(v) => apply(setDebugger(v))}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
           <SliderField
             label="Scan threads"
-            description={s.workers === null ? `Auto (${s.cpus})` : undefined}
-            value={s.workers ?? s.cpus}
+            description={s.workers === null && workersDraft === null ? `Auto (${s.cpus})` : undefined}
+            value={workersDraft ?? s.workers ?? s.cpus}
             min={1}
             max={s.cpus}
             step={1}
             showValue
             notchTicksVisible
-            onChange={(v) => apply(setWorkers(v >= s.cpus ? null : v))}
+            onChange={(v) => changeWorkers(s.cpus, v)}
           />
         </PanelSectionRow>
       </PanelSection>

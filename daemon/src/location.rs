@@ -3,9 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::maps::{self, Module};
 use crate::memory::Memory;
-use crate::value::parse_hex;
+use crate::modules::Modules;
+use crate::value::{fmt_addr, fmt_offset, has_0x, parse_hex, split_sign};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Base {
@@ -51,61 +51,6 @@ pub struct Location {
     pub offsets: Vec<i64>,
 }
 
-/// Modules of the attached process, sorted by start, and its pointer size.
-#[derive(Clone, Debug, Default)]
-pub struct Modules {
-    pub list: Vec<Module>,
-    /// Whether each module of `list` is an executable image (PE or ELF), not a data file.
-    pub image: Vec<bool>,
-    pub ptr_size: usize,
-}
-
-impl Modules {
-    /// Mapped files of the process, PE images extended to their `SizeOfImage`. `process`
-    /// is the short process name; its .exe decides the pointer size.
-    pub fn load(mem: &dyn Memory, process: &str) -> std::io::Result<Self> {
-        let mut out = Self {
-            ptr_size: 8,
-            ..Self::default()
-        };
-        for mut m in maps::modules(&mem.regions()?) {
-            let mut header = [0u8; 4096];
-            let n = mem.read_at(m.start, &mut header);
-            let header = &header[..n];
-            let pe = maps::is_pe(&m.path) && header.starts_with(b"MZ");
-            if pe {
-                if let Some(size) = maps::pe_image_size(header) {
-                    m.end = m.end.max(m.start + size);
-                }
-                let stem = m.name.rsplit_once('.').map_or(m.name.as_str(), |(s, _)| s);
-                if (stem.eq_ignore_ascii_case(process) || m.name.eq_ignore_ascii_case(process))
-                    && maps::pe_machine(header) == Some(0x14c)
-                {
-                    out.ptr_size = 4;
-                }
-            }
-            out.image.push(pe || header.starts_with(b"\x7fELF"));
-            out.list.push(m);
-        }
-        Ok(out)
-    }
-
-    pub fn find(&self, name: &str) -> Option<&Module> {
-        // Sorted by start, so the first match is the lowest one.
-        self.list.iter().find(|m| m.name.eq_ignore_ascii_case(name))
-    }
-
-    /// `module+offset` for an address inside an executable image.
-    pub fn static_name(&self, addr: u64) -> Option<String> {
-        let (m, _) = self
-            .list
-            .iter()
-            .zip(&self.image)
-            .find(|(m, img)| **img && (m.start..m.end).contains(&addr))?;
-        Some(format!("{}+0x{:x}", m.name, addr - m.start))
-    }
-}
-
 impl Location {
     pub fn absolute(addr: u64) -> Self {
         Self {
@@ -131,7 +76,7 @@ impl Location {
                 name: name.into(),
                 offset: off,
             }
-        } else if b.starts_with("0x") || b.starts_with("0X") {
+        } else if has_0x(b) {
             Base::Abs(parse_hex(b).map_err(|_| format!("{b:?} is not a hex address"))?)
         } else {
             // Module names may contain '+' rarely, offsets never: split at the last one.
@@ -159,10 +104,10 @@ impl Location {
 
     pub fn base_string(&self) -> String {
         match &self.base {
-            Base::Abs(a) => format!("0x{a:x}"),
-            Base::Module { name, offset } => format!("{name}+0x{offset:x}"),
+            Base::Abs(a) => fmt_addr(*a),
+            Base::Module { name, offset } => format!("{name}+{}", fmt_addr(*offset)),
             Base::Var { name, offset: 0 } => format!("${name}"),
-            Base::Var { name, offset } => format!("${name}+0x{offset:x}"),
+            Base::Var { name, offset } => format!("${name}+{}", fmt_addr(*offset)),
         }
     }
 
@@ -225,21 +170,9 @@ pub fn read_ptr(mem: &dyn Memory, addr: u64, size: usize) -> Option<u64> {
 }
 
 fn parse_offset(s: &str) -> Option<i64> {
-    let t = s.trim();
-    let (neg, t) = match t.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, t.strip_prefix('+').unwrap_or(t)),
-    };
+    let (neg, t) = split_sign(s.trim());
     let v = i64::try_from(parse_hex(t).ok()?).ok()?;
     Some(if neg { -v } else { v })
-}
-
-fn fmt_offset(o: i64) -> String {
-    if o < 0 {
-        format!("-0x{:x}", o.unsigned_abs())
-    } else {
-        format!("0x{o:x}")
-    }
 }
 
 #[cfg(test)]
@@ -284,16 +217,7 @@ mod tests {
             .with_region(0x1000, a)
             .with_region(0x2000, b)
             .with_region(0x3000, vec![0; 0x100]);
-        let mods = Modules {
-            list: vec![Module {
-                name: "Game.exe".into(),
-                path: "/g/Game.exe".into(),
-                start: 0x1000,
-                end: 0x1100,
-            }],
-            image: vec![true],
-            ptr_size: 8,
-        };
+        let mods = Modules::one("Game.exe", 0x1000, 0x1100, 8);
         let l = Location::parse("game.EXE+0x10", &s(&["0x8", "0x40"])).unwrap();
         assert_eq!(l.resolve(&mem, &mods), Some(0x3040));
         let l = Location::parse("Game.exe+0x10", &s(&["0x10"])).unwrap();
@@ -329,16 +253,7 @@ mod tests {
         let mem = FakeMemory::new()
             .with_region(0x1000, a)
             .with_region(0x2000, b);
-        let mods = Modules {
-            list: vec![Module {
-                name: "Game.exe".into(),
-                path: "/g/Game.exe".into(),
-                start: 0x1000,
-                end: 0x1100,
-            }],
-            image: vec![true],
-            ptr_size: 8,
-        };
+        let mods = Modules::one("Game.exe", 0x1000, 0x1100, 8);
         let mut vars = Vars::new();
         vars.insert(
             "obj".into(),
@@ -364,26 +279,5 @@ mod tests {
         assert!(Location::parse("$1x", &[]).is_err());
         assert!(Location::parse("$", &[]).is_err());
         assert!(Location::parse("$a b", &[]).is_err());
-    }
-
-    #[test]
-    fn pointer_size_from_the_exe() {
-        let pe = |machine: u16| {
-            let mut h = vec![0u8; 0x1000];
-            h[..2].copy_from_slice(b"MZ");
-            h[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-            h[0x80..0x84].copy_from_slice(b"PE\0\0");
-            h[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
-            h
-        };
-        let mem = FakeMemory::new()
-            .with_file(0x10000, pe(0x14c), "/g/Game.exe")
-            .with_file(0x20000, pe(0x8664), "/g/Tool.exe")
-            .with_file(0x30000, b"fonts".repeat(10), "/g/font.dat");
-        let m = Modules::load(&mem, "Game").unwrap();
-        assert_eq!(m.ptr_size, 4);
-        assert_eq!(m.image, vec![true, true, false]);
-        assert_eq!(Modules::load(&mem, "Tool").unwrap().ptr_size, 8);
-        assert_eq!(m.static_name(0x30001), None, "data files are not images");
     }
 }

@@ -1,18 +1,18 @@
 import { defineStore } from 'pinia'
-import { computed, ref, watch } from 'vue'
-import { api, ApiError, type MemoryView, type Module, type ValueType } from '../api'
-import { useScanStore } from './scan'
+import { computed, ref } from 'vue'
+import { api, errorText, type MemoryView, type ValueType } from '../api'
+import { toHex } from '../format'
+import { usePoll } from '../poll'
+import { useDaemonStore } from './daemon'
 
 /** Bytes shown at once: 32 rows of 16. */
 export const VIEW_BYTES = 512
-
-export const hex = (a: bigint) => '0x' + a.toString(16)
 
 /** How the grid shows bytes: hex, or each row as aligned numbers of one type. */
 export type ViewMode = 'hex' | 'int32' | 'float32' | 'int64'
 
 export const useViewerStore = defineStore('viewer', () => {
-  const scan = useScanStore()
+  const daemon = useDaemonStore()
   /** What the viewer follows: `0x...` or `module+offset`, resolved on every refresh. */
   const expr = ref('')
   const view = ref<MemoryView | null>(null)
@@ -21,7 +21,6 @@ export const useViewerStore = defineStore('viewer', () => {
   const changed = ref(new Set<number>())
   const selected = ref(0)
   const history = ref<string[]>([])
-  const modules = ref<Module[]>([])
   const mode = ref<ViewMode>('hex')
 
   const start = computed(() => (view.value ? BigInt(view.value.address) : null))
@@ -36,7 +35,7 @@ export const useViewerStore = defineStore('viewer', () => {
   })
 
   async function load() {
-    if (!expr.value || !scan.status?.process) return
+    if (!expr.value || !daemon.proc || !daemon.has('memory')) return
     try {
       const v = await api.memory(expr.value, VIEW_BYTES)
       const old = view.value
@@ -50,33 +49,8 @@ export const useViewerStore = defineStore('viewer', () => {
       view.value = v
       error.value = ''
     } catch (e) {
-      error.value = e instanceof ApiError ? e.message : String(e)
+      error.value = errorText(e)
     }
-  }
-
-  async function loadModules() {
-    try {
-      modules.value = await api.modules()
-    } catch {
-      modules.value = []
-    }
-  }
-  watch(
-    () => scan.status?.process?.pid,
-    (pid) => {
-      modules.value = []
-      if (pid) void loadModules()
-    },
-    { immediate: true },
-  )
-
-  /** `module+offset` for an address inside a mapped module, else null. */
-  function staticName(a: bigint): string | null {
-    for (const m of modules.value) {
-      const s = BigInt(m.start)
-      if (a >= s && a < BigInt(m.end)) return `${m.name}+${hex(a - s)}`
-    }
-    return null
   }
 
   function go(target: string, remember = true) {
@@ -103,16 +77,16 @@ export const useViewerStore = defineStore('viewer', () => {
     const next = start.value + BigInt(delta)
     if (next < 0n) return
     const sel = selected.value
-    go(hex(next), false)
+    go(toHex(next), false)
     selected.value = sel
   }
 
   async function writeByte(index: number, value: number) {
     if (start.value === null) return
     try {
-      await api.write(hex(start.value + BigInt(index)), 'bytes', value.toString(16).padStart(2, '0'))
+      await api.write(toHex(start.value + BigInt(index)), 'bytes', value.toString(16).padStart(2, '0'))
     } catch (e) {
-      error.value = e instanceof ApiError ? e.message : String(e)
+      error.value = errorText(e)
     }
     await load()
   }
@@ -120,27 +94,20 @@ export const useViewerStore = defineStore('viewer', () => {
   async function writeValue(index: number, type: ValueType, value: string) {
     if (start.value === null) return
     try {
-      await api.write(hex(start.value + BigInt(index)), type, value)
+      await api.write(toHex(start.value + BigInt(index)), type, value)
       error.value = ''
     } catch (e) {
-      error.value = e instanceof ApiError ? e.message : String(e)
+      error.value = errorText(e)
     }
     await load()
   }
 
-  let timer: ReturnType<typeof setInterval> | undefined
-  function startPolling() {
-    stopPolling()
-    timer = setInterval(() => {
-      if (document.visibilityState === 'visible') void load()
-    }, 500)
-  }
-  function stopPolling() {
-    clearInterval(timer)
-  }
+  const poll = usePoll(load, 500, { visibleOnly: true, enabled: () => daemon.has('memory') })
+  const startPolling = () => void poll.start()
+  const stopPolling = () => poll.stop()
 
   return {
-    expr, view, error, changed, selected, history, modules, mode, start, bytes,
-    load, go, back, scroll, writeByte, writeValue, staticName, startPolling, stopPolling,
+    expr, view, error, changed, selected, history, mode, start, bytes,
+    load, go, back, scroll, writeByte, writeValue, startPolling, stopPolling,
   }
 })

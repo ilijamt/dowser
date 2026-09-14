@@ -1,0 +1,333 @@
+//! HTTP API: password auth with lockout, CORS, static UI, the server loop, and the
+//! routes: the core ones (`core`) and those of each enabled feature.
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{ConnectInfo, FromRequest, Request, State};
+use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use serde::Deserialize;
+use subtle::ConstantTimeEq;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::services::ServeDir;
+use tower_http::set_header::SetResponseHeaderLayer;
+
+use crate::engine::{self, Engine};
+use crate::features::{Feature, Features};
+
+#[cfg(feature = "debugger")]
+mod catchers;
+mod core;
+mod files;
+mod memory;
+mod pointers;
+#[cfg(feature = "debugger")]
+mod trace;
+
+const BODY_LIMIT: usize = 64 << 10;
+const MAX_FAILURES: u32 = 10;
+const LOCKOUT: Duration = Duration::from_secs(5 * 60);
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(serde_json::json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<engine::Error> for ApiError {
+    fn from(e: engine::Error) -> Self {
+        match e {
+            engine::Error::BadRequest(m) => Self(StatusCode::BAD_REQUEST, m),
+            engine::Error::Conflict(m) => Self(StatusCode::CONFLICT, m),
+            engine::Error::NotFound(m) => Self(StatusCode::NOT_FOUND, m),
+        }
+    }
+}
+
+impl From<axum::extract::rejection::JsonRejection> for ApiError {
+    fn from(e: axum::extract::rejection::JsonRejection) -> Self {
+        Self(StatusCode::BAD_REQUEST, e.body_text())
+    }
+}
+
+/// `Json` whose rejections are `{"error": ...}` like every other error.
+#[derive(FromRequest)]
+#[from_request(via(axum::Json), rejection(ApiError))]
+struct Body<T>(T);
+
+type ApiResult<T> = Result<T, ApiError>;
+
+#[derive(Clone)]
+struct App {
+    engine: Arc<Engine>,
+    features: Features,
+    /// None: open mode, no password (switched off in the Decky panel).
+    password: Option<Arc<str>>,
+    /// Wrong-password count per client; an entry expires 5 minutes after the last failure.
+    failures: moka::sync::Cache<IpAddr, u32>,
+}
+
+impl App {
+    /// Runs engine work off the async workers: it locks the engine, and may read memory,
+    /// walk /proc, touch files or free gigabytes.
+    async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Arc<Engine>) -> Result<T, engine::Error> + Send + 'static,
+    ) -> ApiResult<T> {
+        let e = self.engine.clone();
+        tokio::task::spawn_blocking(move || f(&e))
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(ApiError::from)
+    }
+}
+
+fn no_content(_: ()) -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
+fn accepted(_: ()) -> StatusCode {
+    StatusCode::ACCEPTED
+}
+
+fn created<T: serde::Serialize>(id: T) -> (StatusCode, Json<serde_json::Value>) {
+    (StatusCode::CREATED, Json(serde_json::json!({ "id": id })))
+}
+
+async fn auth(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let ip = peer.ip();
+    if app.failures.get(&ip).unwrap_or(0) >= MAX_FAILURES {
+        return ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many wrong passwords; try again in 5 minutes".into(),
+        )
+        .into_response();
+    }
+    let Some(password) = &app.password else {
+        return next.run(req).await;
+    };
+    let given = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if bool::from(given.as_bytes().ct_eq(password.as_bytes())) {
+        return next.run(req).await;
+    }
+    if !given.is_empty() {
+        let n = app.failures.get(&ip).unwrap_or(0) + 1;
+        app.failures.insert(ip, n);
+    }
+    ApiError(StatusCode::UNAUTHORIZED, "wrong or missing password".into()).into_response()
+}
+
+/// `?tab=<id>`: the search tab a route works on; the first tab when left out.
+#[derive(Deserialize)]
+struct TabQuery {
+    tab: Option<u32>,
+}
+
+/// A body that only names something: a tab label, a saved scan or a saved list.
+#[derive(Deserialize)]
+struct Name {
+    name: String,
+}
+
+/// `?tab=&offset=&limit=`: a page of a tab's results or paths.
+#[derive(Deserialize)]
+struct PageQuery {
+    tab: Option<u32>,
+    #[serde(default)]
+    offset: u64,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+fn default_limit() -> usize {
+    100
+}
+
+type Routes = fn() -> Router<App>;
+
+/// Each feature's routes and the features they need. A route of a feature that is off
+/// does not exist (404).
+const FEATURE_ROUTES: &[(&[Feature], Routes)] = &[
+    (&[Feature::Memory], memory::routes),
+    (&[Feature::Pointers], pointers::routes),
+    (&[Feature::Files], files::routes),
+    (&[Feature::Files, Feature::Pointers], files::pointer_routes),
+    #[cfg(feature = "debugger")]
+    (&[Feature::Trace], trace::routes),
+    #[cfg(feature = "debugger")]
+    (&[Feature::Catchers], catchers::routes),
+];
+
+/// Whether `host` (from a Host header, port stripped) names this machine on the LAN rather
+/// than a public domain: an IP address, `localhost`, a bare hostname, or `*.local`.
+fn local_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h.parse::<IpAddr>().is_ok()
+        || (h.starts_with('[') && h.ends_with(']'))
+        || h == "localhost"
+        || !h.contains('.')
+        || h.ends_with(".local")
+}
+
+fn strip_port(authority: &str) -> &str {
+    match authority.rfind(':') {
+        // `[v6]:port`, or `host:port` when there is exactly one colon.
+        Some(i) if authority.starts_with('[') || authority.matches(':').count() == 1 => {
+            &authority[..i]
+        }
+        _ => authority,
+    }
+}
+
+/// Open mode has no password, so it only answers same-origin requests for a local host
+/// name: other web pages cannot drive it through the user's browser, either cross-origin
+/// or through a public domain rebound to the Deck's address.
+async fn same_site_only(req: Request, next: Next) -> Response {
+    let headers = req.headers();
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if host.is_empty() || !local_host(strip_port(host)) {
+        return ApiError(
+            StatusCode::FORBIDDEN,
+            "without a password, dowser only answers to an IP address or a local hostname".into(),
+        )
+        .into_response();
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let origin_host = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+        if origin_host != host {
+            return ApiError(
+                StatusCode::FORBIDDEN,
+                "without a password, dowser only answers its own UI".into(),
+            )
+            .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// Hashed `assets/*` never change; `index.html` must be revalidated.
+async fn cache_headers(req: Request, next: Next) -> Response {
+    let immutable = req.uri().path().starts_with("/assets/");
+    let mut res = next.run(req).await;
+    let value = if immutable {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(value));
+    res
+}
+
+/// `password`: None serves the API without one (open mode).
+pub fn router(
+    engine: Arc<Engine>,
+    password: Option<&str>,
+    web: Option<&Path>,
+    features: Features,
+) -> Router {
+    let app = App {
+        engine,
+        features,
+        password: password.map(Into::into),
+        failures: moka::sync::Cache::builder()
+            .max_capacity(10_000)
+            .time_to_live(LOCKOUT)
+            .build(),
+    };
+
+    // Auth is a header, not a cookie, so allowing any origin is safe; it lets a UI served
+    // elsewhere (`pnpm dev`) connect.
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::any())
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+        ])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .allow_private_network(true);
+
+    let mut api = core::routes();
+    for (needs, routes) in FEATURE_ROUTES {
+        if features.has_all(needs) {
+            api = api.merge(routes());
+        }
+    }
+    let api = if app.password.is_some() {
+        api.route_layer(middleware::from_fn_with_state(app.clone(), auth))
+            .layer(cors)
+    } else {
+        api.route_layer(middleware::from_fn(same_site_only))
+    }
+    .with_state(app);
+
+    let mut router = Router::new().nest("/api", api);
+    if let Some(dir) = web {
+        router = router.fallback_service(
+            Router::new()
+                .fallback_service(ServeDir::new(dir))
+                .layer(middleware::from_fn(cache_headers)),
+        );
+    }
+    router
+        .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        ))
+}
+
+/// Serves `router` on `listener` over HTTP/1.1 with a header read timeout.
+pub async fn serve(listener: tokio::net::TcpListener, router: Router) -> std::io::Result<()> {
+    use hyper_util::rt::{TokioIo, TokioTimer};
+    use tower::ServiceExt;
+
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let router = router.clone();
+        tokio::spawn(async move {
+            let svc = hyper::service::service_fn(
+                move |mut req: hyper::Request<hyper::body::Incoming>| {
+                    req.extensions_mut().insert(ConnectInfo(peer));
+                    router.clone().oneshot(req.map(axum::body::Body::new))
+                },
+            );
+            let _ = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_TIMEOUT)
+                .serve_connection(TokioIo::new(stream), svc)
+                .await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests;

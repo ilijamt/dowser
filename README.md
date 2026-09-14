@@ -19,6 +19,9 @@ device. On the Deck, a Decky plugin starts and stops it and holds its settings.
 - Find what writes / accesses an address.
 - Code injection (64-bit x86 games): pointer catchers.
 
+Optional features can be switched off with `dowserd --disable <list>`; the UI hides what
+the daemon does not offer.
+
 ## Build
 
 You need Rust (the version is pinned in `rust-toolchain.toml`), Node with pnpm, and Docker.
@@ -27,7 +30,7 @@ You need Rust (the version is pinned in `rust-toolchain.toml`), Node with pnpm, 
 |---|---|
 | `make build` | daemon for the host, web UI into `dist/web`, QAM panel into `plugin/dist` |
 | `make daemon-linux` | static linux/amd64 daemon into `plugin/bin/dowserd`, built in Docker |
-| `make test` | Rust tests, TypeScript checks, plugin unit tests |
+| `make test` | Rust tests (also without default features), TypeScript checks, plugin unit tests |
 | `make lint` | `cargo fmt --check`, `clippy -D warnings`, TypeScript checks |
 | `make test-linux` | the `/proc` tests, in Docker |
 | `make e2e` | end-to-end test against a real process in Docker |

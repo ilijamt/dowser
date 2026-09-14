@@ -1,5 +1,6 @@
 import asyncio
 import importlib.util
+import json
 import os
 import stat
 import sys
@@ -83,6 +84,10 @@ class PluginTest(unittest.TestCase):
             (self.p.set_password, "has space in it!!"),
             (self.p.set_workers, 0),
             (self.p.set_workers, self.mod.cpu_count() + 1),
+            (self.p.set_enabled, "false"),
+            (self.p.set_require_password, 0),
+            (self.p.set_all_users, "no"),
+            (self.p.set_debugger, "false"),
         ]
         for fn, arg in bad:
             with self.assertRaises(ValueError, msg=(fn.__name__, arg)):
@@ -91,6 +96,35 @@ class PluginTest(unittest.TestCase):
         run(self.p.set_workers(None))
         run(self.p.set_password("a-long-enough-pw"))
         self.assertEqual(self.p.settings["port"], 9000)
+
+    def test_load_validates(self):
+        path = self.p._settings_path()
+        with open(path, "w") as f:
+            json.dump({"port": 80, "listen": "9.9.9.9", "enabled": "false", "workers": 0,
+                       "all_users": True, "debugger": 1, "password": "x"}, f)
+        s = self.mod.Plugin()._load()
+        self.assertEqual(s["port"], 8787)
+        # A LAN IP that is not up yet (boot) is kept, never widened to "all".
+        self.assertEqual(s["listen"], "9.9.9.9")
+        self.assertIs(s["enabled"], False)
+        self.assertIsNone(s["workers"])
+        self.assertIs(s["debugger"], True)
+        self.assertIs(s["all_users"], True)
+        self.assertGreaterEqual(len(s["password"]), 12)
+        with open(path, "w") as f:
+            json.dump({"listen": "not an address"}, f)
+        self.assertEqual(self.mod.Plugin()._load()["listen"], "localhost")
+        with open(path, "w") as f:
+            f.write("[1]")
+        self.assertEqual(self.mod.Plugin()._load()["port"], 8787)
+
+    def test_debugger_flag(self):
+        self.assertNotIn("--disable", self.p._argv())
+        run(self.p.set_debugger(False))
+        argv = self.p._argv()
+        self.assertEqual(argv[argv.index("--disable") + 1], "trace,catchers")
+        run(self.p.set_debugger(True))
+        self.assertNotIn("--disable", self.p._argv())
 
     def test_launch_argv_env(self):
         scrubbed = {"LD_LIBRARY_PATH": "/x", "LD_PRELOAD": "y", "PYTHONHOME": "z", "PYTHONPATH": "w", "KEEP": "1"}
@@ -140,6 +174,14 @@ class PluginTest(unittest.TestCase):
         self.assertFalse(run(self.p.get_settings())["running"])
         run(self.p.set_port(9002))
         self.assertEqual(len(self.spawned), 2)  # not running: no restart
+
+    def test_start_stops_a_daemon_left_from_before_a_reinstall(self):
+        left = [[4242], [4242], []]
+        with mock.patch.object(self.p, "_old_daemons", side_effect=lambda: left.pop(0)), \
+                mock.patch.object(self.mod.os, "kill") as kill:
+            run(self.p.set_enabled(True))
+        kill.assert_called_once_with(4242, self.mod.signal.SIGTERM)
+        self.assertEqual(len(self.spawned), 1)
 
 
 if __name__ == "__main__":

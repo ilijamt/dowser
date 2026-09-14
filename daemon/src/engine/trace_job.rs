@@ -6,20 +6,18 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use super::job::{Job, JobGuard};
 use super::{Engine, Error, Result, fmt_addr};
 use crate::disasm::MAX_LEN;
 use crate::location::Location;
 use crate::memory::Memory;
-use crate::trace::{Hits, Kind, RawHit, Regs, Request};
+use crate::regs::Regs;
+use crate::trace::{self, Hits, Kind, RawHit, Request};
 
 /// Hits after which a trace stops by itself: "access" on a hot address can stop the
 /// game thousands of times a second.
 pub const MAX_HITS: u64 = 10_000;
 pub const MAX_SECONDS: u64 = 60;
-
-pub(super) fn busy() -> Error {
-    Error::Conflict("find what writes is running; stop it first".into())
-}
 
 pub(super) struct TraceState {
     req: Request,
@@ -112,21 +110,8 @@ impl Engine {
         let loc = Location::parse(address, &[]).map_err(Error::BadRequest)?;
         let mut st = self.lock();
         st.idle()?;
-        let vars = st.vars.clone();
-        let t = st
-            .target
-            .as_mut()
-            .ok_or_else(|| Error::BadRequest("attach to a process first".into()))?;
-        if t.paused {
-            return Err(Error::BadRequest(
-                "the game is paused; resume it first".into(),
-            ));
-        }
-        let mem = t.mem.clone();
-        let mods = t.modules(loc.needs_module_in(&vars).into_iter());
-        let addr = loc
-            .resolve_in(&*mem, mods, &vars)
-            .ok_or_else(|| Error::BadRequest(format!("no module for {address:?}")))?;
+        st.target()?.require_running()?;
+        let (mem, addr, _) = st.resolve_expr(&loc)?;
         let req = Request {
             address: addr,
             size,
@@ -141,34 +126,26 @@ impl Engine {
             error: None,
             hits: Hits::default(),
         });
-        st.tracing = true;
-        self.progress.start(seconds * 1000);
-        drop(st);
-
-        let me = self.clone();
-        std::thread::Builder::new()
-            .name("trace".into())
-            .spawn(move || me.run_trace(mem, req, seconds))
-            .map_err(|e| {
-                let mut st = self.lock();
-                st.tracing = false;
-                st.trace = None;
-                Error::BadRequest(format!("starting the watch: {e}"))
-            })?;
-        Ok(())
+        self.spawn_job(
+            st,
+            Job::Trace,
+            (mem, req, seconds),
+            Self::run_trace,
+            |st, _| st.trace = None,
+        )
     }
 
     /// Runs on its own thread: ptrace needs every call from the thread that attached.
-    fn run_trace(&self, mem: Arc<dyn Memory>, req: Request, seconds: u64) {
+    fn run_trace(&self, (mem, req, seconds): (Arc<dyn Memory>, Request, u64), guard: JobGuard<'_>) {
         let started = Instant::now();
         let limit = Duration::from_secs(seconds);
+        self.progress.set_total(seconds * 1000);
         let total = AtomicU64::new(0);
         let stop = || {
             let el = started.elapsed();
             self.progress
-                .done
-                .store(el.as_millis().min(u64::MAX as u128) as u64, Relaxed);
-            self.progress.cancel.load(Relaxed) || el >= limit || total.load(Relaxed) >= MAX_HITS
+                .set_done(el.as_millis().min(u64::MAX as u128) as u64);
+            self.progress.cancelled() || el >= limit || total.load(Relaxed) >= MAX_HITS
         };
         let mut on_hit = |h: RawHit| {
             total.fetch_add(1, Relaxed);
@@ -177,9 +154,8 @@ impl Engine {
                 t.hits.add(&h, &code, &req);
             }
         };
-        let res = mem.watch(&req, &stop, &mut on_hit);
-        let mut st = self.lock();
-        st.tracing = false;
+        let res = trace::tracee(&*mem).and_then(|t| t.watch(&req, &stop, &mut on_hit));
+        let mut st = guard.finish();
         if let Some(t) = st.trace.as_mut() {
             t.running = false;
             t.limited = total.load(Relaxed) >= MAX_HITS;
@@ -250,8 +226,8 @@ impl Engine {
 
     pub fn clear_trace(&self) -> Result<()> {
         let mut st = self.lock();
-        if st.tracing {
-            return Err(busy());
+        if let Some(j) = st.job.filter(|j| *j == Job::Trace) {
+            return Err(j.busy());
         }
         st.trace = None;
         Ok(())

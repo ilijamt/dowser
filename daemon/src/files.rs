@@ -10,13 +10,15 @@ use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 
+/// A character that is safe in a file name.
+fn safe_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || " _.-".contains(c)
+}
+
 /// `[A-Za-z0-9 _.-]{1,64}`, not starting with a dot: safe as a file name.
 pub fn check_name(name: &str) -> Result<&str, String> {
     let n = name.trim();
-    let ok = (1..=64).contains(&n.len())
-        && !n.starts_with('.')
-        && n.chars()
-            .all(|c| c.is_ascii_alphanumeric() || " _.-".contains(c));
+    let ok = (1..=64).contains(&n.len()) && !n.starts_with('.') && n.chars().all(safe_char);
     if ok {
         Ok(n)
     } else {
@@ -32,13 +34,7 @@ pub fn game_folder(process: &str) -> String {
     let s: String = process
         .chars()
         .take(64)
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || " _.-".contains(c) {
-                c
-            } else {
-                '_'
-            }
-        })
+        .map(|c| if safe_char(c) { c } else { '_' })
         .collect();
     let s = s.trim_start_matches('.');
     if s.is_empty() { "_".into() } else { s.into() }
