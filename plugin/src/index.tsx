@@ -1,5 +1,6 @@
 import {
   ButtonItem,
+  DialogButton,
   DropdownItem,
   Field,
   PanelSection,
@@ -21,6 +22,8 @@ interface Settings {
   all_users: boolean;
   workers: number | null;
   debugger: boolean;
+  hidden: string[];
+  hidden_custom: boolean;
   running: boolean;
   ips: string[];
   cpus: number;
@@ -36,6 +39,7 @@ const setAllUsers = callable<[boolean], Settings>("set_all_users");
 const setRequirePassword = callable<[boolean], Settings>("set_require_password");
 const setWorkers = callable<[number | null], Settings>("set_workers");
 const setDebugger = callable<[boolean], Settings>("set_debugger");
+const setHidden = callable<[string[] | null], Settings>("set_hidden");
 
 function errorText(e: unknown): string {
   const m = e instanceof Error ? e.message : String(e);
@@ -47,6 +51,8 @@ function Content() {
   const [reveal, setReveal] = useState(false);
   const [portText, setPortText] = useState("");
   const [pwText, setPwText] = useState("");
+  const [hideText, setHideText] = useState("");
+  const [showHidden, setShowHidden] = useState(false);
   const [workersDraft, setWorkersDraft] = useState<number | null>(null);
   const workersTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
 
@@ -233,6 +239,53 @@ function Content() {
             onChange={(v) => changeWorkers(s.cpus, v)}
           />
         </PanelSectionRow>
+      </PanelSection>
+      <PanelSection title="Hidden processes">
+        <PanelSectionRow>
+          Never listed in the remote UI. Names are matched without .exe, ignoring case; * matches
+          anything. A change restarts dowserd.
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <TextField
+            label="Hide a process name"
+            value={hideText}
+            onChange={(e) => setHideText(e.target.value)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            disabled={!hideText.trim()}
+            onClick={() => apply(setHidden([...s.hidden, hideText])).then(() => setHideText(""))}
+          >
+            Hide it
+          </ButtonItem>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={() => setShowHidden(!showHidden)}>
+            {showHidden ? "Hide the list" : `Show the list (${s.hidden.length})`}
+          </ButtonItem>
+        </PanelSectionRow>
+        {showHidden &&
+          s.hidden.map((p) => (
+            <PanelSectionRow key={p}>
+              <Field label={p}>
+                <DialogButton
+                  style={{ minWidth: "auto", padding: "0 0.75em" }}
+                  onClick={() => apply(setHidden(s.hidden.filter((x) => x !== p)))}
+                >
+                  Show
+                </DialogButton>
+              </Field>
+            </PanelSectionRow>
+          ))}
+        {s.hidden_custom && (
+          <PanelSectionRow>
+            <ButtonItem layout="below" onClick={() => apply(setHidden(null))}>
+              Reset to the default list
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
       </PanelSection>
     </>
   );

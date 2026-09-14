@@ -58,6 +58,12 @@ impl FakeMemory {
         me
     }
 
+    /// Makes the last region added executable (code).
+    pub fn executable(mut self) -> Self {
+        self.regions.last_mut().unwrap().0.exec = true;
+        self
+    }
+
     pub fn add_hole(&self, start: u64, end: u64) {
         self.holes.write().unwrap().push((start, end));
     }
@@ -149,6 +155,11 @@ impl Memory for FakeMemory {
 
     fn alive(&self) -> bool {
         self.alive.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn kill(&self) -> io::Result<()> {
+        FakeMemory::kill(self);
+        Ok(())
     }
 
     #[cfg(feature = "debugger")]

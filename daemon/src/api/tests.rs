@@ -59,6 +59,9 @@ fn heap(len: usize, values: &[(usize, i32)]) -> Vec<u8> {
 struct T {
     router: Router,
     mem: Arc<FakeMemory>,
+    // Only the catcher test (debugger) shuts the engine down.
+    #[cfg_attr(not(feature = "debugger"), allow(dead_code))]
+    engine: Arc<Engine>,
 }
 
 fn setup() -> T {
@@ -96,8 +99,14 @@ fn setup_features(mem: FakeMemory, data: Option<std::path::PathBuf>, disabled: &
     }
     engine.start_freezer();
     T {
-        router: router(engine, Some(PASS), None, Features::new(disabled, has_data)),
+        router: router(
+            engine.clone(),
+            Some(PASS),
+            None,
+            Features::new(disabled, has_data),
+        ),
         mem,
+        engine,
     }
 }
 
@@ -798,6 +807,32 @@ async fn saved_scans_and_all_types() {
     t.call("POST", "/api/reset", None).await;
     let (_, st) = t.call("GET", "/api/status", None).await;
     assert_eq!(st["saved"], json!([]));
+}
+
+#[tokio::test]
+async fn kill_ends_the_process() {
+    let t = setup();
+    let (s, _) = t.call("POST", "/api/kill", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "needs a process");
+    t.attach().await;
+    t.mem.set_read_delay(Duration::from_millis(20));
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/scan",
+            Some(json!({"type": "int32", "op": "any"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let (s, _) = t.call("POST", "/api/kill", None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "not while a job reads it");
+    t.call("POST", "/api/stop", None).await;
+    t.mem.set_read_delay(Duration::ZERO);
+    t.wait_idle().await;
+    let (s, _) = t.call("POST", "/api/kill", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, st) = t.call("GET", "/api/status", None).await;
+    assert_eq!(st["process"]["alive"], false);
 }
 
 #[tokio::test]
@@ -1782,16 +1817,24 @@ async fn find_what_writes() {
     let mut image = vec![0x90u8; 0x2000];
     image[..2].copy_from_slice(b"MZ");
     image[0x1000..0x1002].copy_from_slice(&[0x89, 0x10]);
+    // Its caller: call rel32 at 0x2100, so the return address is 0x2105.
+    image[0x1100] = 0xe8;
+    // The stack: a code address that follows no call (skipped), then the return address.
+    let mut stack = vec![0u8; 0x1000];
+    stack[0x800..0x808].copy_from_slice(&0x2002u64.to_le_bytes());
+    stack[0x810..0x818].copy_from_slice(&0x2105u64.to_le_bytes());
     let t = setup_with(
         FakeMemory::new()
             .with_file(0x1000, image, "/games/Game.exe")
-            .with_region(BASE, vec![0u8; 0x1000]),
+            .executable()
+            .with_region(BASE, stack),
     );
     let mut regs = Regs {
         rip: 0x2002,
         ..Regs::default()
     };
     regs.gpr[0] = BASE + 0x40;
+    regs.gpr[4] = BASE + 0x800;
     t.mem.set_watch_hits(vec![RawHit { tid: 7, regs }; 3]);
     let body = json!({"address": "0x10040", "kind": "write", "seconds": 1});
     let (s, _) = t.call("POST", "/api/trace", Some(body.clone())).await;
@@ -1843,6 +1886,10 @@ async fn find_what_writes() {
     );
     assert_eq!(it["count"], 3);
     assert_eq!(it["latest"][0], json!({"name": "rax", "value": "0x10040"}));
+    assert_eq!(
+        it["stacks"],
+        json!([{"count": 3, "frames": [{"address": "0x2105", "static": "Game.exe+0x1105"}]}])
+    );
 
     // Stop ends a long watch early.
     let (s, _) = t
@@ -1988,7 +2035,8 @@ async fn pointer_catcher_hooks_and_restores_the_code() {
             .with_file(0x1000, image, "/games/Game.exe")
             .with_region(HEAP, heap)
             .with_spare_page(PAGE)
-            .with_spare_page(PAGE + 0x1000),
+            .with_spare_page(PAGE + 0x1000)
+            .with_spare_page(PAGE + 0x2000),
         Some(dir.to_path_buf()),
     );
     t.attach().await;
@@ -2045,6 +2093,21 @@ async fn pointer_catcher_hooks_and_restores_the_code() {
     );
     let (_, v) = t.call("GET", "/api/vars", None).await;
     assert_eq!(v[0]["catch"]["installed"], true);
+    let hook = &v[0]["catch"]["hook"];
+    assert_eq!(hook["slot"], format!("0x{PAGE:x}"));
+    assert_eq!(hook["original"][0]["address"], "0x1200");
+    assert_eq!(
+        hook["patch"][0]["bytes"].as_str().unwrap().len(),
+        14,
+        "e9 + rel32"
+    );
+    assert!(
+        hook["patch"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("jmp")
+    );
+    assert_eq!(hook["stub"][0]["text"], format!("mov [{PAGE:X}h],rax"));
 
     // Saved with the list as a definition; loading does not install it.
     t.call("POST", "/api/files/watch", Some(json!({"name": "c"})))
@@ -2063,6 +2126,25 @@ async fn pointer_catcher_hooks_and_restores_the_code() {
     assert_eq!(read(0x1200, 1), [0xe9]);
     t.call("POST", "/api/detach", None).await;
     assert_eq!(read(0x1200, 6), code);
+
+    // And so does dowserd stopping (SIGTERM), also while a game is paused.
+    t.attach().await;
+    t.call(
+        "PUT",
+        "/api/vars/obj",
+        Some(json!({"catch": {"code": "Game.exe+0x200", "register": "rax"}})),
+    )
+    .await;
+    t.call("POST", "/api/vars/obj/install", None).await;
+    t.call("POST", "/api/pause", Some(json!({"paused": true})))
+        .await;
+    assert_eq!(read(0x1200, 1), [0xe9]);
+    let e = t.engine.clone();
+    tokio::task::spawn_blocking(move || e.shutdown())
+        .await
+        .unwrap();
+    assert_eq!(read(0x1200, 6), code);
+    assert!(!t.mem.is_paused());
 }
 
 mod features;

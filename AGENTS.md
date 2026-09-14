@@ -63,6 +63,7 @@ Never run `git commit` or `git push` unless the user asks.
 | `make e2e` | end-to-end test against a real process in Docker |
 | `make dev` | daemon, UI and a test target in Docker at `localhost:8787` |
 | `make plugin` | static musl daemon, UI and plugin, zipped into `build/dowser.zip` |
+| `make deck-dev` | run this build's daemon on the Deck on port 8788, until Ctrl+C |
 
 - Memory logic is tested against the fake memory (cargo feature `fake`), which runs on any OS.
   API tests drive the router with it. Each route needs a test and an entry in
@@ -110,6 +111,8 @@ change spans several.
 - Docker on Apple Silicon emulates amd64, which changes `/proc/<pid>/maps` and makes debug
   registers unreliable. Run e2e natively. Proton, Wine and real games can only be checked on a
   Deck. Say so instead of claiming they work.
+- Only one tracer can attach to a process. Detach the plugin's dowserd from the game before
+  `make deck-dev`.
 - pnpm enforces a minimum release age. Widen a version range instead of adding an exclusion.
 
 ## Docs

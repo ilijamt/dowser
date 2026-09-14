@@ -22,6 +22,7 @@ import { useScanStore } from './stores/scan'
 import { useSessionStore } from './stores/session'
 import { useToolsStore, type Tool } from './stores/tools'
 import { useWatchStore } from './stores/watch'
+import { useTraceStore } from './stores/trace'
 import { SECTIONS, closeTool, reveal } from './actions'
 import { steady } from './poll'
 import { UNDO_GROUP, forgetUndo, takeUndo, useGuard, type UndoDetail } from './composables/guard'
@@ -32,6 +33,7 @@ const scan = useScanStore()
 const daemon = useDaemonStore()
 const watchStore = useWatchStore()
 const tools = useToolsStore()
+const trace = useTraceStore()
 
 const TOOLS: { id: Tool; label: string }[] = [
   { id: 'memory', label: 'Memory viewer' },
@@ -39,6 +41,9 @@ const TOOLS: { id: Tool; label: string }[] = [
   { id: 'pointers', label: 'Pointer scan' },
 ]
 const offered = computed(() => TOOLS.filter((t) => daemon.has(t.id)))
+// The trace card is named after its last watch; the button says the same.
+const toolLabel = (t: { id: Tool; label: string }) =>
+  t.id === 'trace' && trace.view?.kind === 'access' ? 'Find what accesses' : t.label
 const anyOpen = computed(() => offered.value.some((t) => tools.open[t.id]))
 const toggleTool = (t: Tool) => (tools.open[t] ? closeTool(t) : void reveal(t))
 
@@ -60,6 +65,15 @@ function detach(e: Event) {
     watchStore.items = []
     void s.loadProcesses()
   })
+}
+
+function kill(e: Event) {
+  confirm(
+    e,
+    `Kill ${proc.value?.name}? It ends at once: progress the game has not saved is lost. Results and the address list stay until you attach again.`,
+    'Kill game',
+    () => daemon.kill(),
+  )
 }
 
 const undoDetail = (m: ToastMessageOptions) => m.detail as UndoDetail
@@ -142,6 +156,16 @@ watch(
           title="Stop the game (SIGSTOP) until you resume it"
           @click="daemon.setPaused(true)"
         />
+        <Button
+          v-if="proc && proc.alive !== false"
+          label="Kill game"
+          size="small"
+          severity="danger"
+          text
+          :disabled="daemon.running"
+          title="End the game process at once (SIGKILL)"
+          @click="kill"
+        />
         <Button label="Disconnect" size="small" severity="secondary" text @click="s.disconnect()" />
       </div>
     </template>
@@ -200,7 +224,7 @@ watch(
             v-for="t in offered"
             :id="`open-${SECTIONS[t.id]}`"
             :key="t.id"
-            :label="t.label"
+            :label="toolLabel(t)"
             size="small"
             :severity="tools.open[t.id] ? undefined : 'secondary'"
             outlined

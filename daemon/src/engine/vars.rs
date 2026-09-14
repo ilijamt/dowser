@@ -26,6 +26,10 @@ pub struct CatchInfo {
     #[serde(flatten)]
     pub def: CatchDef,
     pub installed: bool,
+    /// While installed: the code the hook replaced and what replaced it.
+    #[cfg(feature = "debugger")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hook: Option<catchers::HookCode>,
 }
 
 /// Catcher definitions by variable name.
@@ -118,6 +122,8 @@ impl Engine {
                         catch: st.catchers.defs.get(name).map(|d| CatchInfo {
                             def: d.clone(),
                             installed: st.catchers.installed(name),
+                            #[cfg(feature = "debugger")]
+                            hook: st.catchers.hook_code(name),
                         }),
                     };
                     (item, l.clone())

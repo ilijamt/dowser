@@ -92,7 +92,7 @@ const where = (it: TraceItem) => it.static ?? it.address
               <th scope="col">Instruction</th>
               <th scope="col">Access</th>
               <th scope="col">Effective address</th>
-              <th scope="col"><span class="sr-only">Registers</span></th>
+              <th scope="col"><span class="sr-only">Details</span></th>
             </tr>
           </thead>
           <tbody>
@@ -107,7 +107,8 @@ const where = (it: TraceItem) => it.static ?? it.address
                 <td class="mono">{{ it.effective ?? '–' }}</td>
                 <td>
                   <Button
-                    :label="open[it.address] ? 'Hide registers' : 'Registers'"
+                    :label="open[it.address] ? 'Hide details' : 'Details'"
+                    :title="'Registers and the code that called it'"
                     size="small"
                     text
                     :aria-expanded="!!open[it.address]"
@@ -146,6 +147,18 @@ const where = (it: TraceItem) => it.static ?? it.address
                       </tr>
                     </tbody>
                   </table>
+                  <h4 class="small sub">Called from</h4>
+                  <p v-if="!it.stacks?.length" class="muted small">No return addresses found on the stack.</p>
+                  <template v-else>
+                    <p class="muted small">
+                      Return addresses on the stack, innermost first: the code that called this one. Found by looking
+                      for code addresses right after a call, so a stale one can slip in further down.
+                    </p>
+                    <ol v-for="(s, i) in it.stacks" :key="i" class="stack mono">
+                      <li class="muted">{{ s.count.toLocaleString() }} {{ s.count === 1 ? 'hit' : 'hits' }}</li>
+                      <li v-for="f in s.frames" :key="f.address">{{ f.static ?? f.address }}</li>
+                    </ol>
+                  </template>
                 </td>
               </tr>
             </template>
@@ -196,6 +209,16 @@ const where = (it: TraceItem) => it.static ?? it.address
 .small {
   font-size: var(--text-meta);
   margin: 0 0 0.5rem;
+}
+.sub {
+  margin: 0.75rem 0 0.25rem;
+  font-weight: 600;
+}
+.stack {
+  list-style: none;
+  margin: 0 0 0.5rem;
+  padding: 0;
+  font-size: var(--text-meta);
 }
 .sr-only {
   position: absolute;

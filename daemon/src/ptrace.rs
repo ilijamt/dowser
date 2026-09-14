@@ -8,6 +8,7 @@ use std::mem::{MaybeUninit, offset_of};
 use std::time::{Duration, Instant};
 
 use crate::inject::{PAGE, free_near};
+use crate::maps::Region;
 use crate::memory::{Memory, ProcMemory};
 use crate::regs::Regs;
 use crate::trace::{RawHit, Request, Tracee};
@@ -19,6 +20,10 @@ type Req = libc::c_int;
 type Req = libc::c_uint;
 
 const PTRACE_EVENT_STOP: i32 = 128;
+const PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG: Req = 0x4210;
+const PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG: Req = 0x4211;
+const TRAP_BRKPT: i32 = 1;
+const TRAP_TRACE: i32 = 2;
 const TRAP_HWBKPT: i32 = 4;
 
 fn dr_offset(i: usize) -> usize {
@@ -165,11 +170,63 @@ fn exited(status: i32) -> bool {
     libc::WIFEXITED(status) || libc::WIFSIGNALED(status)
 }
 
-/// Threads of a process traced by this thread. Dropping it detaches every one and hands
-/// back any signal that arrived while it was stopped, so the game never loses one.
+/// Threads of a process traced by this thread. Dropping it detaches every one and sends
+/// again any signal that arrived while one was being stepped, so the game never loses one.
 pub struct Stopped {
+    pid: i32,
     tids: Vec<i32>,
     pending: HashMap<i32, i32>,
+    /// Threads single-stepped in this session, checked for a trap left queued at detach.
+    stepped: HashSet<i32>,
+}
+
+/// Signals raised by the instruction itself: running it again raises them again, so they
+/// are not sent a second time.
+fn synchronous(sig: i32) -> bool {
+    matches!(
+        sig,
+        libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE | libc::SIGTRAP | libc::SIGSYS
+    )
+}
+
+/// A thread's syscall user dispatch setting (`struct ptrace_sud_config`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SudConfig {
+    mode: u64,
+    selector: u64,
+    offset: u64,
+    len: u64,
+}
+
+/// Wine can turn on syscall user dispatch to catch system calls made by Windows code;
+/// then a `syscall` outside its allowed range raises SIGSYS instead of running. None when
+/// the kernel has no such setting or it is off.
+fn sud_config(tid: i32) -> Option<SudConfig> {
+    let mut c = SudConfig::default();
+    // SAFETY: GET writes a ptrace_sud_config of the size passed as addr.
+    let got = unsafe {
+        ptrace(
+            PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG,
+            tid,
+            size_of::<SudConfig>(),
+            &mut c as *mut _ as usize,
+        )
+    };
+    (got.is_ok() && c.mode != 0).then_some(c)
+}
+
+fn set_sud_config(tid: i32, c: &SudConfig) -> io::Result<()> {
+    // SAFETY: SET reads a ptrace_sud_config of the size passed as addr.
+    unsafe {
+        ptrace(
+            PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG,
+            tid,
+            size_of::<SudConfig>(),
+            c as *const _ as usize,
+        )
+    }
+    .map(|_| ())
 }
 
 impl Stopped {
@@ -186,8 +243,10 @@ impl Stopped {
     /// error fails when `strict` is set or nothing was seized yet.
     fn seize(pid: i32, strict: bool) -> io::Result<Self> {
         let mut s = Self {
+            pid,
             tids: Vec::new(),
             pending: HashMap::new(),
+            stepped: HashSet::new(),
         };
         for tid in threads(pid)? {
             // SAFETY: SEIZE attaches without stopping; TRACECLONE follows new threads.
@@ -219,8 +278,12 @@ impl Stopped {
         }
     }
 
-    /// Waits up to 2 s until every thread in `waiting` has stopped or exited. A thread
-    /// started meanwhile is waited for too; a signal for the game is kept for detach.
+    /// Waits up to 2 s until every thread in `waiting` has stopped at the stop
+    /// `PTRACE_INTERRUPT` asked for, or exited. Only that stop counts: a seized thread
+    /// reports a signal or a new thread first when one comes before it, and the asked-for
+    /// stop is still queued then, so stepping such a thread would only run into it. A
+    /// signal for the game is delivered at once; a thread started meanwhile is waited for
+    /// too.
     fn wait_stopped(&mut self, mut waiting: HashSet<i32>) -> io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(2);
         while !waiting.is_empty() {
@@ -242,29 +305,40 @@ impl Stopped {
             if !libc::WIFSTOPPED(status) {
                 continue;
             }
-            let sig = libc::WSTOPSIG(status);
-            let event = status >> 16;
-            if event == libc::PTRACE_EVENT_CLONE {
-                // The parent stopped at the clone; the child reports its own stop.
-                if let Some(child) = new_thread(tid)
-                    && !self.tids.contains(&child)
-                {
-                    self.tids.push(child);
-                    waiting.insert(child);
-                }
-            } else if event == 0 && sig != libc::SIGTRAP {
-                // A signal for the game: keep it for detach.
-                self.pending.insert(tid, sig);
-            }
             self.add(tid);
-            waiting.remove(&tid);
+            let sig = libc::WSTOPSIG(status);
+            match status >> 16 {
+                PTRACE_EVENT_STOP => {
+                    waiting.remove(&tid);
+                }
+                libc::PTRACE_EVENT_CLONE => {
+                    // The child is traced already and reports its own stop.
+                    if let Some(child) = new_thread(tid)
+                        && !self.tids.contains(&child)
+                    {
+                        self.tids.push(child);
+                        waiting.insert(child);
+                    }
+                    cont(tid, 0);
+                }
+                0 if sig == libc::SIGTRAP
+                    && matches!(si_code(tid), Ok(TRAP_BRKPT | TRAP_TRACE | TRAP_HWBKPT)) =>
+                {
+                    // A step or watchpoint trap of ours that was still on its way.
+                    cont(tid, 0);
+                }
+                0 => cont(tid, sig),
+                _ => cont(tid, 0),
+            }
         }
         Ok(())
     }
 
     /// One instruction of `tid`; a signal that interrupts it is kept for detach.
     fn step(&mut self, tid: i32) -> io::Result<()> {
-        for _ in 0..8 {
+        self.stepped.insert(tid);
+        let start = raw_regs(tid)?.rip;
+        for _ in 0..16 {
             // SAFETY: SINGLESTEP runs one instruction of a stopped tracee.
             unsafe { ptrace(libc::PTRACE_SINGLESTEP, tid, 0, 0) }?;
             let mut status = 0;
@@ -277,10 +351,31 @@ impl Stopped {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "the thread exited"));
             }
             let sig = libc::WSTOPSIG(status);
-            if sig == libc::SIGTRAP {
-                return Ok(());
+            match status >> 16 {
+                // The step trap. (Stepping over `syscall` reports TRAP_BRKPT, other
+                // instructions TRAP_TRACE, so si_code does not tell them apart.)
+                0 if sig == libc::SIGTRAP => return Ok(()),
+                // A signal for the game: kept, and sent again after detach. When the
+                // instruction ran already (it may have raised the signal, as a blocked
+                // syscall does), the step is over: stepping again would run the next one.
+                0 => {
+                    self.pending.insert(tid, sig);
+                    if raw_regs(tid)?.rip != start {
+                        return Ok(());
+                    }
+                }
+                libc::PTRACE_EVENT_CLONE => {
+                    // The instruction started a thread: stop that one too, then finish.
+                    if let Some(child) = new_thread(tid)
+                        && !self.tids.contains(&child)
+                    {
+                        self.tids.push(child);
+                        self.wait_stopped(HashSet::from([child]))?;
+                    }
+                }
+                // Any other stop (an interrupt or group-stop) came before the step ran.
+                _ => {}
             }
-            self.pending.insert(tid, sig);
         }
         Err(io::Error::other("the thread kept receiving signals"))
     }
@@ -309,19 +404,35 @@ impl Stopped {
     /// Runs `mmap(addr, len, RWX, PRIVATE|ANONYMOUS|FIXED_NOREPLACE, -1, 0)` in the game
     /// on its first thread, writing `syscall` over the 2 bytes at its RIP for the
     /// moment. Returns the kernel's result (an address, or -errno).
-    pub fn mmap(&mut self, mem: &dyn Memory, addr: u64, len: u64) -> io::Result<i64> {
-        const MAP_FIXED_NOREPLACE: u64 = 0x100000;
+    pub fn mmap(&mut self, syscall_at: u64, addr: u64, len: u64) -> io::Result<i64> {
         let tid = *self
             .tids
             .first()
             .ok_or_else(|| io::Error::other("no thread to run the call on"))?;
         let saved = raw_regs(tid)?;
-        let mut code = [0u8; 2];
-        if mem.read_at(saved.rip, &mut code) != 2 {
-            return Err(io::Error::other("cannot read the code at the thread's RIP"));
+        // Off for this one call, then exactly as it was, whatever happens.
+        let sud = sud_config(tid);
+        if sud.is_some() {
+            set_sud_config(tid, &SudConfig::default())?;
         }
-        mem.write_at(saved.rip, &[0x0f, 0x05])?;
-        let mut r = saved;
+        let out = self.run_mmap(tid, &saved, syscall_at, addr, len);
+        if let Some(c) = &sud {
+            set_sud_config(tid, c)?;
+        }
+        out
+    }
+
+    fn run_mmap(
+        &mut self,
+        tid: i32,
+        saved: &libc::user_regs_struct,
+        syscall_at: u64,
+        addr: u64,
+        len: u64,
+    ) -> io::Result<i64> {
+        const MAP_FIXED_NOREPLACE: u64 = 0x100000;
+        let mut r = *saved;
+        r.rip = syscall_at;
         r.rax = 9; // mmap
         // -1: not inside a syscall, so the kernel does not restart one around ours.
         r.orig_rax = u64::MAX;
@@ -334,22 +445,157 @@ impl Stopped {
         let ran = set_regs(tid, &r)
             .and_then(|()| self.step(tid))
             .and_then(|()| raw_regs(tid));
-        // Put everything back whatever happened.
-        let restored = mem.write_at(saved.rip, &code);
-        let reset = set_regs(tid, &saved);
+        // Put the registers back whatever happened.
+        let reset = set_regs(tid, saved);
         let out = ran?;
-        restored?;
         reset?;
+        let sig = self.pending.get(&tid).copied();
+        if out.rip != syscall_at + 2 || sig == Some(libc::SIGSYS) {
+            if sig == Some(libc::SIGSYS) {
+                self.pending.remove(&tid);
+            }
+            let msg = format!(
+                "the injected mmap did not run (thread {tid}, rip {:+}, rax {:#x}, signal {}); nothing was changed in the game",
+                out.rip.wrapping_sub(syscall_at) as i64,
+                out.rax,
+                sig.unwrap_or(0),
+            );
+            eprintln!("dowserd: {msg}");
+            return Err(io::Error::other(msg));
+        }
         Ok(out.rax as i64)
     }
+
+    /// Takes a SIGTRAP or SIGSYS that stepping left queued for `tid`, so the game never
+    /// gets it: the kernel queues a step trap after a `syscall` even when a seccomp
+    /// filter refused the call, and under Wine that trap becomes an unhandled
+    /// EXCEPTION_SINGLE_STEP that kills the game.
+    fn drain(&mut self, tid: i32) {
+        let ours = (1u64 << (libc::SIGTRAP - 1)) | (1u64 << (libc::SIGSYS - 1));
+        for _ in 0..4 {
+            if deliverable_signals(self.pid, tid) & ours == 0 {
+                return;
+            }
+            // With one of them queued and not blocked, the resumed thread stops to take
+            // it before it runs an instruction.
+            cont(tid, 0);
+            let Some(status) = wait_for(tid) else { return };
+            if !libc::WIFSTOPPED(status) {
+                self.tids.retain(|&t| t != tid);
+                return;
+            }
+            let sig = libc::WSTOPSIG(status);
+            if status >> 16 == 0 && sig != libc::SIGTRAP && sig != libc::SIGSYS {
+                self.pending.insert(tid, sig);
+            }
+        }
+    }
+}
+
+/// Signals queued for one thread and not blocked by it, as a mask (bit `sig - 1`).
+fn deliverable_signals(pid: i32, tid: i32) -> u64 {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/status")) else {
+        return 0;
+    };
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+            .unwrap_or(0)
+    };
+    field("SigPnd:") & !field("SigBlk:")
+}
+
+/// The next status of `tid`; if it does not stop within 100 ms it is interrupted, so a
+/// thread is never left running when a stop was expected.
+fn wait_for(tid: i32) -> Option<i32> {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let mut status = 0;
+    loop {
+        // SAFETY: waitpid on one of our tracees.
+        let r = unsafe {
+            libc::waitpid(
+                tid,
+                &mut status,
+                libc::__WALL | libc::__WNOTHREAD | libc::WNOHANG,
+            )
+        };
+        if r == tid {
+            return Some(status);
+        }
+        if r < 0 {
+            return None;
+        }
+        if Instant::now() > deadline {
+            // SAFETY: INTERRUPT stops a seized thread; then wait for that stop.
+            let _ = unsafe { ptrace(libc::PTRACE_INTERRUPT, tid, 0, 0) };
+            let r = unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::__WNOTHREAD) };
+            return (r == tid).then_some(status);
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+}
+
+/// A `syscall` instruction (0f 05) in Linux code of the process, to run an injected call
+/// from. Proton's Wine has a seccomp filter that refuses system calls made from Windows
+/// code, so the call must not run at a game thread's RIP; jumping to an existing one also
+/// means no game code is written. A Linux library (`.so`) comes first; a process without
+/// one (a static binary) uses any file-backed code that is not a Windows image.
+fn find_syscall(mem: &dyn Memory, regions: &[Region]) -> io::Result<u64> {
+    let windows = |p: &str| {
+        let p = p.to_ascii_lowercase();
+        [
+            ".dll", ".exe", ".drv", ".sys", ".ocx", ".cpl", ".acm", ".ax",
+        ]
+        .iter()
+        .any(|e| p.ends_with(e))
+    };
+    let code: Vec<&Region> = regions
+        .iter()
+        .filter(|r| r.read && r.exec && r.path.starts_with('/') && !windows(&r.path))
+        .collect();
+    let libs = code.iter().filter(|r| r.path.contains(".so"));
+    let rest = code.iter().filter(|r| !r.path.contains(".so"));
+    let mut buf = vec![0u8; 64 << 10];
+    for r in libs.chain(rest) {
+        let mut at = r.start;
+        while at < r.end {
+            let want = ((r.end - at) as usize).min(buf.len());
+            let got = mem.read_at(at, &mut buf[..want]);
+            if got < 2 {
+                break;
+            }
+            if let Some(i) = buf[..got].windows(2).position(|w| w == [0x0f, 0x05]) {
+                return Ok(at + i as u64);
+            }
+            // Overlap by one byte so a pair across two reads is still seen.
+            at += got as u64 - 1;
+        }
+    }
+    Err(io::Error::other(
+        "no syscall instruction in the game's Linux code",
+    ))
 }
 
 impl Drop for Stopped {
     fn drop(&mut self) {
+        for tid in self.stepped.clone() {
+            if self.tids.contains(&tid) {
+                self.drain(tid);
+            }
+        }
         for &tid in &self.tids {
-            let give = self.pending.get(&tid).copied().unwrap_or(0);
-            // SAFETY: DETACH a stopped tracee, passing on its pending signal.
-            let _ = unsafe { ptrace(libc::PTRACE_DETACH, tid, 0, give as usize) };
+            // SAFETY: DETACH a stopped tracee.
+            let _ = unsafe { ptrace(libc::PTRACE_DETACH, tid, 0, 0) };
+        }
+        // A signal passed with DETACH is dropped unless the thread sits in that signal's
+        // own stop, which a stepped thread does not; so send it again instead.
+        for (&tid, &sig) in &self.pending {
+            if !synchronous(sig) {
+                // SAFETY: tgkill sends a signal to one thread of the game.
+                unsafe { libc::syscall(libc::SYS_tgkill, self.pid, tid, sig) };
+            }
         }
     }
 }
@@ -491,10 +737,12 @@ fn on_own_thread<T: Send>(f: impl FnOnce() -> io::Result<T> + Send) -> io::Resul
 
 impl ProcMemory {
     fn alloc_near_here(&self, near: u64) -> io::Result<u64> {
-        let mapped: Vec<(u64, u64)> = self.regions()?.iter().map(|r| (r.start, r.end)).collect();
+        let regions = self.regions()?;
+        let mapped: Vec<(u64, u64)> = regions.iter().map(|r| (r.start, r.end)).collect();
+        let syscall_at = find_syscall(self, &regions)?;
         let mut st = Stopped::new(self.pid())?;
         for at in free_near(near, &mapped).into_iter().take(16) {
-            let got = st.mmap(self, at, PAGE)?;
+            let got = st.mmap(syscall_at, at, PAGE)?;
             if got == at as i64 {
                 return Ok(at);
             }

@@ -191,7 +191,24 @@ export interface VarItem {
   /** Where it points now; null when it does not resolve. */
   address: string | null
   /** A pointer catcher: the register caught when the code at `code` runs. */
-  catch?: { code: string; register: string; installed: boolean }
+  catch?: { code: string; register: string; installed: boolean; hook?: HookCode }
+}
+
+export interface CodeLine {
+  address: string
+  /** Hex, space-separated. */
+  bytes: string
+  /** Intel syntax. */
+  text: string
+}
+
+/** What an installed catcher changed: the game's instructions, their replacement, the stub. */
+export interface HookCode {
+  /** Where the caught register is kept. */
+  slot: string
+  original: CodeLine[]
+  patch: CodeLine[]
+  stub: CodeLine[]
 }
 
 export type TraceKind = 'write' | 'access'
@@ -213,6 +230,8 @@ export interface TraceItem {
   effective: string | null
   first: Reg[]
   latest: Reg[]
+  /** Call stacks at the hits: return addresses found on the stack, innermost first. */
+  stacks: { count: number; frames: { address: string; static?: string }[] }[]
 }
 
 export interface TraceView {
@@ -358,6 +377,7 @@ export const api = {
   tabs: tabRoutes('/api/tabs'),
   detach: () => request<void>('POST', '/api/detach'),
   pause: (paused: boolean) => request<void>('POST', '/api/pause', { paused }),
+  kill: () => request<void>('POST', '/api/kill'),
   saveScan: (tab: number | undefined, name: string) => request<void>('POST', `/api/saved${t(tab)}`, { name }),
   deleteSaved: (tab: number | undefined, name: string) =>
     request<void>('DELETE', `/api/saved/${encodeURIComponent(name)}${t(tab)}`),
