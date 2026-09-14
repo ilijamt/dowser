@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, reactive, ref, watch } from 'vue'
 import { api, type PathItem, type PointerOptions, type PointerTargets, type ValueType } from '../api'
 import { useSavedFiles } from '../composables/savedFiles'
+import { steady } from '../poll'
 import { useDaemonStore } from './daemon'
 import { useSessionStore } from './session'
 
@@ -27,7 +28,7 @@ export const usePointerStore = defineStore('pointers', () => {
     enabled: () => daemon.has('files') && daemon.has('pointers'),
   })
 
-  const tabs = computed(() => daemon.status?.pointers ?? [])
+  const tabs = steady(() => daemon.status?.pointers ?? [])
   const info = computed(() => tabs.value.find((t) => t.id === tab.value) ?? null)
   /** The active tab, unless it is empty (an empty tab reports zeros). */
   const result = computed(() => {
@@ -70,6 +71,8 @@ export const usePointerStore = defineStore('pointers', () => {
       offset.value = 0
       void load()
     },
+    // Also at once: the store may start after status already lists paths (kept across a reload).
+    { immediate: true },
   )
   watch(type, () => void load())
   watch(
@@ -77,10 +80,12 @@ export const usePointerStore = defineStore('pointers', () => {
     () => (targets.value = null),
   )
 
+  const act = (fn: () => Promise<unknown>) => daemon.act(fn, 'pointers')
+
   async function loadTargets() {
     const id = tab.value
     targetsBusy.value = true
-    await daemon.act(async () => {
+    await act(async () => {
       const t = await api.pointerTargets(id)
       if (id === tab.value) targets.value = t
     })
@@ -93,11 +98,11 @@ export const usePointerStore = defineStore('pointers', () => {
     type.value = t
   }
 
-  const start = (o: PointerOptions) => daemon.act(() => api.pointerScan(tab.value, address.value.trim(), o))
+  const start = (o: PointerOptions) => act(() => api.pointerScan(tab.value, address.value.trim(), o))
   const stop = () => daemon.stopJob()
   function rescan(by: { address: string; seconds?: number } | { value: string }) {
     checking.value = 'address' in by ? (by.seconds ?? 0) : 0
-    return daemon.act(() =>
+    return act(() =>
       api.rescanPointers(
         tab.value,
         'address' in by
@@ -106,22 +111,22 @@ export const usePointerStore = defineStore('pointers', () => {
       ),
     )
   }
-  const clear = () => daemon.act(() => api.clearPointers(tab.value))
+  const clear = () => act(() => api.clearPointers(tab.value))
   const addTab = () =>
-    daemon.act(async () => {
+    act(async () => {
       tab.value = (await api.pointerTabs.add()).id
     })
-  const closeTab = () => daemon.act(() => api.pointerTabs.close(tab.value))
-  const renameTab = (name: string) => daemon.act(() => api.pointerTabs.rename(tab.value, name))
+  const closeTab = () => act(() => api.pointerTabs.close(tab.value))
+  const renameTab = (name: string) => act(() => api.pointerTabs.rename(tab.value, name))
   const save = (name: string) =>
-    daemon.act(async () => {
+    act(async () => {
       await api.savePointers(tab.value, name.trim())
       await loadFiles()
     })
-  const loadFile = (name: string) => daemon.act(() => api.loadPointers(tab.value, name))
-  const compare = (name: string) => daemon.act(() => api.comparePointers(tab.value, name))
+  const loadFile = (name: string) => act(() => api.loadPointers(tab.value, name))
+  const compare = (name: string) => act(() => api.comparePointers(tab.value, name))
   const deleteFile = (name: string) =>
-    daemon.act(async () => {
+    act(async () => {
       await api.deleteFile('pointers', name)
       await loadFiles()
     })

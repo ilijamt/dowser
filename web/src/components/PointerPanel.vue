@@ -5,9 +5,12 @@ import Message from 'openvue/message'
 import ProgressBar from 'openvue/progressbar'
 import Select from 'openvue/select'
 import type { PointerStatus } from '../api'
-import { formatDuration, percent } from '../format'
+import { closeTool } from '../actions'
+import { formatDuration, percent, sentence } from '../format'
 import { usePointerStore } from '../stores/pointers'
 import { useDaemonStore } from '../stores/daemon'
+import ErrorNote from './ErrorNote.vue'
+import HelpNote from './HelpNote.vue'
 import PathTable from './PathTable.vue'
 import PointerRescanForm from './PointerRescanForm.vue'
 import PointerScanForm from './PointerScanForm.vue'
@@ -33,6 +36,9 @@ const compareOptions = computed(() => p.files.map((f) => f.name).filter((n) => n
 
 const describe = (t: PointerStatus) =>
   t.count || t.address || t.file || t.durationMs ? t.count.toLocaleString() : 'new'
+
+const pathsLost = (t: PointerStatus) =>
+  t.count ? `Its ${t.count.toLocaleString()} ${t.count === 1 ? 'path is' : 'paths are'} lost.` : ''
 
 const summary = computed(() => {
   if (p.running) {
@@ -63,6 +69,54 @@ const summary = computed(() => {
   <section id="pointer-scan" class="card pointers">
     <header class="toolbar">
       <h2>Pointer scan</h2>
+      <SavedLists
+        v-if="daemon.has('files')"
+        kind="pointers"
+        :files="p.files"
+        :error="p.filesError"
+        :can-save="!!info?.count"
+        save-label="Save these paths as"
+        :suggest="p.info?.file"
+        load-label="Load into this tab"
+        load-title="Replaces this tab's paths"
+        :replaces="info?.count ? `this tab's ${info.count.toLocaleString()} ${info.count === 1 ? 'path' : 'paths'}` : ''"
+        :disabled="p.running"
+        @save="p.save"
+        @load="p.loadFile"
+        @remove="p.deleteFile"
+        @uploaded="p.loadFiles"
+      >
+        <form v-if="info?.count && compareOptions.length" class="row" @submit.prevent="p.compare(compareWith)">
+          <div class="field">
+            <label id="ps-compare-label" for="ps-compare">Keep only paths also in</label>
+            <Select
+              v-model="compareWith"
+              input-id="ps-compare"
+              :options="compareOptions"
+              placeholder="a saved list"
+            />
+          </div>
+          <Button
+            type="submit"
+            label="Compare"
+            size="small"
+            severity="secondary"
+            :disabled="p.running || !compareOptions.includes(compareWith)"
+          />
+          <small class="muted hint">
+            Saved a list in an earlier game session? Paths found in both sessions usually survive restarts.
+          </small>
+        </form>
+      </SavedLists>
+      <Button
+        label="Close"
+        size="small"
+        text
+        severity="secondary"
+        class="close"
+        aria-label="Close pointer scan"
+        @click="closeTool('pointers')"
+      />
     </header>
     <TabBar
       :tabs="p.tabs"
@@ -72,71 +126,34 @@ const summary = computed(() => {
       :describe="describe"
       :running="daemon.status?.pointerTab"
       running-title="Running"
-      new-label="New pointer scan"
+      kind="pointer scan"
       new-title="Another independent list of paths"
-      close-label="Close"
       :close-disabled="p.running"
+      :close-loses="pathsLost"
       @select="p.tab = $event"
       @add="p.addTab()"
       @rename="(_, name) => p.renameTab(name)"
       @close="p.closeTab()"
     />
-    <p class="muted intro">
-      Finds chains of pointers from a game module to an address. Unlike the address itself, a chain usually still
-      works after the game restarts. Use <em>Find pointers</em> on an address list entry, or type the address.
-    </p>
+    <HelpNote lead="Finds pointer chains from a game module to an address; a chain usually survives a restart.">
+      Unlike the address itself, a chain of pointers from a module usually still works after the game restarts. Use
+      <em>Find pointers</em> on an address list entry, or type the address. After a restart, attach to the new process
+      and rescan the paths below until a few are left.
+    </HelpNote>
 
     <PointerScanForm v-model:error="formError" />
     <PointerRescanForm v-if="info && !info.error?.startsWith('the pointer map')" />
 
-    <div v-if="daemon.has('files')" class="files">
-      <SavedLists
-        kind="pointers"
-        :files="p.files"
-        :error="p.filesError"
-        :can-save="!!info?.count"
-        save-label="Save these paths as"
-        :suggest="p.info?.file"
-        load-label="Load into this tab"
-        load-title="Replaces this tab's paths"
-        :disabled="p.running"
-        @save="p.save"
-        @load="p.loadFile"
-        @remove="p.deleteFile"
-        @uploaded="p.loadFiles"
-      />
-      <form v-if="info?.count && compareOptions.length" class="row" @submit.prevent="p.compare(compareWith)">
-        <div class="field">
-          <label for="ps-compare">Keep only paths also in</label>
-          <Select
-            v-model="compareWith"
-            input-id="ps-compare"
-            :options="compareOptions"
-            placeholder="a saved list"
-          />
-        </div>
-        <Button
-          type="submit"
-          label="Compare"
-          severity="secondary"
-          :disabled="p.running || !compareOptions.includes(compareWith)"
-        />
-        <small class="muted hint">
-          Saved a list in an earlier game session? Paths found in both sessions usually survive restarts.
-        </small>
-      </form>
-    </div>
-
     <Message v-if="formError" severity="error">{{ formError }}</Message>
-    <Message v-if="info?.error" severity="error">{{ info.error }}</Message>
+    <ErrorNote at="pointers" />
+    <Message v-if="info?.error" severity="error">{{ sentence(info.error) }}</Message>
     <Message v-else-if="info?.truncated" severity="warn">
-      Stopped at the path limit. Lower the depth or the largest offset, or pick a module, to see fewer and shorter
-      paths.
+      Stopped at the path limit. Lower Max level or Max offset, or pick a module in Starting in, to get fewer and
+      shorter paths.
     </Message>
     <Message v-else-if="noPaths" severity="info">
-      No paths found. Raise the largest offset (to 10000, say: a value deep in an array or a large object sits
-      thousands of bytes into it) or the number of pointers in a chain, and scan again. Some values have no stable
-      pointer at all.
+      No paths found. Raise Max offset (to 10000, say: a value deep in an array or a large object sits thousands of
+      bytes into it) or Max level, and scan again. Some values have no stable pointer at all.
     </Message>
     <Message v-else-if="info?.stopped" severity="warn">
       {{
@@ -167,14 +184,13 @@ const summary = computed(() => {
 </template>
 
 <style scoped>
+.close {
+  margin-left: auto;
+}
 .pointers {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
-}
-.intro {
-  margin: 0;
-  max-width: 60rem;
 }
 .row {
   display: flex;
@@ -187,14 +203,8 @@ const summary = computed(() => {
   gap: 0.3rem;
 }
 .field > label {
-  font-size: 0.85rem;
+  font-size: var(--text-meta);
   color: var(--p-text-muted-color);
-}
-.files {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 1.5rem;
-  align-items: end;
 }
 .hint {
   flex-basis: 100%;

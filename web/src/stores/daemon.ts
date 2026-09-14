@@ -1,8 +1,11 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { api, ApiError, type Feature, type Status } from '../api'
-import { usePoll } from '../poll'
-import { useSessionStore } from './session'
+import { steady, usePoll } from '../poll'
+import { useSessionStore, type ErrorPlace } from './session'
+
+/** Status poll interval while no job runs. */
+export const IDLE_MS = 3000
 
 type StatusListener = (s: Status | null) => Promise<void> | void
 
@@ -17,13 +20,13 @@ export const useDaemonStore = defineStore('daemon', () => {
   /** Numbers each refresh, so a slow reply for a tab left meanwhile cannot switch back. */
   let latest = 0
 
-  const proc = computed(() => status.value?.process ?? null)
+  const proc = steady(() => status.value?.process ?? null)
   /** The running job, if any: a scan in any tab, a pointer job or a trace. */
   const job = computed(() => status.value?.job ?? null)
   const running = computed(() => !!job.value)
   const scanning = computed(() => !!status.value?.scanning)
   const progress = computed(() => status.value?.progress ?? 0)
-  const features = computed<Feature[]>(() => status.value?.features ?? [])
+  const features = steady<Feature[]>(() => status.value?.features ?? [])
   const has = (f: Feature) => features.value.includes(f)
 
   /** Runs after every status refresh (awaited), and with null when polling stops. */
@@ -57,7 +60,10 @@ export const useDaemonStore = defineStore('daemon', () => {
     }
   }
 
-  const poll = usePoll(refresh, () => (running.value ? 200 : 3000), { enabled: () => session.connected })
+  const poll = usePoll(refresh, () => (running.value ? 200 : IDLE_MS), {
+    visibleOnly: true,
+    enabled: () => session.connected,
+  })
 
   function stop() {
     poll.stop()
@@ -74,14 +80,19 @@ export const useDaemonStore = defineStore('daemon', () => {
   }
 
   const reload = session.withReload(() => poll.start())
-  /** Runs an action, then refreshes status at once. */
-  function act(fn: () => Promise<unknown>) {
+  /** Runs an action, then refreshes status at once; a failure is shown at `at`. */
+  function act(fn: () => Promise<unknown>, at: ErrorPlace = '') {
     session.error = ''
-    return reload(fn)
+    return reload(fn, at)
   }
 
-  const attach = (pid: number) => act(() => api.attach(pid))
-  const detach = () => act(() => api.detach())
+  const attach = (pid: number) => act(() => api.attach(pid), 'processes')
+  const detach = () =>
+    act(async () => {
+      await api.detach()
+      // Until status reloads, pollers (memory viewer) must not ask about the released process.
+      if (status.value) status.value = { ...status.value, process: null }
+    })
   const setPaused = (paused: boolean) => act(() => api.pause(paused))
   /** Stops the running job, whichever it is. */
   const stopJob = () => act(() => api.stop())

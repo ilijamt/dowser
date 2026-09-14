@@ -30,7 +30,7 @@ export const useTraceStore = defineStore('trace', () => {
   }
 
   // Hits show up while it runs; one last load when it ends.
-  const poll = usePoll(load, 500)
+  const poll = usePoll(load, 500, { visibleOnly: true })
   watch(
     running,
     (on) => {
@@ -49,13 +49,13 @@ export const useTraceStore = defineStore('trace', () => {
     daemon.act(async () => {
       await api.startTrace(address, size, kind, seconds.value)
       await load()
-    })
+    }, 'trace')
   const stop = () => daemon.stopJob()
   const clear = () =>
     daemon.act(async () => {
       await api.clearTrace()
       view.value = null
-    })
+    }, 'trace')
 
   return { view, seconds, running, left, load, start, stop, clear }
 })

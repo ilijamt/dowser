@@ -46,6 +46,12 @@ export const needsValue = (op: Op) => !['any', 'changed', 'unchanged', 'increase
 // Integers show as two's complement hex of the type width.
 export function showValue(v: string | null, type: ValueType | null | undefined, hex: boolean): string {
   if (v === null || v === undefined) return '—'
+  // The daemon spells floats out in full (a denormal is 40 zeros and digits); show very small and
+  // very large ones with an exponent, as the memory inspector does. The daemon reads both back.
+  if (type === 'float32' || type === 'float64') {
+    const n = Number(v)
+    return Number.isFinite(n) && n !== 0 && (Math.abs(n) < 1e-6 || Math.abs(n) >= 1e21) ? String(n) : v
+  }
   if (!hex || !type || !isInt(type)) return v
   try {
     let n = BigInt(v)
@@ -131,7 +137,9 @@ export const isUserPointer = (v: bigint) => v >= 0x10000n && v < 0x8000_0000_000
 
 export const percent = (p: number) => Math.round(p * 100)
 
-export const formatDuration = (ms: number) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`)
+// The daemon reports whole milliseconds, so 0 means it took less than one.
+export const formatDuration = (ms: number) =>
+  ms < 1 ? 'under 1 ms' : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`
 
 /** Shortest text that reads back as the same float32. */
 function f32(x: number): string {
@@ -179,4 +187,49 @@ export function readPointer(bytes: (number | null)[], i: number, size: number): 
   const d = view(bytes, i, size)
   if (!d) return null
   return size === 4 ? BigInt(d.getUint32(0, true)) : d.getBigUint64(0, true)
+}
+
+/**
+ * A daemon message as a sentence ("a value is required" -> "A value is required."). One that
+ * starts with a quoted value or a name keeps it as it is.
+ */
+export function sentence(msg: string): string {
+  const m = msg.trim()
+  if (!m) return m
+  const s = /^[a-z]/.test(m) ? m[0].toUpperCase() + m.slice(1) : m
+  return /[.!?…)]$/.test(s) ? s : s + '.'
+}
+
+// The daemon names integer types as Rust does: i8, u8, ... u64.
+const RUST_INT = /\b([iu])(8|16|32|64)\b/
+
+/**
+ * A scan request's error with the way out, for the mistakes the form can explain: a missing
+ * value, a decimal or a too-large number for an integer type, letters in a number. Anything
+ * else comes back as a plain sentence.
+ */
+export function explainScanError(msg: string, hex: boolean, locked = false): string {
+  const m = sentence(msg)
+  if (/^a value is required/i.test(m)) return 'Type a value to search for.'
+  if (/^a second value is required/i.test(m)) return 'Type both ends of the range: From and To.'
+  const range = /^(-?\d+) is out of range for \w+ \((-?\d+)\.\.=(-?\d+)\)/.exec(m)
+  const rust = RUST_INT.exec(m)
+  if (range && rust) {
+    const t = `${rust[1] === 'u' ? 'uint' : 'int'}${rust[2]}` as ValueType
+    const [, v, min, max] = range
+    const wider = rust[2] === '64' ? '' : locked ? ' Reset to pick a larger type.' : ' Pick a larger type for bigger numbers.'
+    return `${v} does not fit in ${TYPE_LABELS[t]}, which holds ${min} to ${max}.${wider}`
+  }
+  const notInt = /^"(.*)" is not an integer/.exec(m)
+  if (notInt) {
+    const v = notInt[1]
+    if (hex) return `${v} is not a hex number. Hex is on: type hex digits only (0-9, A-F), or turn Hex off.`
+    if (/^[-+]?(\d+[.,]\d*|[.,]\d+|\d+(?=e))(e[-+]?\d+)?$/i.test(v))
+      return locked
+        ? `${v} is not a whole number. The type is fixed now: Reset, then pick Float or Double to search for decimals.`
+        : `${v} is not a whole number. Pick Float or Double to search for decimals.`
+    return `${v} is not a whole number. Type digits, or 0x and hex digits.`
+  }
+  if (/^".*" is not a number/.test(m)) return `${m} Type a number such as 1.5 or -20.`
+  return m
 }

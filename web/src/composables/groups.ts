@@ -1,4 +1,5 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { ask } from './ask'
 
 interface Grouped {
   id: number
@@ -22,8 +23,15 @@ const COLLAPSED_KEY = 'dowser.collapsedGroups'
  * (and changed groups).
  */
 export function useGroupedDrag<T extends Grouped>(items: () => T[], arrange: (next: T[]) => unknown) {
-  // Groups made with "New group" live here until an entry is moved into them.
+  // Groups made with "New group" live here, empty, until an entry is put in them; after that
+  // a group lasts as long as its entries do.
   const pending = ref<string[]>([])
+  watch(
+    () => new Set(items().map((it) => it.group)),
+    (used) => {
+      if (pending.value.some((g) => used.has(g))) pending.value = pending.value.filter((g) => !used.has(g))
+    },
+  )
   const collapsed = ref(new Set<string>(JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? '[]') as string[]))
 
   const sections = computed<Section<T>[]>(() => {
@@ -34,8 +42,8 @@ export function useGroupedDrag<T extends Grouped>(items: () => T[], arrange: (ne
       else map.set(it.group, [it])
     }
     for (const g of pending.value) if (!map.has(g)) map.set(g, [])
-    // Ungrouped entries need a section to be dropped into once groups exist.
-    if (map.size && !map.has('') && [...map.keys()].some(Boolean)) map.set('', [])
+    // Grouped entries need a section to be dropped out into.
+    if (items().length && !map.has('') && [...map.keys()].some(Boolean)) map.set('', [])
     return [...map].map(([name, items]) => ({ name, items }))
   })
   const grouped = computed(() => sections.value.some((s) => s.name))
@@ -48,18 +56,11 @@ export function useGroupedDrag<T extends Grouped>(items: () => T[], arrange: (ne
     localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...c]))
   }
 
-  function askName(title: string, current = ''): string | null {
-    const n = window.prompt(title, current)?.trim()
-    if (!n) return null
-    if (n.length > 32) {
-      window.alert('Group names are at most 32 characters.')
-      return null
-    }
-    return n
-  }
+  const askName = (title: string, ok: string, value = '') =>
+    ask({ title, label: 'Group name', value, ok, maxlength: 32 })
 
-  function newGroup() {
-    const n = askName('Name of the new group')
+  async function newGroup() {
+    const n = await askName('New group', 'Add group')
     if (n && !sections.value.some((s) => s.name === n)) pending.value = [...pending.value, n]
   }
 
@@ -69,8 +70,8 @@ export function useGroupedDrag<T extends Grouped>(items: () => T[], arrange: (ne
     void arrange(items().map((it) => (it.group === from ? { ...it, group: to } : it)))
   }
 
-  function renameGroup(name: string) {
-    const n = askName('Rename the group', name)
+  async function renameGroup(name: string) {
+    const n = await askName(`Rename ${name}`, 'Rename', name)
     if (n && n !== name) setGroup(name, n)
   }
 
@@ -134,21 +135,62 @@ export function useGroupedDrag<T extends Grouped>(items: () => T[], arrange: (ne
     void arrange(secs.flatMap((s) => s.items))
   }
 
-  /** Alt+Up/Down: moves the entry within its group. */
-  function nudge(e: KeyboardEvent, it: T, by: number) {
-    e.preventDefault()
+  // The neighbour in the same group `by` steps away, or -1; groups show in first-seen order,
+  // so entries of other groups in between are skipped.
+  function neighbour(list: T[], i: number, by: number) {
+    // The entry may be gone already (the menu outlives a Remove).
+    if (i < 0) return -1
+    let j = i + by
+    while (list[j] && list[j].group !== list[i].group) j += by
+    return list[j] ? j : -1
+  }
+  const canMove = (it: T, by: number) => {
+    const list = items()
+    return neighbour(list, list.findIndex((x) => x.id === it.id), by) >= 0
+  }
+
+  /** Moves the entry within its group: Alt+Up/Down, and Move up/down in the row menu (touch). */
+  function move(it: T, by: number) {
     const list = [...items()]
     const i = list.findIndex((x) => x.id === it.id)
-    let j = i + by
-    while (list[j] && list[j].group !== it.group) j += by
-    if (!list[j]) return
+    const j = neighbour(list, i, by)
+    if (j < 0) return
     list.splice(i, 1)
     list.splice(j, 0, it)
     void arrange(list)
   }
 
+  function nudge(e: KeyboardEvent, it: T, by: number) {
+    e.preventDefault()
+    move(it, by)
+  }
+
+  /** The row menu's Move to group, the touch path for dragging a row onto a group. */
+  async function moveToGroup(it: T, name: string) {
+    const groups = sections.value.map((s) => s.name).filter(Boolean)
+    const n = await ask({
+      title: `Move ${name} to a group`,
+      label: 'Group name',
+      value: it.group,
+      ok: 'Move',
+      maxlength: 32,
+      empty: true,
+      suggestions: groups,
+      hint: 'A new name makes a new group; empty takes it out of its group.',
+    })
+    if (n === null || n === it.group) return
+    const list = items().filter((x) => x.id !== it.id)
+    // At the end of its new group; a new group starts where the entry was.
+    let last = -1
+    list.forEach((x, i) => x.group === n && (last = i))
+    const at = last >= 0 ? last + 1 : items().findIndex((x) => x.id === it.id)
+    list.splice(at, 0, { ...it, group: n })
+    pending.value = pending.value.filter((g) => g !== n)
+    void arrange(list)
+  }
+
   return {
     sections, grouped, collapsed, shown, toggle, newGroup, setGroup, renameGroup,
-    arm, start, hover, leave, end, drop, marker, nudge,
+    arm, start, hover, leave, end, drop, marker, nudge, move, canMove, moveToGroup,
   }
 }

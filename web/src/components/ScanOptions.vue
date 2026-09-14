@@ -51,19 +51,19 @@ function pickModule() {
   <Panel header="Memory scan options" toggleable :collapsed="!open" @update:collapsed="open = !$event">
     <div class="form">
       <div class="field">
-        <label for="rw">Writable</label>
+        <label id="rw-label" for="rw">Writable</label>
         <Select v-model="regions.writable" input-id="rw" :options="TRI" option-label="label" option-value="value" />
       </div>
       <div class="field">
-        <label for="rx">Executable</label>
+        <label id="rx-label" for="rx">Executable</label>
         <Select v-model="regions.executable" input-id="rx" :options="TRI" option-label="label" option-value="value" />
       </div>
       <div class="field">
-        <label for="cow">CopyOnWrite</label>
+        <label id="cow-label" for="cow">CopyOnWrite</label>
         <Select v-model="regions.copyOnWrite" input-id="cow" :options="TRI" option-label="label" option-value="value" />
       </div>
       <div v-if="modules.list.length" class="field">
-        <label for="mod">Module</label>
+        <label id="mod-label" for="mod">Module</label>
         <Select
           v-model="moduleStart"
           input-id="mod"
@@ -85,7 +85,7 @@ function pickModule() {
         <InputText id="ea" v-model="end" class="mono" size="14" placeholder="0x7fffffffffff" autocomplete="off" spellcheck="false" />
       </div>
       <div class="field">
-        <label for="fast">Fast scan</label>
+        <label id="fast-label" for="fast">Fast scan</label>
         <Select v-model="fast" input-id="fast" :options="FAST" option-label="label" option-value="value" />
       </div>
       <div v-if="fast !== 'off'" class="field">
@@ -108,7 +108,7 @@ function pickModule() {
   gap: 0.3rem;
 }
 .field > label {
-  font-size: 0.85rem;
+  font-size: var(--text-meta);
   color: var(--p-text-muted-color);
 }
 .w-mod {

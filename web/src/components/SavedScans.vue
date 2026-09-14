@@ -1,37 +1,59 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed } from 'vue'
 import Button from 'openvue/button'
-import InputText from 'openvue/inputtext'
 import Tag from 'openvue/tag'
 import { useDaemonStore } from '../stores/daemon'
 import { useScanStore } from '../stores/scan'
+import { ask } from '../composables/ask'
+import { useGuard } from '../composables/guard'
+import { usePending } from '../composables/pending'
 
-// Copies of this tab's results a later scan can compare with.
+// Copies of this tab's results a later scan can compare with ("Compare to").
 const scan = useScanStore()
 const daemon = useDaemonStore()
-const saveName = ref('')
 const savedNames = computed(() => daemon.status?.saved ?? [])
 
+const { confirm } = useGuard()
+const { busy, run } = usePending()
+
 async function save() {
-  const n = saveName.value.trim()
-  if (!n) return
-  await scan.saveScan(n)
-  if (savedNames.value.includes(n)) saveName.value = ''
+  const n = await ask({
+    title: 'Save these results',
+    label: 'Name',
+    ok: 'Save',
+    hint: 'A later scan can compare with it (Compare to). The same name replaces the older copy.',
+    maxlength: 40,
+  })
+  if (n) await run('save', () => scan.saveScan(n))
 }
 </script>
 
 <template>
-  <form class="saved" aria-label="Saved scans" @submit.prevent="save">
-    <div class="field">
-      <label for="sn">Save these results as</label>
-      <InputText id="sn" v-model="saveName" maxlength="40" size="12" autocomplete="off" placeholder="name" />
-    </div>
-    <Button type="submit" label="Save scan" severity="secondary" :disabled="scan.busy || !saveName.trim()" />
+  <div class="saved" role="group" aria-label="Saved scans">
+    <Button
+      type="button"
+      label="Save results"
+      severity="secondary"
+      text
+      :disabled="scan.busy || busy('save')"
+      title="Keep a copy of these results to compare a later scan with"
+      @click="save"
+    />
     <Tag v-for="n in savedNames" :key="n" severity="secondary" class="saved-tag">
       {{ n }}
-      <button type="button" class="x" :aria-label="`Delete saved scan ${n}`" @click="scan.deleteSaved(n)">×</button>
+      <button
+        type="button"
+        class="x"
+        :aria-label="`Delete saved scan ${n}`"
+        :title="`Delete saved scan ${n}`"
+        @click="confirm($event, `Delete the saved scan ${n}?`, 'Delete', () => scan.deleteSaved(n))"
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+          <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" />
+        </svg>
+      </button>
     </Tag>
-  </form>
+  </div>
 </template>
 
 <style scoped>
@@ -39,25 +61,35 @@ async function save() {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.75rem 1rem;
-}
-.field {
-  display: grid;
-  gap: 0.3rem;
-}
-.field > label {
-  font-size: 0.85rem;
-  color: var(--p-text-muted-color);
+  gap: 0.5rem;
 }
 .saved-tag {
   gap: 0.25rem;
 }
 .x {
+  display: inline-grid;
+  place-items: center;
+  width: 1.25rem;
+  height: 1.25rem;
+  margin-right: -0.25rem;
   border: 0;
+  border-radius: 50%;
+  padding: 0;
   background: none;
   color: inherit;
   cursor: pointer;
-  padding: 0 0.15rem;
-  font: inherit;
+}
+.x:hover {
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+@media (pointer: coarse) {
+  .x {
+    position: relative;
+  }
+  .x::before {
+    content: '';
+    position: absolute;
+    inset: -10px;
+  }
 }
 </style>
