@@ -1,0 +1,11 @@
+import { defineStore } from 'pinia'
+import { reactive } from 'vue'
+
+export type Tool = 'memory' | 'pointers' | 'trace'
+
+// The tool cards (memory viewer, pointer scan, find what writes) open on demand; a closed
+// card stays mounted, so it keeps its state.
+export const useToolsStore = defineStore('tools', () => {
+  const open = reactive<Record<Tool, boolean>>({ memory: false, pointers: false, trace: false })
+  return { open }
+})

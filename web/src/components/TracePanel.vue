@@ -4,8 +4,11 @@ import Button from 'openvue/button'
 import Checkbox from 'openvue/checkbox'
 import Message from 'openvue/message'
 import type { Reg, TraceItem } from '../api'
-import { can, findPointers, viewMemory } from '../actions'
-import { isUserPointer } from '../format'
+import { can, closeTool, findPointers, viewMemory } from '../actions'
+import { isUserPointer, sentence } from '../format'
+import { ask } from '../composables/ask'
+import ErrorNote from './ErrorNote.vue'
+import HelpNote from './HelpNote.vue'
 import { useTraceStore } from '../stores/trace'
 import { useWatchStore } from '../stores/watch'
 
@@ -14,7 +17,17 @@ const w = useWatchStore()
 
 // A variable that keeps this register's value every time the instruction runs.
 async function catchReg(it: TraceItem, reg: string) {
-  const name = window.prompt(`Name the variable that catches ${reg} at ${where(it)}`, 'obj')?.trim()
+  const name = await ask({
+    title: `Catch ${reg}`,
+    label: 'Variable name',
+    value: 'obj',
+    ok: 'Catch',
+    // Catch installs at once, so the dialog is the confirmation that the game's code gets patched.
+    hint:
+      `Patches the game's code at ${where(it)} to keep ${reg} each time the instruction runs, until you ` +
+      'uninstall or detach. Name: a letter or _, then letters, digits or _.',
+    pattern: '[A-Za-z_][A-Za-z0-9_]{0,31}',
+  })
   if (!name) return
   await w.setCatch(name, where(it), reg)
   await w.installCatch(name)
@@ -41,20 +54,29 @@ const where = (it: TraceItem) => it.static ?? it.address
       <span class="push"></span>
       <template v-if="tr.running">
         <span role="status">{{ tr.left }} s left, {{ tr.view?.hits.toLocaleString() ?? 0 }} hits</span>
-        <Button label="Stop" size="small" severity="danger" @click="tr.stop()" />
+        <Button label="Stop" size="small" severity="danger" outlined @click="tr.stop()" />
       </template>
       <Button v-else-if="tr.view" label="Clear" size="small" text severity="secondary" @click="tr.clear()" />
+      <Button
+        label="Close"
+        size="small"
+        text
+        severity="secondary"
+        aria-label="Close find what writes"
+        @click="closeTool('trace')"
+      />
     </header>
+    <ErrorNote at="trace" />
 
-    <p v-if="!tr.view" class="muted">
-      Use <em>Find what writes</em> or <em>Find what accesses</em> on an address list entry or a byte in the memory
-      viewer. dowser watches the address with a hardware breakpoint for a few seconds and lists the instructions that
-      touched it. The game keeps running; do whatever changes the value meanwhile.
-    </p>
+    <HelpNote v-if="!tr.view" lead="Start it from an address list entry's menu or a byte in the memory viewer.">
+      dowser watches the address with a hardware breakpoint for a few seconds and lists the instructions that touched
+      it. The game keeps running; do whatever changes the value meanwhile.
+    </HelpNote>
     <template v-else>
-      <Message v-if="tr.view.error" severity="error" size="small">{{ tr.view.error }}</Message>
+      <Message v-if="tr.view.error" severity="error" size="small">{{ sentence(tr.view.error) }}</Message>
       <p v-else-if="!tr.running" role="status" class="muted">
-        {{ tr.view.hits.toLocaleString() }} hits from {{ tr.view.items.length }} instructions.
+        {{ tr.view.hits.toLocaleString() }} {{ tr.view.hits === 1 ? 'hit' : 'hits' }} from {{ tr.view.items.length }}
+        {{ tr.view.items.length === 1 ? 'instruction' : 'instructions' }}.
         <template v-if="tr.view.limited">Stopped at the hit limit.</template>
         <template v-if="!tr.view.hits">Nothing touched it; change the value in the game while it watches.</template>
       </p>
@@ -62,72 +84,74 @@ const where = (it: TraceItem) => it.static ?? it.address
         <Checkbox v-model="readsOnly" binary /> Reads only (find what reads)
       </label>
 
-      <table v-if="items.length" class="hits">
-        <thead>
-          <tr>
-            <th scope="col">Count</th>
-            <th scope="col">Instruction</th>
-            <th scope="col">Access</th>
-            <th scope="col">Effective address</th>
-            <th scope="col"><span class="sr-only">Registers</span></th>
-          </tr>
-        </thead>
-        <tbody>
-          <template v-for="it in items" :key="it.address">
+      <div v-if="items.length" class="table-scroll">
+        <table class="hits">
+          <thead>
             <tr>
-              <td class="mono num">{{ it.count.toLocaleString() }}</td>
-              <td>
-                <div class="mono">{{ it.instruction ?? '(could not decode)' }}</div>
-                <small class="mono muted">{{ where(it) }}<template v-if="it.bytes"> · {{ it.bytes }}</template></small>
-              </td>
-              <td>{{ it.access ?? '–' }}</td>
-              <td class="mono">{{ it.effective ?? '–' }}</td>
-              <td>
-                <Button
-                  :label="open[it.address] ? 'Hide registers' : 'Registers'"
-                  size="small"
-                  text
-                  :aria-expanded="!!open[it.address]"
-                  @click="open[it.address] = !open[it.address]"
-                />
-              </td>
+              <th scope="col">Count</th>
+              <th scope="col">Instruction</th>
+              <th scope="col">Access</th>
+              <th scope="col">Effective address</th>
+              <th scope="col"><span class="sr-only">Registers</span></th>
             </tr>
-            <tr v-if="open[it.address]" class="regs-row">
-              <td colspan="5">
-                <p class="muted small">
-                  Registers after the instruction ran (latest hit). One the instruction changed itself, like its own
-                  base register, no longer holds the value it used.
-                </p>
-                <table class="regs mono">
-                  <tbody>
-                    <tr v-for="(r, i) in it.latest" :key="r.name">
-                      <th scope="row">{{ r.name }}</th>
-                      <td>{{ r.value }}</td>
-                      <td class="muted">
-                        <template v-if="it.first[i] && it.first[i].value !== r.value">first {{ it.first[i].value }}</template>
-                      </td>
-                      <td>
-                        <template v-if="looksLikePointer(r) && r.name !== 'rip' && r.name !== 'rflags'">
-                          <Button v-if="can.viewMemory" label="View memory" size="small" text @click="viewMemory(r.value)" />
-                          <Button v-if="can.pointers" label="Find pointers" size="small" text @click="findPointers(r.value, 'int32')" />
-                          <Button
-                            v-if="can.catch && it.instruction && !tr.running"
-                            label="Catch"
-                            size="small"
-                            text
-                            :title="`Hook this instruction and keep ${r.name} in a variable, every session`"
-                            @click="catchReg(it, r.name)"
-                          />
-                        </template>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </td>
-            </tr>
-          </template>
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            <template v-for="it in items" :key="it.address">
+              <tr>
+                <td class="mono num">{{ it.count.toLocaleString() }}</td>
+                <td>
+                  <div class="mono">{{ it.instruction ?? '(could not decode)' }}</div>
+                  <small class="mono muted">{{ where(it) }}<template v-if="it.bytes"> · {{ it.bytes }}</template></small>
+                </td>
+                <td>{{ it.access ?? '–' }}</td>
+                <td class="mono">{{ it.effective ?? '–' }}</td>
+                <td>
+                  <Button
+                    :label="open[it.address] ? 'Hide registers' : 'Registers'"
+                    size="small"
+                    text
+                    :aria-expanded="!!open[it.address]"
+                    @click="open[it.address] = !open[it.address]"
+                  />
+                </td>
+              </tr>
+              <tr v-if="open[it.address]" class="regs-row">
+                <td colspan="5">
+                  <p class="muted small">
+                    Registers after the instruction ran (latest hit). One the instruction changed itself, like its own
+                    base register, no longer holds the value it used.
+                  </p>
+                  <table class="regs mono">
+                    <tbody>
+                      <tr v-for="(r, i) in it.latest" :key="r.name">
+                        <th scope="row">{{ r.name }}</th>
+                        <td>{{ r.value }}</td>
+                        <td class="muted">
+                          <template v-if="it.first[i] && it.first[i].value !== r.value">first {{ it.first[i].value }}</template>
+                        </td>
+                        <td>
+                          <template v-if="looksLikePointer(r) && r.name !== 'rip' && r.name !== 'rflags'">
+                            <Button v-if="can.viewMemory" label="View memory" size="small" text @click="viewMemory(r.value)" />
+                            <Button v-if="can.pointers" label="Find pointers" size="small" text @click="findPointers(r.value, 'int32')" />
+                            <Button
+                              v-if="can.catch && it.instruction && !tr.running"
+                              label="Catch"
+                              size="small"
+                              text
+                              :title="`Hook this instruction and keep ${r.name} in a variable, every session`"
+                              @click="catchReg(it, r.name)"
+                            />
+                          </template>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
     </template>
   </section>
 </template>
@@ -162,7 +186,7 @@ const where = (it: TraceItem) => it.static ?? it.address
 }
 .regs {
   border-collapse: collapse;
-  font-size: 0.85rem;
+  font-size: var(--text-meta);
 }
 .regs th,
 .regs td {
@@ -170,7 +194,7 @@ const where = (it: TraceItem) => it.static ?? it.address
   border: 0;
 }
 .small {
-  font-size: 0.85rem;
+  font-size: var(--text-meta);
   margin: 0 0 0.5rem;
 }
 .sr-only {

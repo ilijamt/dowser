@@ -7,10 +7,13 @@ import Select from 'openvue/select'
 import { TYPE_LABELS } from '../format'
 import { useDaemonStore } from '../stores/daemon'
 import { usePointerStore } from '../stores/pointers'
+import { usePending } from '../composables/pending'
+import HelpNote from './HelpNote.vue'
 
 // Keeps the paths that still lead to the value or address, e.g. after the game restarts.
 const p = usePointerStore()
 const daemon = useDaemonStore()
+const { busy, run } = usePending()
 
 const f = p.rescanForm
 const RESCAN_BY = [
@@ -21,20 +24,21 @@ const RESCAN_BY = [
 function rescan() {
   const v = f.input.trim()
   if (!v) return
-  if (f.by === 'address') void p.rescan({ address: v, seconds: f.keepChecking ? f.seconds : undefined })
-  else void p.rescan({ value: v })
+  void run('rescan', () =>
+    f.by === 'address' ? p.rescan({ address: v, seconds: f.keepChecking ? f.seconds : undefined }) : p.rescan({ value: v }),
+  )
 }
 </script>
 
 <template>
   <form class="form" @submit.prevent="rescan">
-    <p class="muted intro">
-      After the game restarts (attach to the new process; the paths stay) or reloads the object, keep only the
-      paths that still find it. Repeat until a few are left.
-    </p>
+    <HelpNote lead="After a restart, keep only the paths that still find the value. Repeat until a few are left.">
+      Attach to the new process after the game restarts (the paths stay), or rescan after the game reloads the
+      object. Each rescan keeps only the paths that lead to the address, or to the value, now.
+    </HelpNote>
     <div class="row">
       <div class="field">
-        <label for="ps-by">Keep paths whose</label>
+        <label id="ps-by-label" for="ps-by">Keep paths whose</label>
         <Select v-model="f.by" input-id="ps-by" :options="RESCAN_BY" option-label="label" option-value="value" />
       </div>
       <div class="field">
@@ -45,7 +49,7 @@ function rescan() {
           class="mono"
           autocomplete="off"
           spellcheck="false"
-          :placeholder="f.by === 'address' ? '0x2d3f0d528' : '12345'"
+          :placeholder="f.by === 'address' ? '0x…' : undefined"
         />
       </div>
       <div v-if="f.by === 'address'" class="keep">
@@ -66,14 +70,14 @@ function rescan() {
         type="submit"
         label="Rescan pointers"
         severity="secondary"
-        :disabled="!daemon.proc || daemon.running || !p.result?.count || !f.input.trim()"
+        outlined
+        :disabled="!daemon.proc || daemon.running || !p.result?.count || !f.input.trim() || busy('rescan')"
       />
     </div>
-    <small v-if="f.by === 'address' && f.keepChecking" class="muted">
-      Drops paths that break while you play: a game sometimes clears a link in the chain for a moment, so the paths
-      that lead to the address the whole time are the reliable ones. Stop ends it early and keeps the paths that held
-      until then.
-    </small>
+    <HelpNote v-if="f.by === 'address' && f.keepChecking" lead="Drops every path that breaks even once while you play.">
+      A game sometimes clears a link in the chain for a moment, so the paths that lead to the address the whole time
+      are the reliable ones. Stop ends it early and keeps the paths that held until then.
+    </HelpNote>
   </form>
 </template>
 
@@ -82,10 +86,6 @@ function rescan() {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
-}
-.intro {
-  margin: 0;
-  max-width: 60rem;
 }
 .row {
   display: flex;
@@ -98,7 +98,7 @@ function rescan() {
   gap: 0.3rem;
 }
 .field > label {
-  font-size: 0.85rem;
+  font-size: var(--text-meta);
   color: var(--p-text-muted-color);
 }
 .check {

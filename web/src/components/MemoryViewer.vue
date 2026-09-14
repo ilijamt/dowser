@@ -5,9 +5,11 @@ import InputText from 'openvue/inputtext'
 import Message from 'openvue/message'
 import Select from 'openvue/select'
 import type { ValueType } from '../api'
+import { closeTool } from '../actions'
 import { TYPE_SIZE, decodeLE } from '../format'
-import { VIEW_BYTES, useViewerStore, type ViewMode } from '../stores/viewer'
+import { useViewerStore, type ViewMode } from '../stores/viewer'
 import ByteInspector from './ByteInspector.vue'
+import HelpNote from './HelpNote.vue'
 
 const v = useViewerStore()
 const input = ref(v.expr)
@@ -19,13 +21,28 @@ watch(
 const pending = ref<number | null>(null)
 const grid = ref<HTMLElement | null>(null)
 
-onMounted(() => v.startPolling())
-onUnmounted(() => v.stopPolling())
+const card = ref<HTMLElement | null>(null)
+// Width of the card's content box (0 while closed, then kept). 16 bytes a row need about
+// 45rem; below that rows hold 8, so a phone or a half-width window shows whole rows
+// instead of scrolling sideways.
+const cardWidth = ref(Infinity)
+const resize = new ResizeObserver(([e]) => e!.contentRect.width && (cardWidth.value = e!.contentRect.width))
+const row = computed(() => (cardWidth.value < 45 * parseFloat(getComputedStyle(document.documentElement).fontSize) ? 8 : 16))
 
-const ROW = 16
-const rows = computed(() => Math.ceil(v.bytes.length / ROW))
+onMounted(() => {
+  v.startPolling()
+  if (card.value) resize.observe(card.value)
+})
+onUnmounted(() => {
+  v.stopPolling()
+  resize.disconnect()
+})
+// Always 32 rows: half the fetched bytes when rows hold 8.
+const shown = computed(() => Math.min(v.bytes.length, 32 * row.value))
+const page = computed(() => shown.value / 2)
+const rows = computed(() => Math.ceil(shown.value / row.value))
 const at = (i: number) => (v.start === null ? null : v.start + BigInt(i))
-const rowAddr = (r: number) => (at(r * ROW) ?? 0n).toString(16).padStart(12, '0')
+const rowAddr = (r: number) => (at(r * row.value) ?? 0n).toString(16).padStart(12, '0')
 const cell = (i: number) => {
   if (i === v.selected && pending.value !== null) return pending.value.toString(16).toUpperCase() + '_'
   const b = v.bytes[i]
@@ -42,10 +59,10 @@ const MODES: { value: ViewMode; label: string }[] = [
 ]
 // Bytes per grid cell: 1 in hex mode, else the number type's size.
 const width = computed(() => (v.mode === 'hex' ? 1 : TYPE_SIZE[v.mode]!))
-const cols = computed(() => ROW / width.value)
+const cols = computed(() => row.value / width.value)
 const modeLabel = computed(() => MODES.find((m) => m.value === v.mode)?.label ?? '')
 const cellCh = computed(() => ({ hex: 2, int32: 11, float32: 14, int64: 20 })[v.mode])
-const cellAt = (r: number, c: number) => (r - 1) * ROW + (c - 1) * width.value
+const cellAt = (r: number, c: number) => (r - 1) * row.value + (c - 1) * width.value
 // The number cell being edited (its first byte) and the text typed into it.
 const editing = ref<number | null>(null)
 const editText = ref('')
@@ -62,7 +79,7 @@ watch(
 function select(i: number) {
   pending.value = null
   editing.value = null
-  i = Math.max(0, Math.min(v.bytes.length - 1, i))
+  i = Math.max(0, Math.min(shown.value - 1, i))
   v.selected = i - (i % width.value)
   grid.value?.focus()
 }
@@ -93,20 +110,22 @@ function cellChanged(i: number) {
 function onKey(e: KeyboardEvent) {
   if (e.altKey || e.ctrlKey || e.metaKey) return
   const w = width.value
-  const moves: Record<string, number> = { ArrowLeft: -w, ArrowRight: w, ArrowUp: -ROW, ArrowDown: ROW }
+  const moves: Record<string, number> = { ArrowLeft: -w, ArrowRight: w, ArrowUp: -row.value, ArrowDown: row.value }
   if (e.key in moves) {
     e.preventDefault()
     const next = v.selected + moves[e.key]
     // Past the edge: scroll a row instead.
-    if (next < 0) v.scroll(-ROW)
-    else if (next >= v.bytes.length) v.scroll(ROW)
+    if (next < 0) v.scroll(-row.value)
+    else if (next >= shown.value) v.scroll(row.value)
     else select(next)
     pending.value = null
   } else if (e.key === 'PageUp' || e.key === 'PageDown') {
     e.preventDefault()
     pending.value = null
-    v.scroll(e.key === 'PageUp' ? -VIEW_BYTES / 2 : VIEW_BYTES / 2)
+    v.scroll(e.key === 'PageUp' ? -page.value : page.value)
   } else if (e.key === 'Escape') {
+    // Dropping a half-typed byte is this Esc's job, not stopping the running job.
+    if (pending.value !== null) e.preventDefault()
     pending.value = null
   } else if (v.mode !== 'hex') {
     if (decodeAt(v.selected, v.mode) === null) return
@@ -129,7 +148,7 @@ function onKey(e: KeyboardEvent) {
     const value = (pending.value << 4) | d
     pending.value = null
     void v.writeByte(i, value)
-    if (i + 1 < v.bytes.length) v.selected = i + 1
+    if (i + 1 < shown.value) v.selected = i + 1
   }
 }
 
@@ -137,9 +156,18 @@ const decodeAt = (i: number, t: ValueType) => decodeLE(v.bytes, i, t)
 </script>
 
 <template>
-  <section id="memory-viewer" class="card mv">
+  <section id="memory-viewer" ref="card" class="card mv">
     <header class="toolbar">
       <h2>Memory viewer</h2>
+      <Button
+        label="Close"
+        size="small"
+        text
+        severity="secondary"
+        class="close"
+        aria-label="Close memory viewer"
+        @click="closeTool('memory')"
+      />
     </header>
     <form class="row" @submit.prevent="v.go(input)">
       <InputText
@@ -153,8 +181,8 @@ const decodeAt = (i: number, t: ValueType) => decodeLE(v.bytes, i, t)
       />
       <Button type="submit" label="Go" size="small" :disabled="!input.trim()" />
       <Button type="button" label="Back" size="small" text :disabled="!v.history.length" @click="v.back()" />
-      <Button type="button" label="Page up" size="small" text :disabled="!v.view" @click="v.scroll(-VIEW_BYTES / 2)" />
-      <Button type="button" label="Page down" size="small" text :disabled="!v.view" @click="v.scroll(VIEW_BYTES / 2)" />
+      <Button type="button" label="Page up" size="small" text :disabled="!v.view" @click="v.scroll(-page)" />
+      <Button type="button" label="Page down" size="small" text :disabled="!v.view" @click="v.scroll(page)" />
       <Select
         v-model="v.mode"
         :options="MODES"
@@ -174,6 +202,7 @@ const decodeAt = (i: number, t: ValueType) => decodeLE(v.bytes, i, t)
       <div
         ref="grid"
         class="hex mono"
+        :class="{ eight: row === 8 }"
         tabindex="0"
         role="grid"
         :aria-label="
@@ -216,28 +245,28 @@ const decodeAt = (i: number, t: ValueType) => decodeLE(v.bytes, i, t)
           </span>
           <span v-else class="bytes">
             <span
-              v-for="c in ROW"
+              v-for="c in row"
               :key="c"
               role="gridcell"
               class="b"
               :class="{
-                sel: (r - 1) * ROW + c - 1 === v.selected,
-                changed: v.changed.has((r - 1) * ROW + c - 1),
-                unread: v.bytes[(r - 1) * ROW + c - 1] === null,
-                gap: c === 9,
+                sel: (r - 1) * row + c - 1 === v.selected,
+                changed: v.changed.has((r - 1) * row + c - 1),
+                unread: v.bytes[(r - 1) * row + c - 1] === null,
+                gap: c === row / 2 + 1,
               }"
-              :aria-selected="(r - 1) * ROW + c - 1 === v.selected"
-              @mousedown.prevent="select((r - 1) * ROW + c - 1)"
-              >{{ cell((r - 1) * ROW + c - 1) }}</span
+              :aria-selected="(r - 1) * row + c - 1 === v.selected"
+              @mousedown.prevent="select((r - 1) * row + c - 1)"
+              >{{ cell((r - 1) * row + c - 1) }}</span
             >
           </span>
           <span class="ascii" aria-hidden="true">
             <span
-              v-for="c in ROW"
+              v-for="c in row"
               :key="c"
-              :class="{ sel: (r - 1) * ROW + c - 1 - v.selected < width && (r - 1) * ROW + c - 1 >= v.selected }"
-              @mousedown.prevent="select((r - 1) * ROW + c - 1)"
-              >{{ ascii(v.bytes[(r - 1) * ROW + c - 1]) }}</span
+              :class="{ sel: (r - 1) * row + c - 1 - v.selected < width && (r - 1) * row + c - 1 >= v.selected }"
+              @mousedown.prevent="select((r - 1) * row + c - 1)"
+              >{{ ascii(v.bytes[(r - 1) * row + c - 1]) }}</span
             >
           </span>
         </div>
@@ -245,18 +274,21 @@ const decodeAt = (i: number, t: ValueType) => decodeLE(v.bytes, i, t)
 
       <ByteInspector />
     </div>
-    <small v-if="v.view && v.mode === 'hex'" class="muted">
-      Click a byte, then type two hex digits to write it. Arrows move; PageUp/PageDown scroll. Changed bytes are
+    <HelpNote v-if="v.view && v.mode === 'hex'" lead="Click a byte and type two hex digits to write it.">
+      Arrows move; PageUp/PageDown scroll. <code>??</code> marks a byte that cannot be read; changed bytes are
       highlighted.
-    </small>
-    <small v-else-if="v.view" class="muted">
-      Each row shows {{ cols }} values ({{ modeLabel }}); <code>?</code> where a byte cannot be read. Click a
-      value, then type a new one and press Enter to write it. Changed values are highlighted.
-    </small>
+    </HelpNote>
+    <HelpNote v-else-if="v.view" lead="Click a value, type a new one and press Enter to write it.">
+      Each row shows {{ cols }} values ({{ modeLabel }}); <code>?</code> where a byte cannot be read. Arrows move;
+      PageUp/PageDown scroll. Changed values are highlighted.
+    </HelpNote>
   </section>
 </template>
 
 <style scoped>
+.close {
+  margin-left: auto;
+}
 .mv {
   display: flex;
   flex-direction: column;
@@ -269,7 +301,7 @@ const decodeAt = (i: number, t: ValueType) => decodeLE(v.bytes, i, t)
   align-items: center;
 }
 .addr-input {
-  width: min(24rem, 100%);
+  width: min(20rem, 100%);
 }
 .body {
   display: flex;
@@ -278,7 +310,7 @@ const decodeAt = (i: number, t: ValueType) => decodeLE(v.bytes, i, t)
   align-items: start;
 }
 .hex {
-  font-size: 0.85rem;
+  font-size: var(--text-meta);
   line-height: 1.5;
   outline-offset: 4px;
   overflow-x: auto;
@@ -287,6 +319,13 @@ const decodeAt = (i: number, t: ValueType) => decodeLE(v.bytes, i, t)
   display: flex;
   gap: 1rem;
   white-space: pre;
+}
+/* 8-byte rows sit on a phone, where every pixel of gutter counts. */
+.eight .hrow {
+  gap: 0.6rem;
+}
+.eight .bytes {
+  gap: 0.25rem;
 }
 .addr {
   color: var(--p-text-muted-color);
@@ -317,7 +356,7 @@ const decodeAt = (i: number, t: ValueType) => decodeLE(v.bytes, i, t)
   color: var(--p-text-muted-color);
 }
 .changed {
-  color: var(--p-red-500);
+  color: var(--danger-text);
 }
 .sel {
   background: var(--p-primary-color);

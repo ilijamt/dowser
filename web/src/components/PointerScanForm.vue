@@ -9,6 +9,9 @@ import { parseHex, typeOptions } from '../format'
 import { useDaemonStore } from '../stores/daemon'
 import { useModulesStore } from '../stores/modules'
 import { usePointerStore } from '../stores/pointers'
+import { useGuard } from '../composables/guard'
+import { usePending } from '../composables/pending'
+import { coarse } from '../composables/pointer'
 
 // The pointer scan's form: the address, where paths may start and the search limits.
 /** Why the form was not sent; shown by the panel. */
@@ -36,21 +39,28 @@ watch(
   () => (module.value = ''),
 )
 
+const { confirm } = useGuard()
+const { busy, run } = usePending()
+function clear(e: Event) {
+  const n = p.result?.count ?? 0
+  confirm(e, `Clear this tab's ${n.toLocaleString()} ${n === 1 ? 'path' : 'paths'}?`, 'Clear', () => p.clear(), n > 0)
+}
+
 function submit() {
   error.value = ''
   const off = Number(parseHex(maxOffset.value) ?? 0)
   if (!(off > 0)) {
-    error.value = 'The largest offset must be a hex number like 1000.'
+    error.value = 'Max offset must be a hex number above 0, like 1000.'
     return
   }
-  void p.start({
+  void run('start', () => p.start({
     maxDepth: maxDepth.value,
     maxOffset: off,
     maxResults: maxResults.value,
     module: module.value || undefined,
     negative: negative.value,
     aligned: aligned.value,
-  })
+  }))
 }
 </script>
 
@@ -66,15 +76,15 @@ function submit() {
           required
           autocomplete="off"
           spellcheck="false"
-          placeholder="0x2d3f0d528"
+          placeholder="0x…"
         />
       </div>
       <div class="field">
-        <label for="ps-type">Value type</label>
+        <label id="ps-type-label" for="ps-type">Value type</label>
         <Select v-model="p.type" input-id="ps-type" :options="TYPES" option-label="label" option-value="value" />
       </div>
       <div class="field">
-        <label for="ps-module">Starting in</label>
+        <label id="ps-module-label" for="ps-module">Starting in</label>
         <Select
           v-model="module"
           input-id="ps-module"
@@ -89,15 +99,24 @@ function submit() {
     </div>
     <div class="row">
       <div class="field">
-        <label for="ps-depth">Most pointers in a chain</label>
-        <InputNumber v-model="maxDepth" input-id="ps-depth" :min="1" :max="10" show-buttons :use-grouping="false" />
+        <label for="ps-depth" title="The most pointers in one chain">Max level</label>
+        <InputNumber
+          v-model="maxDepth"
+          input-id="ps-depth"
+          class="w-depth"
+          :min="1"
+          :max="10"
+          show-buttons
+          :button-layout="coarse ? 'horizontal' : 'stacked'"
+          :use-grouping="false"
+        />
       </div>
       <div class="field">
-        <label for="ps-off">Largest offset (hex)</label>
+        <label for="ps-off" title="The largest offset added after each pointer">Max offset (hex)</label>
         <InputText id="ps-off" v-model="maxOffset" class="mono w-off" autocomplete="off" spellcheck="false" />
       </div>
       <div class="field">
-        <label for="ps-max">Stop after</label>
+        <label for="ps-max">Max results</label>
         <InputNumber v-model="maxResults" input-id="ps-max" :min="1" :max="1000000" suffix=" paths" />
       </div>
     </div>
@@ -106,15 +125,16 @@ function submit() {
       <label class="check"><Checkbox v-model="negative" binary /> Allow negative offsets</label>
     </div>
     <div class="row">
-      <Button type="submit" label="Scan for pointers" :disabled="!daemon.proc || daemon.running" />
-      <Button type="button" label="Stop" severity="danger" outlined :disabled="!p.running" @click="p.stop()" />
+      <Button type="submit" label="Scan for pointers" :disabled="!daemon.proc || daemon.running || busy('start')" />
+      <Button v-if="p.running" type="button" label="Stop" severity="danger" outlined @click="p.stop()" />
       <Button
+        v-if="p.result"
         type="button"
-        label="Clear"
+        label="Clear paths"
         severity="secondary"
         outlined
-        :disabled="p.running || !p.result"
-        @click="p.clear()"
+        :disabled="p.running"
+        @click="clear"
       />
     </div>
   </form>
@@ -137,7 +157,7 @@ function submit() {
   gap: 0.3rem;
 }
 .field > label {
-  font-size: 0.85rem;
+  font-size: var(--text-meta);
   color: var(--p-text-muted-color);
 }
 .check {
@@ -147,5 +167,9 @@ function submit() {
 }
 .w-off {
   width: 8rem;
+}
+/* One or two digits beside the stepper. */
+.w-depth :deep(input) {
+  width: 6rem;
 }
 </style>

@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { computed, watch } from 'vue'
 import Button from 'openvue/button'
+import ConfirmPopup from 'openvue/confirmpopup'
 import Message from 'openvue/message'
 import Tag from 'openvue/tag'
+import Toast, { type ToastMessageOptions } from 'openvue/toast'
+import { useToast } from 'openvue/usetoast'
 import ConnectForm from './components/ConnectForm.vue'
 import ProcessList from './components/ProcessList.vue'
 import ScanPanel from './components/ScanPanel.vue'
@@ -11,34 +14,86 @@ import PointerPanel from './components/PointerPanel.vue'
 import MemoryViewer from './components/MemoryViewer.vue'
 import TracePanel from './components/TracePanel.vue'
 import WatchList from './components/WatchList.vue'
+import NameDialog from './components/NameDialog.vue'
 import type { TabInfo } from './api'
 import { TYPE_LABELS } from './format'
 import { useDaemonStore } from './stores/daemon'
 import { useScanStore } from './stores/scan'
 import { useSessionStore } from './stores/session'
+import { useToolsStore, type Tool } from './stores/tools'
 import { useWatchStore } from './stores/watch'
+import { SECTIONS, closeTool, reveal } from './actions'
+import { steady } from './poll'
+import { UNDO_GROUP, forgetUndo, takeUndo, useGuard, type UndoDetail } from './composables/guard'
+import { MOD, isTyping, modKey, overlayOpen, useKeys } from './composables/shortcuts'
 
 const s = useSessionStore()
 const scan = useScanStore()
 const daemon = useDaemonStore()
 const watchStore = useWatchStore()
+const tools = useToolsStore()
+
+const TOOLS: { id: Tool; label: string }[] = [
+  { id: 'memory', label: 'Memory viewer' },
+  { id: 'trace', label: 'Find what writes' },
+  { id: 'pointers', label: 'Pointer scan' },
+]
+const offered = computed(() => TOOLS.filter((t) => daemon.has(t.id)))
+const anyOpen = computed(() => offered.value.some((t) => tools.open[t.id]))
+const toggleTool = (t: Tool) => (tools.open[t] ? closeTool(t) : void reveal(t))
 
 const picker = computed(() => s.picking || !daemon.proc)
 const proc = computed(() => daemon.proc)
-const tabs = computed(() => daemon.status?.tabs ?? [])
+const tabs = steady(() => daemon.status?.tabs ?? [])
 
-async function detach() {
-  await daemon.detach()
-  watchStore.items = []
-  void s.loadProcesses()
+const { confirm } = useGuard()
+const toast = useToast()
+
+const frozen = computed(() => watchStore.items.filter((it) => it.frozen).length)
+const paused = computed(() => s.connected && !!proc.value && proc.value.alive !== false && !!daemon.status?.paused)
+
+function detach(e: Event) {
+  const n = frozen.value
+  const lost = n ? `, the address list and ${n} ${n === 1 ? 'freeze' : 'freezes'}` : ' and the address list'
+  confirm(e, `Detach from ${proc.value?.name}? This drops the results${lost}.`, 'Detach', async () => {
+    await daemon.detach()
+    watchStore.items = []
+    void s.loadProcesses()
+  })
 }
+
+const undoDetail = (m: ToastMessageOptions) => m.detail as UndoDetail
+function undo(m: ToastMessageOptions) {
+  forgetUndo(m)
+  toast.remove(m)
+  void undoDetail(m).undo()
+}
+const undoKeys = MOD === '⌘' ? 'Meta+Z' : 'Control+Z'
+
+// Esc stops the running job (scan, pointer job or trace) unless something open owns Esc;
+// Ctrl+Z (Cmd+Z) takes back the newest removal while no field has the keyboard.
+useKeys((e) => {
+  if (!s.connected || e.defaultPrevented || overlayOpen()) return
+  if (e.key === 'Escape' && daemon.running) {
+    e.preventDefault()
+    void daemon.stopJob()
+  } else if (e.key.toLowerCase() === 'z' && modKey(e) && !e.shiftKey && !isTyping(e.target)) {
+    const m = takeUndo()
+    if (!m) return
+    e.preventDefault()
+    undo(m)
+  }
+})
 
 function openPicker() {
   s.picking = true
   void s.loadProcesses()
 }
 
+const scanLoses = (t: TabInfo) =>
+  t.type ? `Its ${t.count.toLocaleString()} ${t.count === 1 ? 'result is' : 'results are'} lost.` : ''
 const describe = (t: TabInfo) => (t.type ? `${TYPE_LABELS[t.type]}: ${t.count.toLocaleString()}` : 'new')
+const brief = (t: TabInfo) => (t.type ? t.count.toLocaleString() : 'new')
 
 watch(
   () => s.connected,
@@ -48,100 +103,263 @@ watch(
 
 <template>
   <header class="topbar">
-    <strong class="brand">dowser</strong>
+    <div class="ident">
+      <h1 class="brand">dowser</h1>
+      <span v-if="s.connected" class="mono muted host">{{ s.address }}</span>
+    </div>
     <template v-if="s.connected">
-      <span class="mono muted">{{ s.address }}</span>
-      <span v-if="proc" class="proc">
-        {{ proc.name }} <span class="muted">PID {{ proc.pid }}</span>
-        <Tag v-if="proc.alive === false" severity="danger" value="exited" />
-        <Tag v-else-if="daemon.status?.paused" severity="warn" value="paused" />
-      </span>
-      <span v-else class="muted">no process attached</span>
-      <span class="push"></span>
-      <Button v-if="!picker" label="Change process" size="small" severity="secondary" @click="openPicker" />
-      <Button
-        v-if="proc"
-        :label="daemon.status?.paused ? 'Resume game' : 'Pause game'"
-        :aria-pressed="daemon.status?.paused"
-        size="small"
-        severity="secondary"
-        title="Stop or resume the game (SIGSTOP / SIGCONT)"
-        @click="daemon.setPaused(!daemon.status?.paused)"
-      />
-      <Button
-        v-if="proc"
-        label="Detach"
-        size="small"
-        severity="secondary"
-        :disabled="daemon.running"
-        title="Release the process: drops results and the address list, stops freezing"
-        @click="detach"
-      />
-      <Button label="Disconnect" size="small" severity="secondary" text @click="s.disconnect()" />
+      <div class="proc-area">
+        <span v-if="proc" class="proc">
+          <span class="name" :title="proc.name">{{ proc.name }}</span> <span class="muted">PID {{ proc.pid }}</span>
+          <Tag v-if="proc.alive === false" severity="danger" value="exited" />
+          <Tag
+            v-if="frozen"
+            severity="info"
+            :value="`${frozen} frozen`"
+            title="dowser keeps writing these address list values to the game"
+          />
+        </span>
+        <span v-else class="muted">no process attached</span>
+        <Button v-if="!picker" label="Change process" size="small" severity="secondary" text @click="openPicker" />
+        <Button
+          v-if="proc"
+          label="Detach"
+          size="small"
+          severity="secondary"
+          text
+          :disabled="daemon.running"
+          title="Release the process: drops results and the address list, stops freezing"
+          @click="detach"
+        />
+      </div>
+      <div class="controls">
+        <Button
+          v-if="proc && !paused"
+          label="Pause game"
+          size="small"
+          severity="secondary"
+          :disabled="proc.alive === false"
+          title="Stop the game (SIGSTOP) until you resume it"
+          @click="daemon.setPaused(true)"
+        />
+        <Button label="Disconnect" size="small" severity="secondary" text @click="s.disconnect()" />
+      </div>
     </template>
   </header>
 
-  <Message v-if="s.error" severity="error" class="banner" closable @close="s.error = ''">{{ s.error }}</Message>
+  <!-- A live region that is always there, so the strip is announced when it appears. -->
+  <div aria-live="polite" class="paused-slot">
+    <div v-if="paused" role="status" class="paused">
+      <strong>{{ proc?.name }} is paused.</strong>
+      <span>It stays stopped until you resume it.</span>
+      <Button label="Resume game" size="small" severity="contrast" @click="daemon.setPaused(false)" />
+    </div>
+  </div>
+
+  <Message v-if="s.error && !s.errorAt" severity="error" class="banner" closable @close="s.error = ''">{{ s.error }}</Message>
 
   <main v-if="s.connected && picker" class="picker">
     <ProcessList />
   </main>
-  <main v-else-if="s.connected" class="layout">
-    <section class="card searches">
-      <TabBar
-        class="search-tabs"
-        :tabs="tabs"
-        :active="scan.tab"
-        noun="Scan"
-        what="scan"
-        :describe="describe"
-        :running="daemon.status?.scanningTab"
-        running-title="Scanning"
-        new-label="New scan"
-        new-title="Start another independent search"
-        close-label="Close scan"
-        :close-disabled="scan.busy"
-        @select="scan.select"
-        @add="scan.addTab()"
-        @rename="scan.renameTab"
-        @close="scan.closeTab"
-      />
+  <main v-else-if="s.connected" class="layout" :class="{ 'under-strip': paused }">
+    <section class="card searches" aria-labelledby="scan-heading">
+      <div class="scan-head">
+        <h2 id="scan-heading">Scan</h2>
+        <TabBar
+          class="search-tabs"
+          :tabs="tabs"
+          :active="scan.tab"
+          noun="Scan"
+          what="scan"
+          :describe="describe"
+          :brief="brief"
+          :running="daemon.status?.scanningTab"
+          running-title="Scanning"
+          kind="search"
+          new-title="Another independent search on this process, with its own results"
+          :close-disabled="scan.busy"
+          :close-loses="scanLoses"
+          @select="scan.select"
+          @add="scan.addTab()"
+          @rename="scan.renameTab"
+          @close="scan.closeTab"
+        />
+      </div>
       <KeepAlive :max="8">
         <ScanPanel :key="scan.tab" />
       </KeepAlive>
     </section>
-    <WatchList />
-    <MemoryViewer v-if="daemon.has('memory')" />
-    <TracePanel v-if="daemon.has('trace')" />
-    <PointerPanel v-if="daemon.has('pointers')" />
+    <!-- The address list and the tools: side by side with the scan card from 1100px, one docked
+         pane on the right from 1600px. -->
+    <div class="dock" :class="{ 'with-tool': anyOpen }">
+      <WatchList class="side" />
+      <div v-if="offered.length" class="tools">
+        <nav class="tools-bar" aria-label="Tools">
+          <span class="muted">Tools</span>
+          <Button
+            v-for="t in offered"
+            :id="`open-${SECTIONS[t.id]}`"
+            :key="t.id"
+            :label="t.label"
+            size="small"
+            :severity="tools.open[t.id] ? undefined : 'secondary'"
+            outlined
+            :aria-expanded="tools.open[t.id]"
+            :aria-controls="SECTIONS[t.id]"
+            @click="toggleTool(t.id)"
+          />
+        </nav>
+        <div class="tool-cards">
+          <MemoryViewer v-if="daemon.has('memory')" v-show="tools.open.memory" />
+          <TracePanel v-if="daemon.has('trace')" v-show="tools.open.trace" />
+          <PointerPanel v-if="daemon.has('pointers')" v-show="tools.open.pointers" />
+        </div>
+      </div>
+    </div>
   </main>
-  <ConnectForm v-else />
+  <main v-else>
+    <ConnectForm />
+  </main>
+
+  <ConfirmPopup />
+  <NameDialog />
+  <Toast
+    :group="UNDO_GROUP"
+    position="bottom-left"
+    :breakpoints="{ '600px': { width: 'calc(100vw - 2.5rem)' } }"
+    @close="forgetUndo($event.message)"
+    @life-end="forgetUndo($event.message)"
+  >
+    <template #message="{ message }">
+      <div class="undo">
+        <span>{{ undoDetail(message).text }}</span>
+        <kbd class="keys" aria-hidden="true">{{ MOD }}Z</kbd>
+        <Button
+          label="Undo"
+          size="small"
+          severity="secondary"
+          :aria-keyshortcuts="undoKeys"
+          :title="`Undo (${MOD}Z)`"
+          @click="undo(message)"
+        />
+      </div>
+    </template>
+  </Toast>
 </template>
 
 <style scoped>
+.undo {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex: 1;
+  min-width: 0;
+}
+.undo > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.undo > .p-button,
+.undo > .keys {
+  flex: none;
+}
+.undo > .keys {
+  margin-left: auto;
+  font-size: var(--text-meta);
+}
+@media (pointer: coarse) {
+  .undo > .keys {
+    display: none;
+  }
+}
 .topbar {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 0.75rem;
+  gap: 0.25rem 1rem;
   padding: 0.5rem 1rem;
   border-bottom: 1px solid var(--p-content-border-color);
   background: var(--p-content-background);
 }
+.ident {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+  min-width: 0;
+}
 .brand {
-  font-size: 1.1rem;
+  margin: 0;
+  font-size: var(--text-h2);
   color: var(--p-primary-color);
+}
+.host,
+.name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.proc-area {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  min-width: 0;
 }
 .proc {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
+  min-width: 0;
+  margin-right: 0.25rem;
 }
-.push {
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
   margin-left: auto;
+}
+/* Narrow: name and controls share the first row, the process gets the second. */
+@media (max-width: 47.99rem) {
+  .topbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: 'ident controls' 'proc proc';
+  }
+  .ident {
+    grid-area: ident;
+  }
+  .controls {
+    grid-area: controls;
+  }
+  .proc-area {
+    grid-area: proc;
+  }
 }
 .banner {
   margin: 0.75rem 1rem 0;
+}
+/* Sticky, so the paused state stays in view while either column scrolls. */
+.paused-slot {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+.paused {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.75rem;
+  min-height: 2.75rem;
+  padding: 0.4rem 1rem;
+  /* Aura's warn palette; the Message tokens only exist once a Message is mounted. */
+  background: light-dark(var(--p-yellow-50), color-mix(in srgb, var(--p-yellow-500) 16%, var(--p-surface-950)));
+  color: light-dark(var(--p-yellow-800), var(--p-yellow-200));
+  border-bottom: 1px solid light-dark(var(--p-yellow-200), color-mix(in srgb, var(--p-yellow-700) 50%, transparent));
+}
+.paused > .p-button {
+  margin-left: auto;
 }
 .picker {
   max-width: 48rem;
@@ -150,14 +368,131 @@ watch(
 }
 .layout {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
   padding: 1rem;
+}
+.layout > * {
   min-width: 0;
 }
-.searches {
-  padding-top: 0.25rem;
+@media (max-width: 39.99rem) {
+  .layout {
+    gap: 0.75rem;
+    padding: 0.5rem;
+  }
+}
+.scan-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 1rem;
+  margin-bottom: 1rem;
 }
 .search-tabs {
-  margin-bottom: 1rem;
+  flex: 1 1 24rem;
+  min-width: 0;
+}
+.dock {
+  display: contents;
+}
+.tools,
+.tool-cards {
+  display: grid;
+  gap: 1rem;
+  align-content: start;
+}
+.tools > *,
+.tool-cards > * {
+  min-width: 0;
+}
+.tools-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+.tools-bar > .muted {
+  margin-right: 0.5rem;
+}
+/* Wide: the scan loop in the main column, the address list docked beside it. From 1100px,
+   so an 11-inch iPad in landscape (1194px) gets it too. */
+@media (min-width: 1100px) {
+  .layout {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+    grid-template-areas: 'scan side' 'tools side';
+    align-items: start;
+  }
+  .searches {
+    grid-area: scan;
+  }
+  .tools {
+    grid-area: tools;
+  }
+  .side {
+    grid-area: side;
+    position: sticky;
+    top: 1rem;
+    max-height: calc(100dvh - 2rem);
+    overflow: auto;
+  }
+  .under-strip .side {
+    top: 3.75rem;
+    max-height: calc(100dvh - 4.75rem);
+  }
+}
+/* Wider and tall enough: the scan card keeps the left column, and the right one becomes a
+   pane that stays in view: the address list on top, the tools under it, each scrolling on
+   its own, so an open tool no longer pushes the scan form off screen. A shorter window
+   cannot split its height in two usefully, so it keeps the layout above. */
+@media (min-width: 100rem) and (min-height: 56rem) {
+  .layout {
+    grid-template-rows: auto;
+    grid-template-areas: 'scan dock';
+  }
+  .dock {
+    grid-area: dock;
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+    position: sticky;
+    top: 1rem;
+    max-height: calc(100dvh - 2rem);
+    min-width: 0;
+  }
+  .under-strip .dock {
+    top: 3.75rem;
+    max-height: calc(100dvh - 4.75rem);
+  }
+  .dock > .side,
+  .under-strip .dock > .side {
+    position: static;
+    flex: 0 1 auto;
+    min-height: 0;
+    max-height: none;
+  }
+  .tools {
+    display: flex;
+    flex-direction: column;
+    flex: none;
+    gap: 1rem;
+  }
+  /* While a tool is open the pane fills the height. The address list keeps its own height
+     and gives way only when the tools would get less than 40% (it scrolls past that); the
+     tools take whatever the list leaves. */
+  .dock.with-tool {
+    height: calc(100dvh - 2rem);
+  }
+  .under-strip .dock.with-tool {
+    height: calc(100dvh - 4.75rem);
+  }
+  .dock.with-tool > .tools {
+    flex: 1 0 40%;
+    min-height: 0;
+  }
+  .tool-cards {
+    min-height: 0;
+    overflow: auto;
+  }
 }
 </style>

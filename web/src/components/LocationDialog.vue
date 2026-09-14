@@ -106,7 +106,7 @@ async function save() {
 
       <div class="row">
         <div class="field">
-          <label for="loc-type">Type</label>
+          <label id="loc-type-label" for="loc-type">Type</label>
           <Select
             v-model="type"
             input-id="loc-type"
@@ -123,13 +123,13 @@ async function save() {
       </div>
 
       <div class="field">
-        <label for="loc-label">Label</label>
+        <label for="loc-label">Description</label>
         <InputText id="loc-label" v-model="label" autocomplete="off" />
       </div>
 
       <div class="field">
         <label for="loc-group">Group</label>
-        <InputText id="loc-group" v-model="group" autocomplete="off" list="loc-groups" placeholder="none" maxlength="32" />
+        <InputText id="loc-group" v-model="group" autocomplete="off" list="loc-groups" placeholder="No group" maxlength="32" />
         <datalist id="loc-groups">
           <option v-for="g in groups" :key="g" :value="g" />
         </datalist>
@@ -157,7 +157,7 @@ async function save() {
 }
 .field > label,
 legend {
-  font-size: 0.85rem;
+  font-size: var(--text-meta);
   color: var(--p-text-muted-color);
 }
 .offsets {

@@ -9,7 +9,7 @@ import { useModulesStore } from '../stores/modules'
 import { useViewerStore } from '../stores/viewer'
 
 // The memory viewer's selected byte: its region, the bytes read as every number type and
-// as a pointer, with "Add to address list" and find what writes.
+// as a pointer, with "Add to list" and find what writes.
 const v = useViewerStore()
 const modules = useModulesStore()
 const daemon = useDaemonStore()
@@ -46,7 +46,8 @@ function add(t: ValueType) {
           <td class="mono">{{ decode(t) ?? '–' }}</td>
           <td>
             <Button
-              label="Add"
+              label="Add to list"
+              :aria-label="`Add to list: ${TYPE_LABELS[t]}`"
               size="small"
               text
               :disabled="decode(t) === null"
@@ -105,7 +106,7 @@ function add(t: ValueType) {
 }
 .inspect h3 {
   margin: 0 0 0.25rem;
-  font-size: 0.95rem;
+  font-size: var(--text-h3);
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem;
@@ -124,7 +125,7 @@ function add(t: ValueType) {
   padding: 0.1rem 0.5rem 0.1rem 0;
 }
 .small {
-  font-size: 0.8rem;
+  font-size: var(--text-meta);
   margin: 0 0 0.5rem;
   word-break: break-all;
 }

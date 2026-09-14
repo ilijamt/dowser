@@ -185,6 +185,18 @@ async fn auth_is_required() {
     let (s, v) = t.call("GET", "/api/status", None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["process"], Value::Null);
+    // Whether a password is needed can be asked without one, and costs no try.
+    for _ in 0..12 {
+        let (s, v) = t
+            .call_from([10, 0, 0, 4], "GET", "/api/auth", None, None)
+            .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["password"], true);
+    }
+    let (s, _) = t
+        .call_from([10, 0, 0, 4], "GET", "/api/status", Some(PASS), None)
+        .await;
+    assert_eq!(s, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -428,6 +440,45 @@ async fn conflicts_while_scanning_and_stop() {
     assert_eq!(st["count"], (1 << 16) / 4);
 }
 
+#[tokio::test]
+async fn static_files_send_gzip_when_accepted() {
+    let dir = TempDir::new("web-gz");
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("index.html"), "<html>").unwrap();
+    std::fs::write(dir.join("assets/app.js"), "plain").unwrap();
+    std::fs::write(dir.join("assets/app.js.gz"), "gzipped").unwrap();
+    let host = FakeHost { procs: Vec::new() };
+    let app = router(
+        Engine::with_meminfo(Arc::new(host), 1, 0, || None),
+        Some(PASS),
+        Some(&dir),
+        Features::new(&[], false),
+    );
+    let get = |gzip: bool| {
+        let mut req = Request::builder().uri("/assets/app.js");
+        if gzip {
+            req = req.header(header::ACCEPT_ENCODING, "gzip, deflate");
+        }
+        app.clone().oneshot(req.body(HttpBody::empty()).unwrap())
+    };
+
+    let res = get(true).await.unwrap();
+    assert_eq!(res.headers()[header::CONTENT_ENCODING], "gzip");
+    assert!(
+        res.headers()[header::CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .contains("immutable")
+    );
+    let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+    assert_eq!(&body[..], b"gzipped");
+
+    let res = get(false).await.unwrap();
+    assert_eq!(res.headers().get(header::CONTENT_ENCODING), None);
+    let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+    assert_eq!(&body[..], b"plain");
+}
+
 fn open_router() -> Router {
     let host = FakeHost { procs: Vec::new() };
     router(
@@ -439,7 +490,15 @@ fn open_router() -> Router {
 }
 
 async fn open_call(headers: &[(&str, &str)], method: &str) -> axum::http::Response<HttpBody> {
-    let mut req = Request::builder().method(method).uri("/api/status");
+    open_call_to("/api/status", headers, method).await
+}
+
+async fn open_call_to(
+    path: &str,
+    headers: &[(&str, &str)],
+    method: &str,
+) -> axum::http::Response<HttpBody> {
+    let mut req = Request::builder().method(method).uri(path);
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
@@ -461,6 +520,14 @@ async fn open_mode_needs_no_password_but_stays_same_site() {
         let res = open_call(&[("host", host)], "GET").await;
         assert_eq!(res.status(), StatusCode::OK, "{host}");
     }
+    let res = open_call_to("/api/auth", &[("host", "steamdeck")], "GET").await;
+    let body = axum::body::to_bytes(res.into_body(), 1 << 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["password"],
+        false
+    );
     let res = open_call(
         &[
             ("host", "192.168.1.20:8787"),

@@ -7,15 +7,66 @@
     background: light-dark(var(--p-surface-100), var(--p-surface-950));
     color: var(--p-text-color);
     accent-color: var(--p-primary-color);
+    /* Type scale on the system font, kept dense like Cheat Engine: one body size, one smaller
+       size for labels, hints and metadata, and headings set apart by size and weight. */
+    --text-meta: 0.9286rem; /* 13px: field labels, helper text, tags, registers, hex */
+    --text-body: 1rem; /* 14px */
+    --text-h3: 1rem; /* sections inside a card; weight carries the step */
+    --text-h2: 1.2857rem; /* 18px: card headings and the wordmark */
+    --measure: 60ch; /* about 75 characters of system-ui: ch is the wide "0" */
+    /* Text in danger colours that passes AA on cards, tints and the dark surface. */
+    --danger-text: light-dark(var(--p-red-700), var(--p-red-400));
   }
 
   body {
     margin: 0;
   }
 
-  h2 {
-    font-size: 1.1rem;
+  /* The 2px ring OpenVue draws, for our own buttons and rows; OpenVue's later layer wins on its components. */
+  :focus-visible {
+    outline: 2px solid var(--p-focus-ring-color);
+    outline-offset: 2px;
+  }
+
+  h1,
+  h2,
+  h3 {
     margin: 0;
+    font-weight: 600;
+    line-height: 1.25;
+    text-wrap: balance;
+  }
+
+  h2 {
+    font-size: var(--text-h2);
+  }
+
+  h3 {
+    font-size: var(--text-h3);
+  }
+
+  small {
+    font-size: var(--text-meta);
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  /* Shortcut hints: a key cap from the card's own border, in the surrounding text's size. */
+  kbd {
+    font: inherit;
+    padding: 0 0.3em;
+    border: 1px solid var(--p-content-border-color);
+    border-bottom-width: 2px;
+    border-radius: 4px;
+  }
+
+  /* Counts, addresses and values line up in columns and do not jitter while they update. */
+  td,
+  th,
+  [role='status'] {
+    font-variant-numeric: tabular-nums;
   }
 }
 
@@ -36,6 +87,13 @@ code {
   padding: 1rem;
 }
 
+/* A phone, or a laptop at 200% zoom: the content gets the width the gutters took. */
+@media (max-width: 39.99rem) {
+  .card {
+    padding: 0.75rem;
+  }
+}
+
 .toolbar {
   display: flex;
   align-items: center;
@@ -45,6 +103,99 @@ code {
 
 .num {
   text-align: right;
+}
+
+/* Confirm popups name labels and lists the user typed; keep long ones inside the screen. */
+.p-confirmpopup {
+  max-width: min(26rem, calc(100vw - 2rem));
+  overflow-wrap: anywhere;
+}
+
+/* OpenVue rings a Select only while its `focused` flag is set, which a blur clears 100 ms
+   late, so Shift+Tab and back lands without a ring. Draw it from the real focus instead, outside
+   the border like a button's: a Select is worked like one, and an inset ring read as its hover
+   border. */
+.p-select:has(:focus-visible) {
+  outline: 2px solid var(--p-focus-ring-color);
+  outline-offset: 2px;
+}
+
+/* Aura dims a disabled button to 60%, which on the dark surface leaves an outlined one (Undo
+   scan) looking much like its enabled neighbours. */
+@media (prefers-color-scheme: dark) {
+  .p-button:disabled {
+    opacity: 0.4;
+  }
+}
+
+/* A disabled text button in the primary colour still reads as a live link (Back before any
+   history, Add with empty fields); grey it like the other disabled controls. */
+.p-button-text:disabled {
+  color: var(--p-text-muted-color);
+}
+
+/* Row menus are teleported to <body>, so their item styles cannot be scoped. */
+.p-menu .danger .p-menu-item-label {
+  color: var(--danger-text);
+}
+
+/* Touch screens get 40px targets; a mouse keeps Cheat Engine's density. Switches and
+   checkboxes keep their look: their invisible input reaches past the drawn control. */
+@media (pointer: coarse) {
+  .p-button,
+  .p-menu .p-menu-item-link {
+    min-height: 40px;
+  }
+  /* Icon-only and one-word buttons (Go), and the tab bars' scroll arrows. */
+  .p-button,
+  .p-tablist-prev-button,
+  .p-tablist-next-button {
+    min-width: 40px;
+  }
+  .p-toggleswitch .p-toggleswitch-input,
+  .p-checkbox .p-checkbox-input {
+    inset: -11px;
+    width: auto;
+    height: auto;
+  }
+  .p-inputtext,
+  .p-select,
+  .p-inputnumber,
+  .p-paginator .p-paginator-page,
+  .p-paginator .p-paginator-first,
+  .p-paginator .p-paginator-prev,
+  .p-paginator .p-paginator-next,
+  .p-paginator .p-paginator-last {
+    min-height: 40px;
+  }
+  .p-paginator .p-paginator-page,
+  .p-paginator .p-paginator-first,
+  .p-paginator .p-paginator-prev,
+  .p-paginator .p-paginator-next,
+  .p-paginator .p-paginator-last {
+    min-width: 40px;
+  }
+  .p-select-label {
+    display: flex;
+    align-items: center;
+  }
+  .p-inputnumber-button {
+    min-width: 40px;
+  }
+  /* The password's Show eye: a 40px hit area around the 14px icon, which stays where it was. */
+  .p-password .p-password-toggle-mask-icon::before {
+    content: '';
+    position: absolute;
+    inset: -13px;
+  }
+}
+
+/* A wide table scrolls on its own instead of widening the page; relative, so hidden
+   header labels (absolutely positioned) are clipped with it. */
+.table-scroll {
+  position: relative;
+  overflow-x: auto;
+  min-width: 0;
 }
 
 .visually-hidden:where(:not(:focus-within, :active)) {

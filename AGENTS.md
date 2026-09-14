@@ -83,6 +83,17 @@ Never run `git commit` or `git push` unless the user asks.
    (`web/src/actions.ts`). While the feature is off, its cards, buttons and store requests stay
    hidden.
 
+## Web UI
+
+- Device order: a desktop browser first, then an 11-inch iPad (touch, Safari), then a phone,
+  which only has to stay usable.
+- The scan, change, next-scan loop comes first. It must stay fast and keyboard friendly, and
+  must not lose the user's place.
+- One filled button per card. Stop shows only while its job runs. Anything that can't be undone
+  on a live game asks first; anything else acts at once and offers Undo.
+- Full keyboard use, visible focus, WCAG AA contrast in light and dark, labelled controls, and
+  state changes announced.
+
 ## Commits
 
 `type(scope): summary`, one short line, plus a body only when the reason isn't obvious. Types:

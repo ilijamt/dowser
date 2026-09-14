@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import Button from 'openvue/button'
 import InputText from 'openvue/inputtext'
 import Select from 'openvue/select'
@@ -8,6 +8,10 @@ import type { VarItem } from '../api'
 import { pointerExpr } from '../format'
 import { useDaemonStore } from '../stores/daemon'
 import { useWatchStore } from '../stores/watch'
+import { useGuard } from '../composables/guard'
+import { overlayOpen } from '../composables/shortcuts'
+import { refocus } from '../composables/refocus'
+import HelpNote from './HelpNote.vue'
 
 // Named bases ($hub) that address list entries start from: change one, and every entry
 // that uses it follows.
@@ -39,7 +43,13 @@ const where = (v: VarItem) => {
   return '→ ? (not resolved)'
 }
 
+// The button that opened the form, so Cancel and Esc hand focus back to it.
+let opener: HTMLElement | null = null
+const newButton = ref<{ $el: HTMLElement } | null>(null)
+const table = ref<HTMLElement | null>(null)
+
 function edit(v: VarItem | null) {
+  opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
   editing.value = v?.name ?? null
   name.value = v?.name ?? ''
   base.value = v?.base ?? ''
@@ -50,11 +60,63 @@ function edit(v: VarItem | null) {
   open.value = true
 }
 
+function cancel() {
+  open.value = false
+  void nextTick(() => (opener?.isConnected ? opener : newButton.value?.$el)?.focus())
+}
+
+// Esc cancels, unless an open select list inside the form takes it.
+function onEsc(e: KeyboardEvent) {
+  if (e.defaultPrevented || overlayOpen()) return
+  e.preventDefault()
+  cancel()
+}
+
 async function save() {
   const n = name.value.trim()
   if (kind.value === 'catch') await w.setCatch(n, code.value.trim(), register.value)
   else await w.setVar(n, base.value.trim(), offsets.value.split(/[\s,]+/).filter(Boolean))
   if (w.vars.some((v) => v.name === n)) open.value = false
+}
+
+const { confirm, undoable } = useGuard()
+
+// An installed catcher's hook comes out with it; Undo would have to patch the game again, so ask instead.
+// The next variable's Edit takes the removed one's place, else the one before, else New variable.
+async function removed(v: VarItem, at: number) {
+  if (w.vars.some((x) => x.name === v.name)) return false
+  await nextTick()
+  const edits = [...(table.value?.querySelectorAll<HTMLElement>('.edit') ?? [])]
+  refocus([edits[at], edits[at - 1], newButton.value?.$el], '.p-confirmpopup')
+  return true
+}
+
+function remove(e: Event, v: VarItem) {
+  const pid = daemon.proc?.pid
+  const at = w.vars.findIndex((x) => x.name === v.name)
+  if (v.catch?.installed) {
+    confirm(e, `Remove $${v.name}? Its hook is taken out of the game's code.`, 'Remove', async () => {
+      await w.deleteVar(v.name)
+      await removed(v, at)
+    })
+    return
+  }
+  void w.deleteVar(v.name).then(async () => {
+    if (await removed(v, at)) undoable(`Removed $${v.name}.`, () => w.restoreVar(v, pid))
+  })
+}
+
+// Installing writes a jump into the game's code; a wrong address crashes the game, so ask.
+function install(e: Event, v: VarItem) {
+  const c = v.catch
+  if (!c) return
+  confirm(
+    e,
+    `Install $${v.name}? This patches the game's code at ${c.code} to catch ${c.register}, until you uninstall, ` +
+      'detach or the game exits. A wrong address can crash the game.',
+    'Install',
+    () => w.installCatch(v.name),
+  )
 }
 
 function used(v: VarItem) {
@@ -67,52 +129,55 @@ function used(v: VarItem) {
   <div class="vars">
     <div class="vhead">
       <h3>Variables</h3>
-      <Button label="New variable" size="small" text @click="edit(null)" />
+      <Button ref="newButton" label="New variable" size="small" text @click="edit(null)" />
+      <!-- With none defined, one quiet line beside the heading instead of a row of its own. -->
+      <HelpNote v-if="!w.vars.length && !open" detached lead="Named bases, like $hub.">
+        A variable names a base, like <code>$hub</code> for <code>[GameAssembly.dll+0x4a389a0]</code>. Entries
+        written as <code>$hub+0x10c</code> follow it, so when the structure moves you change one variable.
+      </HelpNote>
     </div>
-    <p v-if="!w.vars.length && !open" class="muted small">
-      A variable names a base, like <code>$hub</code> for <code>[GameAssembly.dll+0x4a389a0]</code>. Entries written
-      as <code>$hub+0x10c</code> follow it, so when the structure moves you change one variable.
-    </p>
-    <table v-if="w.vars.length" class="vt">
-      <tbody>
-        <tr v-for="v in w.vars" :key="v.name">
-          <th scope="row" class="mono">{{ '$' + v.name }}</th>
-          <td class="mono">{{ expr(v) }}</td>
-          <td class="mono">{{ where(v) }}</td>
-          <td class="muted small">{{ used(v) }} {{ used(v) === 1 ? 'entry' : 'entries' }}</td>
-          <td>
-            <Button
-              v-if="daemon.has('catchers') && v.catch && !v.catch.installed"
-              label="Install"
-              size="small"
-              text
-              title="Hook the game's code at that address (the game keeps running)"
-              @click="w.installCatch(v.name)"
-            />
-            <Button
-              v-if="daemon.has('catchers') && v.catch?.installed"
-              label="Uninstall"
-              size="small"
-              text
-              severity="secondary"
-              title="Put the game's original code back"
-              @click="w.uninstallCatch(v.name)"
-            />
-            <Button label="Edit" size="small" text @click="edit(v)" />
-            <Button
-              label="Remove"
-              size="small"
-              text
-              severity="danger"
-              :disabled="used(v) > 0"
-              :title="used(v) ? 'Entries use it; change them first' : ''"
-              @click="w.deleteVar(v.name)"
-            />
-          </td>
-        </tr>
-      </tbody>
-    </table>
-    <form v-if="open" class="row" @submit.prevent="save">
+    <div v-if="w.vars.length" class="table-scroll">
+      <table ref="table" class="vt">
+        <tbody>
+          <tr v-for="v in w.vars" :key="v.name">
+            <th scope="row" class="mono">{{ '$' + v.name }}</th>
+            <td class="mono">{{ expr(v) }}</td>
+            <td class="mono">{{ where(v) }}</td>
+            <td class="muted small">{{ used(v) }} {{ used(v) === 1 ? 'entry' : 'entries' }}</td>
+            <td>
+              <Button
+                v-if="daemon.has('catchers') && v.catch && !v.catch.installed"
+                label="Install"
+                size="small"
+                text
+                title="Hook the game's code at that address (the game keeps running)"
+                @click="install($event, v)"
+              />
+              <Button
+                v-if="daemon.has('catchers') && v.catch?.installed"
+                label="Uninstall"
+                size="small"
+                text
+                severity="secondary"
+                title="Put the game's original code back"
+                @click="w.uninstallCatch(v.name)"
+              />
+              <Button label="Edit" size="small" text class="edit" @click="edit(v)" />
+              <Button
+                label="Remove"
+                size="small"
+                text
+                severity="danger"
+                :disabled="used(v) > 0"
+                :title="used(v) ? 'Entries use it; change them first' : ''"
+                @click="remove($event, v)"
+              />
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <form v-if="open" class="row" @submit.prevent="save" @keydown.esc="onEsc">
       <SelectButton v-model="kind" :options="KINDS" option-label="label" option-value="value" option-disabled="disabled" :allow-empty="false" size="small" class="kinds" />
       <div class="field">
         <label for="var-name">Name</label>
@@ -126,7 +191,7 @@ function used(v: VarItem) {
           spellcheck="false"
           pattern="[A-Za-z_][A-Za-z0-9_]{0,31}"
           :disabled="editing !== null"
-          placeholder="hub"
+          placeholder="e.g. hub"
         />
       </div>
       <template v-if="kind === 'catch'">
@@ -135,16 +200,16 @@ function used(v: VarItem) {
           <InputText
             id="var-code"
             v-model="code"
-            class="mono"
+            class="mono w-addr"
             size="small"
             required
             autocomplete="off"
             spellcheck="false"
-            placeholder="GameAssembly.dll+0x2855c5d"
+            placeholder="Module.dll+0x…"
           />
         </div>
         <div class="field">
-          <label for="var-reg">Register</label>
+          <label id="var-reg-label" for="var-reg">Register</label>
           <Select v-model="register" input-id="var-reg" :options="REGISTERS" size="small" />
         </div>
       </template>
@@ -153,12 +218,12 @@ function used(v: VarItem) {
         <InputText
           id="var-base"
           v-model="base"
-          class="mono"
+          class="mono w-addr"
           size="small"
           required
           autocomplete="off"
           spellcheck="false"
-          placeholder="GameAssembly.dll+0x4a389a0"
+          placeholder="0x… or Module.dll+0x…"
         />
       </div>
       <div v-if="kind === 'location'" class="field">
@@ -166,11 +231,11 @@ function used(v: VarItem) {
         <InputText
           id="var-offsets"
           v-model="offsets"
-          class="mono"
+          class="mono w-offs"
           size="small"
           autocomplete="off"
           spellcheck="false"
-          placeholder="0"
+          placeholder="e.g. 0x18 0x10"
           aria-describedby="var-hint"
         />
       </div>
@@ -180,7 +245,7 @@ function used(v: VarItem) {
         size="small"
         :disabled="!name.trim() || !(kind === 'catch' ? code.trim() : base.trim())"
       />
-      <Button type="button" label="Cancel" size="small" text severity="secondary" @click="open = false" />
+      <Button type="button" label="Cancel" size="small" text severity="secondary" @click="cancel" />
       <small v-if="kind === 'location'" id="var-hint" class="muted hint">
         Offsets work like an entry's: <code>0</code> means "the address stored at the base". Leave them empty to use the
         base address itself.
@@ -202,12 +267,16 @@ function used(v: VarItem) {
 }
 .vhead {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.25rem 0.5rem;
+}
+.vhead > :deep(.detached) {
+  flex-basis: 100%;
 }
 h3 {
   margin: 0;
-  font-size: 1rem;
+  font-size: var(--text-h3);
 }
 .vt {
   border-collapse: collapse;
@@ -216,6 +285,7 @@ h3 {
 .vt td {
   padding: 0.2rem 0.75rem 0.2rem 0;
   text-align: left;
+  overflow-wrap: anywhere;
 }
 .row {
   display: flex;
@@ -225,22 +295,28 @@ h3 {
 }
 .field {
   display: grid;
-  gap: 0.25rem;
+  gap: 0.3rem;
 }
 .field > label {
-  font-size: 0.85rem;
+  font-size: var(--text-meta);
+  color: var(--p-text-muted-color);
 }
 .kinds {
   flex-basis: 100%;
 }
-.w-name {
+.w-name,
+.w-offs {
   width: 9rem;
+}
+.w-addr {
+  width: 15rem;
+  max-width: 100%;
 }
 .hint {
   flex-basis: 100%;
 }
 .small {
-  font-size: 0.85rem;
+  font-size: var(--text-meta);
   margin: 0;
 }
 </style>

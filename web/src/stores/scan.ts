@@ -1,7 +1,8 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
-import { api, type ResultItem, type ScanRequest, type ValueType } from '../api'
-import { useDaemonStore } from './daemon'
+import { api, errorText, type ResultItem, type ScanRequest, type ValueType } from '../api'
+import { reconcile } from '../poll'
+import { IDLE_MS, useDaemonStore } from './daemon'
 import { useSessionStore } from './session'
 
 export const PAGE = 100
@@ -16,6 +17,9 @@ export const useScanStore = defineStore('scan', () => {
   const hex = ref(false)
   // The tab and scan number the page is for; a new scan or another tab starts at the first page.
   let shown = ''
+  // When the page was last fetched; while another job polls status every 200 ms, the
+  // page is refreshed at the idle pace instead (each refresh re-renders up to 100 rows).
+  let fetched = 0
 
   const tab = computed({
     get: () => daemon.tab,
@@ -34,8 +38,9 @@ export const useScanStore = defineStore('scan', () => {
     }
     try {
       const r = await api.results(tab.value, offset.value, PAGE)
+      fetched = Date.now()
       total.value = r.total
-      items.value = r.items
+      items.value = reconcile(items.value, r.items, (it) => `${it.type}:${it.address}`)
       // The page vanished after a narrower scan.
       if (!r.items.length && offset.value > 0) {
         offset.value = 0
@@ -55,12 +60,21 @@ export const useScanStore = defineStore('scan', () => {
       return
     }
     const key = `${s.tab}:${s.scans}`
-    if (key !== shown) {
+    const fresh = key !== shown
+    if (fresh) {
       shown = key
       offset.value = 0
     }
-    if (!busy.value) await loadResults()
+    if (busy.value || (daemon.running && !fresh && Date.now() - fetched < IDLE_MS)) return
+    await loadResults()
   })
+
+  // An action here (a write, undo) shows its effect on the page at once.
+  const act = (fn: () => Promise<unknown>) =>
+    daemon.act(async () => {
+      await fn()
+      fetched = 0
+    }, 'scan')
 
   async function select(id: number) {
     if (id === tab.value) return
@@ -70,24 +84,50 @@ export const useScanStore = defineStore('scan', () => {
   }
 
   const addTab = () =>
-    daemon.act(async () => {
+    act(async () => {
       tab.value = (await api.tabs.add()).id
       items.value = []
     })
-  const renameTab = (id: number, name: string) => daemon.act(() => api.tabs.rename(id, name))
+  const renameTab = (id: number, name: string) => act(() => api.tabs.rename(id, name))
   const closeTab = (id: number) =>
-    daemon.act(async () => {
+    act(async () => {
       await api.tabs.close(id)
       if (id === tab.value) tab.value = undefined
     })
 
-  const startScan = (req: ScanRequest) => daemon.act(() => api.scan(tab.value, req))
-  const stopScan = () => daemon.act(() => api.stop())
-  const reset = () => daemon.act(() => api.reset(tab.value))
-  const undo = () => daemon.act(() => api.undo(tab.value))
-  const saveScan = (name: string) => daemon.act(() => api.saveScan(tab.value, name))
-  const deleteSaved = (name: string) => daemon.act(() => api.deleteSaved(tab.value, name))
-  const write = (address: string, t: ValueType, v: string) => daemon.act(() => api.write(address, t, v))
+  const startScan = (req: ScanRequest) => act(() => api.scan(tab.value, req))
+  const stopScan = () => act(() => api.stop())
+  const reset = () => act(() => api.reset(tab.value))
+  const undo = () => act(() => api.undo(tab.value))
+  const saveScan = (name: string) => act(() => api.saveScan(tab.value, name))
+  const deleteSaved = (name: string) => act(() => api.deleteSaved(tab.value, name))
+  /** Writes one value; false when it failed (the error is shown at the scan card). */
+  async function write(address: string, t: ValueType, v: string) {
+    let ok = false
+    await act(async () => {
+      await api.write(address, t, v)
+      ok = true
+    })
+    return ok
+  }
+
+  /** Writes to many results, a few requests at a time; a failure does not stop the rest. */
+  async function writeMany(list: { address: string; type: ValueType; value: string }[]) {
+    let written = 0
+    const errors: string[] = []
+    await act(async () => {
+      for (let i = 0; i < list.length; i += 8)
+        await Promise.all(
+          list.slice(i, i + 8).map((w) =>
+            api.write(w.address, w.type, w.value).then(
+              () => written++,
+              (e) => errors.push(errorText(e)),
+            ),
+          ),
+        )
+    })
+    return { written, failed: errors.length, error: errors[0] }
+  }
 
   async function goto(first: number) {
     offset.value = Math.max(0, first)
@@ -96,6 +136,6 @@ export const useScanStore = defineStore('scan', () => {
 
   return {
     tab, items, total, offset, hex, busy, type,
-    select, addTab, renameTab, closeTab, startScan, stopScan, reset, undo, saveScan, deleteSaved, write, goto,
+    select, addTab, renameTab, closeTab, startScan, stopScan, reset, undo, saveScan, deleteSaved, write, writeMany, goto,
   }
 })

@@ -277,11 +277,18 @@ pub fn router(
             api = api.merge(routes());
         }
     }
+    // `/auth` sits outside the password check: the UI asks it whether to show the
+    // password form before trying, so a locked Deck is not a 401 in the console.
+    let auth_info = axum::routing::get(|State(app): State<App>| async move {
+        Json(serde_json::json!({ "password": app.password.is_some() }))
+    });
     let api = if app.password.is_some() {
         api.route_layer(middleware::from_fn_with_state(app.clone(), auth))
+            .route("/auth", auth_info)
             .layer(cors)
     } else {
         api.route_layer(middleware::from_fn(same_site_only))
+            .route("/auth", auth_info)
     }
     .with_state(app);
 
@@ -289,7 +296,9 @@ pub fn router(
     if let Some(dir) = web {
         router = router.fallback_service(
             Router::new()
-                .fallback_service(ServeDir::new(dir))
+                // The build writes a .gz next to each asset; browsers that accept gzip get
+                // it, which cuts the first load over the LAN about 4x.
+                .fallback_service(ServeDir::new(dir).precompressed_gzip())
                 .layer(middleware::from_fn(cache_headers)),
         );
     }

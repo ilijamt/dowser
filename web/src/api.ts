@@ -1,4 +1,5 @@
 // Typed client for the dowserd HTTP API. Addresses are "0x..." strings, values are strings.
+import { sentence } from './format'
 
 export type ValueType =
   | 'int8' | 'uint8' | 'int16' | 'uint16' | 'int32' | 'uint32' | 'int64' | 'uint64' | 'float32' | 'float64'
@@ -255,8 +256,8 @@ export class ApiError extends Error {
   }
 }
 
-/** The message to show for a failed call. */
-export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
+/** The message to show for a failed call, as a sentence. */
+export const errorText = (e: unknown) => sentence(e instanceof Error ? e.message : String(e))
 
 let base = ''
 let password = ''
@@ -277,14 +278,21 @@ export function setUnauthorizedHandler(fn: (() => void) | null) {
   onUnauthorized = fn
 }
 
+/** How long a call may take before it counts as unanswered; a Deck that went to sleep never answers. */
+const TIMEOUT_MS = 60_000
+/** Status is polled; a short limit notices a lost Deck quickly. */
+const STATUS_TIMEOUT_MS = 5_000
+
 // Sends a request with the password; throws ApiError for transport and HTTP errors.
-async function send(method: string, path: string, body?: BodyInit, type?: string): Promise<Response> {
+// `timeout` 0 waits as long as it takes (file transfers).
+async function send(method: string, path: string, body?: BodyInit, type?: string, timeout = TIMEOUT_MS): Promise<Response> {
   const headers: Record<string, string> = { Authorization: `Bearer ${password}` }
   if (type) headers['Content-Type'] = type
   let res: Response
   try {
-    res = await fetch(base + path, { method, headers, body })
-  } catch {
+    res = await fetch(base + path, { method, headers, body, signal: timeout ? AbortSignal.timeout(timeout) : undefined })
+  } catch (e) {
+    if (e instanceof DOMException && e.name === 'TimeoutError') throw new ApiError('The Deck did not answer in time.', 0)
     throw new ApiError('Cannot reach the Deck. Check the address, port and that dowserd is running.', 0)
   }
   if (!res.ok) {
@@ -300,12 +308,13 @@ async function send(method: string, path: string, body?: BodyInit, type?: string
   return res
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, timeout?: number): Promise<T> {
   const res = await send(
     method,
     path,
     body === undefined ? undefined : JSON.stringify(body),
     body === undefined ? undefined : 'application/json',
+    timeout,
   )
   const text = res.status === 204 ? '' : await res.text()
   return (text ? JSON.parse(text) : undefined) as T
@@ -315,7 +324,7 @@ export type SavedKind = 'watch' | 'pointers'
 
 /** Saves a saved list from the Deck to the browser's downloads. */
 async function downloadSaved(kind: SavedKind, name: string) {
-  const res = await send('GET', `/api/files/${kind}/${encodeURIComponent(name)}/content`)
+  const res = await send('GET', `/api/files/${kind}/${encodeURIComponent(name)}/content`, undefined, undefined, 0)
   const file = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1] ?? name
   const url = URL.createObjectURL(await res.blob())
   const a = document.createElement('a')
@@ -336,7 +345,9 @@ const tabRoutes = (base: string) => ({
 })
 
 export const api = {
-  status: (tab?: number) => request<Status>('GET', `/api/status${t(tab)}`),
+  /** Whether the Deck wants a password; answers without one. */
+  auth: () => request<{ password: boolean }>('GET', '/api/auth', undefined, STATUS_TIMEOUT_MS),
+  status: (tab?: number) => request<Status>('GET', `/api/status${t(tab)}`, undefined, STATUS_TIMEOUT_MS),
   processes: () => request<Proc[]>('GET', '/api/processes'),
   modules: () => request<Module[]>('GET', '/api/modules'),
   attach: (pid: number) => request<ProcessInfo>('POST', '/api/attach', { pid }),
@@ -385,7 +396,7 @@ export const api = {
     request<void>('DELETE', `/api/files/${kind}/${encodeURIComponent(name)}`),
   downloadSaved,
   uploadSaved: (kind: SavedKind, name: string, file: Blob) =>
-    send('PUT', `/api/files/${kind}/${encodeURIComponent(name)}/content`, file, 'application/octet-stream'),
+    send('PUT', `/api/files/${kind}/${encodeURIComponent(name)}/content`, file, 'application/octet-stream', 0),
   startTrace: (address: string, size: number, kind: TraceKind, seconds: number) =>
     request<void>('POST', '/api/trace', { address, size, kind, seconds }),
   trace: () => request<TraceView | null>('GET', '/api/trace'),

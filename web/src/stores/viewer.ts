@@ -4,6 +4,7 @@ import { api, errorText, type MemoryView, type ValueType } from '../api'
 import { toHex } from '../format'
 import { usePoll } from '../poll'
 import { useDaemonStore } from './daemon'
+import { useToolsStore } from './tools'
 
 /** Bytes shown at once: 32 rows of 16. */
 export const VIEW_BYTES = 512
@@ -13,6 +14,7 @@ export type ViewMode = 'hex' | 'int32' | 'float32' | 'int64'
 
 export const useViewerStore = defineStore('viewer', () => {
   const daemon = useDaemonStore()
+  const tools = useToolsStore()
   /** What the viewer follows: `0x...` or `module+offset`, resolved on every refresh. */
   const expr = ref('')
   const view = ref<MemoryView | null>(null)
@@ -53,7 +55,8 @@ export const useViewerStore = defineStore('viewer', () => {
     }
   }
 
-  function go(target: string, remember = true) {
+  /** Follows `target`; resolves once its bytes are loaded. */
+  async function go(target: string, remember = true) {
     const t = target.trim()
     if (!t) return
     if (remember && view.value && t !== expr.value) history.value = [...history.value.slice(-49), expr.value]
@@ -61,14 +64,14 @@ export const useViewerStore = defineStore('viewer', () => {
     view.value = null
     changed.value = new Set()
     selected.value = 0
-    void load()
+    await load()
   }
 
   function back() {
     const h = [...history.value]
     const prev = h.pop()
     history.value = h
-    if (prev) go(prev, false)
+    if (prev) void go(prev, false)
   }
 
   /** Moves the view by `delta` bytes, keeping the selected byte's place on screen. */
@@ -77,7 +80,7 @@ export const useViewerStore = defineStore('viewer', () => {
     const next = start.value + BigInt(delta)
     if (next < 0n) return
     const sel = selected.value
-    go(toHex(next), false)
+    void go(toHex(next), false)
     selected.value = sel
   }
 
@@ -102,7 +105,7 @@ export const useViewerStore = defineStore('viewer', () => {
     await load()
   }
 
-  const poll = usePoll(load, 500, { visibleOnly: true, enabled: () => daemon.has('memory') })
+  const poll = usePoll(load, 500, { visibleOnly: true, enabled: () => daemon.has('memory') && tools.open.memory })
   const startPolling = () => void poll.start()
   const stopPolling = () => poll.stop()
 
