@@ -36,6 +36,7 @@ You need Rust (the version is pinned in `rust-toolchain.toml`), Node with pnpm, 
 | `make e2e` | end-to-end test against a real process in Docker |
 | `make dev` | daemon + UI + a test target in Docker on http://localhost:8787 |
 | `make plugin` | Decky plugin zip in `build/dowser.zip` |
+| `make deck-dev` | copy the daemon to the Deck and run it there (port 8788, no password) until Ctrl+C, without reinstalling the plugin |
 
 ## Try it without a Deck
 

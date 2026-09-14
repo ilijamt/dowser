@@ -1,5 +1,6 @@
 //! Find what writes / accesses an address: a background job around `Memory::watch`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -12,7 +13,7 @@ use crate::disasm::MAX_LEN;
 use crate::location::Location;
 use crate::memory::Memory;
 use crate::regs::Regs;
-use crate::trace::{self, Hits, Kind, RawHit, Request};
+use crate::trace::{self, Callers, Hits, Kind, RawHit, Request};
 
 /// Hits after which a trace stops by itself: "access" on a hot address can stop the
 /// game thousands of times a second.
@@ -58,6 +59,22 @@ pub struct TraceItem {
     pub effective: Option<String>,
     pub first: Vec<Reg>,
     pub latest: Vec<Reg>,
+    /// Call stacks at the hits (return addresses found on the stack), most seen first.
+    pub stacks: Vec<StackView>,
+}
+
+#[derive(Serialize)]
+pub struct StackView {
+    pub count: u64,
+    pub frames: Vec<Frame>,
+}
+
+/// A return address: the caller continues there.
+#[derive(Serialize)]
+pub struct Frame {
+    pub address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#static: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -141,6 +158,7 @@ impl Engine {
         let limit = Duration::from_secs(seconds);
         self.progress.set_total(seconds * 1000);
         let total = AtomicU64::new(0);
+        let mut callers = Callers::new(&mem.regions().unwrap_or_default());
         let stop = || {
             let el = started.elapsed();
             self.progress
@@ -150,8 +168,10 @@ impl Engine {
         let mut on_hit = |h: RawHit| {
             total.fetch_add(1, Relaxed);
             let code = code_before(&*mem, h.regs.rip);
+            // The thread is still stopped, so its stack is as the instruction left it.
+            let stack = callers.at(&*mem, h.regs.gpr[4]);
             if let Some(t) = self.lock().trace.as_mut() {
-                t.hits.add(&h, &code, &req);
+                t.hits.add(&h, &code, stack, &req);
             }
         };
         let res = trace::tracee(&*mem).and_then(|t| t.watch(&req, &stop, &mut on_hit));
@@ -175,13 +195,26 @@ impl Engine {
             .iter()
             .map(|it| it.found.as_ref().map_or(it.next_ip, |f| f.start))
             .collect();
-        let names: Vec<Option<String>> = match st.target.as_mut() {
-            Some(tg) => {
-                let mods = tg.modules(std::iter::empty());
-                keys.iter().map(|&a| mods.static_name(a)).collect()
-            }
-            None => vec![None; keys.len()],
-        };
+        let frames: Vec<u64> = t
+            .hits
+            .items
+            .iter()
+            .flat_map(|it| it.stacks.iter().flat_map(|s| s.frames.iter().copied()))
+            .collect();
+        let (names, frame_names): (Vec<Option<String>>, HashMap<u64, String>) =
+            match st.target.as_mut() {
+                Some(tg) => {
+                    let mods = tg.modules(std::iter::empty());
+                    (
+                        keys.iter().map(|&a| mods.static_name(a)).collect(),
+                        frames
+                            .iter()
+                            .filter_map(|&a| Some((a, mods.static_name(a)?)))
+                            .collect(),
+                    )
+                }
+                None => (vec![None; keys.len()], HashMap::new()),
+            };
         let t = st.trace.as_ref().expect("checked above");
         let mut items: Vec<TraceItem> = t
             .hits
@@ -207,6 +240,25 @@ impl Engine {
                     effective: f.and_then(|f| f.effective).map(fmt_addr),
                     first: regs(&it.first),
                     latest: regs(&it.latest),
+                    stacks: {
+                        let mut v: Vec<StackView> = it
+                            .stacks
+                            .iter()
+                            .map(|s| StackView {
+                                count: s.count,
+                                frames: s
+                                    .frames
+                                    .iter()
+                                    .map(|&a| Frame {
+                                        address: fmt_addr(a),
+                                        r#static: frame_names.get(&a).cloned(),
+                                    })
+                                    .collect(),
+                            })
+                            .collect();
+                        v.sort_by_key(|s| std::cmp::Reverse(s.count));
+                        v
+                    },
                 }
             })
             .collect();

@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use clap::Parser;
 use dowserd::features::{Feature, Features};
-use dowserd::{api, engine::Engine, process::LinuxHost};
+use dowserd::process::{LinuxHost, default_hidden};
+use dowserd::{api, engine::Engine};
+use tokio::signal::unix::{SignalKind, signal};
 
 /// Memory scanner daemon for the Steam Deck, driven over HTTP.
 ///
@@ -43,6 +45,11 @@ struct Args {
     /// the `files` feature is off.
     #[arg(long)]
     data: Option<PathBuf>,
+
+    /// Process name patterns never listed, comma-separated (`*` matches any run of
+    /// characters); replaces the built-in list. Empty lists everything.
+    #[arg(long, value_delimiter = ',')]
+    hide: Option<Vec<String>>,
 
     /// Features to switch off, comma-separated: their routes and status fields are
     /// left out.
@@ -92,12 +99,21 @@ async fn main() -> ExitCode {
         disabled.extend([Feature::Trace, Feature::Catchers]);
     }
     let features = Features::new(&disabled, args.data.is_some());
-    let engine = Engine::new(Arc::new(LinuxHost { uid }), workers, args.reserve_mb << 20);
+    let hidden = match args.hide {
+        Some(list) => list
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect(),
+        None => default_hidden(),
+    };
+    let host = LinuxHost { uid, hidden };
+    let engine = Engine::new(Arc::new(host), workers, args.reserve_mb << 20);
     if let Some(dir) = args.data.filter(|_| features.has(Feature::Files)) {
         engine.set_data_dir(dir);
     }
     engine.start_freezer();
-    let router = api::router(engine, password, web.as_deref(), features);
+    let router = api::router(engine.clone(), password, web.as_deref(), features);
 
     let listener = match tokio::net::TcpListener::bind(args.listen).await {
         Ok(l) => l,
@@ -114,11 +130,27 @@ async fn main() -> ExitCode {
         features.names().join(","),
         if args.no_auth { ", NO PASSWORD" } else { "" },
     );
-    if let Err(e) = api::serve(listener, router).await {
-        eprintln!("dowserd: {e}");
+    let (Ok(mut term), Ok(mut int)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) else {
+        eprintln!("dowserd: cannot handle signals");
         return ExitCode::FAILURE;
-    }
-    ExitCode::SUCCESS
+    };
+    let code = tokio::select! {
+        r = api::serve(listener, router) => {
+            if let Err(e) = &r {
+                eprintln!("dowserd: {e}");
+            }
+            if r.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+        }
+        _ = term.recv() => ExitCode::SUCCESS,
+        _ = int.recv() => ExitCode::SUCCESS,
+    };
+    // Also on an error: the game must not keep our hooks or stay paused.
+    let _ = tokio::task::spawn_blocking(move || engine.shutdown()).await;
+    eprintln!("dowserd: stopped");
+    code
 }
 
 #[cfg(test)]
@@ -137,6 +169,15 @@ mod tests {
         assert_eq!(args.disable, [Feature::Trace, Feature::Catchers]);
         let err = Args::try_parse_from(["dowserd", "--disable", "trace,debug"]).unwrap_err();
         assert!(err.to_string().contains("invalid value 'debug'"), "{err}");
+    }
+
+    #[test]
+    fn hide_takes_a_list_or_nothing() {
+        let args = Args::try_parse_from(["dowserd", "--hide", "Foo*,bar"]).unwrap();
+        assert_eq!(args.hide.unwrap(), ["Foo*", "bar"]);
+        let args = Args::try_parse_from(["dowserd", "--hide", ""]).unwrap();
+        assert!(args.hide.is_some());
+        assert!(Args::try_parse_from(["dowserd"]).unwrap().hide.is_none());
     }
 
     #[test]

@@ -140,9 +140,73 @@ fn shed_prefixes(found: Found, code: Code, next_ip: u64) -> Found {
     found
 }
 
+/// Whether the bytes just before `ret` end in a call, so `ret` is a return address.
+/// `before` is up to 7 bytes ending at `ret` (the longest call: REX, FF, ModRM, SIB,
+/// disp32).
+pub fn call_before(before: &[u8], ret: u64) -> bool {
+    (2..=before.len().min(7)).any(|k| {
+        let code = &before[before.len() - k..];
+        let ins = Decoder::with_ip(64, code, ret - k as u64, DecoderOptions::NONE).decode();
+        !ins.is_invalid()
+            && ins.len() == k
+            && matches!(
+                ins.flow_control(),
+                iced_x86::FlowControl::Call | iced_x86::FlowControl::IndirectCall
+            )
+    })
+}
+
+/// One decoded instruction, for showing code.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Line {
+    pub address: String,
+    /// Hex, space-separated.
+    pub bytes: String,
+    /// Intel syntax.
+    pub text: String,
+}
+
+/// `code`, placed at `ip`, as one line per instruction.
+pub fn listing(code: &[u8], ip: u64) -> Vec<Line> {
+    let mut dec = Decoder::with_ip(64, code, ip, DecoderOptions::NONE);
+    let mut f = IntelFormatter::new();
+    let mut out = Vec::new();
+    while dec.can_decode() {
+        let ins = dec.decode();
+        let start = (ins.ip() - ip) as usize;
+        let mut text = String::new();
+        f.format(&ins, &mut text);
+        out.push(Line {
+            address: crate::value::fmt_addr(ins.ip()),
+            bytes: code[start..start + ins.len()]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            text,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognises_return_addresses() {
+        // call rel32, call rax, call [rip+x], call qword [rbx+8]
+        assert!(call_before(&[0x90, 0x90, 0xe8, 1, 2, 3, 4], 0x1000));
+        assert!(call_before(&[0xff, 0xd0], 0x1000));
+        assert!(call_before(&[0x90, 0xff, 0x15, 0, 1, 0, 0], 0x1000));
+        assert!(call_before(
+            &[0x90, 0x90, 0x90, 0x90, 0xff, 0x53, 0x08],
+            0x1000
+        ));
+        // mov eax,ebx; a jmp
+        assert!(!call_before(&[0x90, 0x89, 0xd8], 0x1000));
+        assert!(!call_before(&[0xe9, 1, 2, 3, 4], 0x1000));
+    }
 
     const RAX: usize = 0;
     const RCX: usize = 1;

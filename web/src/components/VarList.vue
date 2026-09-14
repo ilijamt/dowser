@@ -4,7 +4,7 @@ import Button from 'openvue/button'
 import InputText from 'openvue/inputtext'
 import Select from 'openvue/select'
 import SelectButton from 'openvue/selectbutton'
-import type { VarItem } from '../api'
+import type { CodeLine, VarItem } from '../api'
 import { pointerExpr } from '../format'
 import { useDaemonStore } from '../stores/daemon'
 import { useWatchStore } from '../stores/watch'
@@ -22,6 +22,13 @@ const base = ref('')
 const offsets = ref('')
 const editing = ref<string | null>(null)
 const open = ref(false)
+// Installed catchers whose hook code is shown.
+const shown = ref(new Set<string>())
+function toggleCode(n: string) {
+  const s = new Set(shown.value)
+  if (!s.delete(n)) s.add(n)
+  shown.value = s
+}
 const kind = ref<'location' | 'catch'>('location')
 const code = ref('')
 const register = ref('rax')
@@ -119,6 +126,13 @@ function install(e: Event, v: VarItem) {
   )
 }
 
+// Address, bytes and instruction in aligned columns.
+function lines(code: CodeLine[]) {
+  const a = Math.max(...code.map((l) => l.address.length))
+  const b = Math.max(...code.map((l) => l.bytes.length))
+  return code.map((l) => `${l.address.padEnd(a)}  ${l.bytes.padEnd(b)}  ${l.text}`).join('\n')
+}
+
 function used(v: VarItem) {
   const ref = '$' + v.name
   return w.items.filter((it) => it.base === ref || it.base.startsWith(ref + '+')).length
@@ -139,7 +153,8 @@ function used(v: VarItem) {
     <div v-if="w.vars.length" class="table-scroll">
       <table ref="table" class="vt">
         <tbody>
-          <tr v-for="v in w.vars" :key="v.name">
+          <template v-for="v in w.vars" :key="v.name">
+          <tr>
             <th scope="row" class="mono">{{ '$' + v.name }}</th>
             <td class="mono">{{ expr(v) }}</td>
             <td class="mono">{{ where(v) }}</td>
@@ -162,6 +177,17 @@ function used(v: VarItem) {
                 title="Put the game's original code back"
                 @click="w.uninstallCatch(v.name)"
               />
+              <Button
+                v-if="v.catch?.hook"
+                label="Code"
+                size="small"
+                text
+                severity="secondary"
+                :aria-expanded="shown.has(v.name)"
+                :aria-controls="`hook-${v.name}`"
+                title="The game's instructions the hook replaced, and what replaced them"
+                @click="toggleCode(v.name)"
+              />
               <Button label="Edit" size="small" text class="edit" @click="edit(v)" />
               <Button
                 label="Remove"
@@ -174,6 +200,25 @@ function used(v: VarItem) {
               />
             </td>
           </tr>
+          <tr v-if="v.catch?.hook && shown.has(v.name)" :id="`hook-${v.name}`">
+            <td colspan="5">
+              <div class="hook">
+                <section>
+                  <h4>Original at {{ v.catch.code }}</h4>
+                  <pre class="mono">{{ lines(v.catch.hook.original) }}</pre>
+                </section>
+                <section>
+                  <h4>Replaced with</h4>
+                  <pre class="mono">{{ lines(v.catch.hook.patch) }}</pre>
+                </section>
+                <section>
+                  <h4>Stub ({{ v.catch.register }} kept at {{ v.catch.hook.slot }})</h4>
+                  <pre class="mono">{{ lines(v.catch.hook.stub) }}</pre>
+                </section>
+              </div>
+            </td>
+          </tr>
+          </template>
         </tbody>
       </table>
     </div>
@@ -286,6 +331,24 @@ h3 {
   padding: 0.2rem 0.75rem 0.2rem 0;
   text-align: left;
   overflow-wrap: anywhere;
+}
+.hook {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.5rem;
+  padding: 0.25rem 0 0.5rem;
+}
+.hook h4 {
+  margin: 0 0 0.25rem;
+  font-size: var(--text-meta);
+  font-weight: 600;
+  color: var(--p-text-muted-color);
+}
+.hook pre {
+  margin: 0;
+  font-size: var(--text-meta);
+  white-space: pre;
+  overflow-x: auto;
 }
 .row {
   display: flex;

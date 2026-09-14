@@ -24,6 +24,7 @@ pub fn routes() -> Router<App> {
         .route("/reset", post(reset))
         .route("/undo", post(undo))
         .route("/pause", post(pause))
+        .route("/kill", post(kill))
         .route("/tabs", post(add_tab))
         .route("/tabs/{id}", delete(delete_tab).patch(rename_tab))
         .route("/saved", post(save_scan))
@@ -113,6 +114,10 @@ async fn pause(State(app): State<App>, Body(b): Body<Pause>) -> ApiResult<Status
     app.run(move |e| e.set_paused(b.paused))
         .await
         .map(no_content)
+}
+
+async fn kill(State(app): State<App>) -> ApiResult<StatusCode> {
+    app.run(|e| e.kill()).await.map(no_content)
 }
 
 async fn save_scan(

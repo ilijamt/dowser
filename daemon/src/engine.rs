@@ -621,6 +621,17 @@ impl Engine {
         Ok(())
     }
 
+    /// Ends the attached process (SIGKILL); it then shows as exited, like a game that quit.
+    /// Refused while a job runs, which is still reading or tracing it.
+    pub fn kill(&self) -> Result<()> {
+        let mut st = self.lock();
+        st.idle()?;
+        let t = st.target_mut()?;
+        t.mem
+            .kill()
+            .map_err(|e| Error::BadRequest(format!("killing {}: {e}", t.name)))
+    }
+
     pub fn start_scan(self: &Arc<Self>, tab: Option<u32>, mut req: Request) -> Result<()> {
         let mut st = self.lock();
         let t = st.target()?;
@@ -833,6 +844,19 @@ impl Engine {
     }
 
     /// Releases the process: closes its memory, drops results and the watch list.
+    /// Lets the process go before dowserd exits: stops the running job, resumes a paused
+    /// game and puts back the code catchers patched (a hook left behind keeps running
+    /// stubs in the game, and a later install would hook the hook).
+    pub fn shutdown(&self) {
+        self.stop();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while self.lock().job.is_some() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let mut st = self.lock();
+        *st = st.released(None);
+    }
+
     pub fn detach(&self) -> Result<()> {
         let mut st = self.lock();
         st.idle()?;

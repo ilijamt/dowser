@@ -7,6 +7,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 
 use crate::disasm::{self, Found};
+use crate::maps::{RangeSet, Region};
 use crate::memory::Memory;
 use crate::regs::Regs;
 
@@ -73,6 +74,64 @@ pub struct Hits {
     pub total: u64,
 }
 
+/// Stack bytes searched for return addresses at each hit.
+pub const STACK_SCAN: usize = 4096;
+/// Return addresses kept per hit, innermost first.
+pub const MAX_FRAMES: usize = 8;
+/// Distinct call stacks kept per instruction.
+pub const MAX_STACKS: usize = 8;
+/// Frames that tell two call stacks apart.
+const STACK_KEY: usize = 4;
+
+/// Finds return addresses on a thread's stack: values that point into executable code
+/// right after a call instruction. A heuristic, like Cheat Engine's stack view: stale
+/// return addresses left from earlier calls also pass, but the innermost ones are
+/// usually the real callers.
+pub struct Callers {
+    code: RangeSet,
+    checked: HashMap<u64, bool>,
+}
+
+impl Callers {
+    pub fn new(regions: &[Region]) -> Self {
+        Self {
+            code: RangeSet::merge(regions.iter().filter(|r| r.exec).map(|r| (r.start, r.end))),
+            checked: HashMap::new(),
+        }
+    }
+
+    /// The return addresses on the stack at `rsp`, innermost first.
+    pub fn at(&mut self, mem: &dyn Memory, rsp: u64) -> Vec<u64> {
+        let mut stack = vec![0u8; STACK_SCAN];
+        let n = mem.read_at(rsp, &mut stack) / 8 * 8;
+        let mut out = Vec::new();
+        let (words, _) = stack[..n].as_chunks::<8>();
+        for &v in words {
+            let v = u64::from_le_bytes(v);
+            if v < 8 || !self.code.contains(v) {
+                continue;
+            }
+            let call = *self.checked.entry(v).or_insert_with(|| {
+                let mut before = [0u8; 7];
+                mem.read_at(v - 7, &mut before) == 7 && disasm::call_before(&before, v)
+            });
+            if call {
+                out.push(v);
+                if out.len() == MAX_FRAMES {
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// One call stack seen at an instruction, and how often.
+pub struct Stack {
+    pub frames: Vec<u64>,
+    pub count: u64,
+}
+
 pub struct Item {
     /// The instruction, when it could be decoded from the bytes before rip.
     pub found: Option<Found>,
@@ -81,28 +140,53 @@ pub struct Item {
     pub count: u64,
     pub first: Regs,
     pub latest: Regs,
+    /// Call stacks, most seen first once listed.
+    pub stacks: Vec<Stack>,
+}
+
+impl Item {
+    fn add_stack(&mut self, frames: Vec<u64>) {
+        if frames.is_empty() {
+            return;
+        }
+        let key = &frames[..frames.len().min(STACK_KEY)];
+        if let Some(s) = self
+            .stacks
+            .iter_mut()
+            .find(|s| &s.frames[..s.frames.len().min(STACK_KEY)] == key)
+        {
+            s.count += 1;
+        } else if self.stacks.len() < MAX_STACKS {
+            self.stacks.push(Stack { frames, count: 1 });
+        }
+    }
 }
 
 impl Hits {
-    /// Records a hit; `code` is the up to 15 bytes that end at its rip.
-    pub fn add(&mut self, hit: &RawHit, code: &[u8], req: &Request) {
+    /// Records a hit; `code` is the up to 15 bytes that end at its rip, `stack` the
+    /// return addresses on its stack.
+    pub fn add(&mut self, hit: &RawHit, code: &[u8], stack: Vec<u64>, req: &Request) {
         self.total += 1;
         let rip = hit.regs.rip;
         if let Some(&i) = self.index.get(&rip) {
             let it = &mut self.items[i];
             it.count += 1;
             it.latest = hit.regs;
+            it.add_stack(stack);
             return;
         }
         let watch = (req.address, req.address + req.size);
         self.index.insert(rip, self.items.len());
-        self.items.push(Item {
+        let mut it = Item {
             found: disasm::before(code, rip, &hit.regs, watch),
             next_ip: rip,
             count: 1,
             first: hit.regs,
             latest: hit.regs,
-        });
+            stacks: Vec::new(),
+        };
+        it.add_stack(stack);
+        self.items.push(it);
     }
 }
 
@@ -172,9 +256,9 @@ mod tests {
         };
         regs.gpr[0] = 0x5000;
         let mut h = Hits::default();
-        h.add(&RawHit { tid: 1, regs }, &code, &req);
+        h.add(&RawHit { tid: 1, regs }, &code, Vec::new(), &req);
         regs.gpr[2] = 7;
-        h.add(&RawHit { tid: 2, regs }, &code, &req);
+        h.add(&RawHit { tid: 2, regs }, &code, Vec::new(), &req);
         assert_eq!((h.total, h.items.len(), h.items[0].count), (2, 1, 2));
         let f = h.items[0].found.as_ref().unwrap();
         assert_eq!((f.start, f.text.as_str()), (0x2000, "mov [rax],edx"));

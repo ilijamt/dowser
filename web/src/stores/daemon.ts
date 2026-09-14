@@ -94,11 +94,12 @@ export const useDaemonStore = defineStore('daemon', () => {
       if (status.value) status.value = { ...status.value, process: null }
     })
   const setPaused = (paused: boolean) => act(() => api.pause(paused))
+  const kill = () => act(() => api.kill())
   /** Stops the running job, whichever it is. */
   const stopJob = () => act(() => api.stop())
 
   return {
     status, tab, proc, job, running, scanning, progress, features,
-    has, onStatus, refresh, start, stop, act, attach, detach, setPaused, stopJob,
+    has, onStatus, refresh, start, stop, act, attach, detach, setPaused, kill, stopJob,
   }
 })

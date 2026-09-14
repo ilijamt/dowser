@@ -101,7 +101,8 @@ class PluginTest(unittest.TestCase):
         path = self.p._settings_path()
         with open(path, "w") as f:
             json.dump({"port": 80, "listen": "9.9.9.9", "enabled": "false", "workers": 0,
-                       "all_users": True, "debugger": 1, "password": "x"}, f)
+                       "all_users": True, "debugger": 1, "password": "x",
+                       "hidden": ["ok", "a,b"]}, f)
         s = self.mod.Plugin()._load()
         self.assertEqual(s["port"], 8787)
         # A LAN IP that is not up yet (boot) is kept, never widened to "all".
@@ -110,6 +111,7 @@ class PluginTest(unittest.TestCase):
         self.assertIsNone(s["workers"])
         self.assertIs(s["debugger"], True)
         self.assertIs(s["all_users"], True)
+        self.assertIsNone(s["hidden"])
         self.assertGreaterEqual(len(s["password"]), 12)
         with open(path, "w") as f:
             json.dump({"listen": "not an address"}, f)
@@ -125,6 +127,38 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--disable") + 1], "trace,catchers")
         run(self.p.set_debugger(True))
         self.assertNotIn("--disable", self.p._argv())
+
+    def test_hidden_processes(self):
+        os.makedirs(self.mod.decky.DECKY_PLUGIN_DIR, exist_ok=True)
+        with open(os.path.join(self.mod.decky.DECKY_PLUGIN_DIR, "hidden.txt"), "w") as f:
+            f.write("# comment\nsteam\n\nWine*-preloader\n")
+        s = run(self.p.get_settings())
+        self.assertEqual(s["hidden"], ["steam", "wine*-preloader"])
+        self.assertIs(s["hidden_custom"], False)
+        self.assertNotIn("--hide", self.p._argv())
+
+        s = run(self.p.set_hidden(["steam", " MyHelper ", "steam"]))
+        self.assertEqual(s["hidden"], ["steam", "myhelper"])
+        self.assertIs(s["hidden_custom"], True)
+        argv = self.p._argv()
+        self.assertEqual(argv[argv.index("--hide") + 1], "steam,myhelper")
+
+        # Nothing hidden is a choice too, and is passed as an empty list.
+        run(self.p.set_hidden([]))
+        argv = self.p._argv()
+        self.assertEqual(argv[argv.index("--hide") + 1], "")
+
+        # The default list again, or None, follows the default.
+        s = run(self.p.set_hidden(["steam", "wine*-preloader"]))
+        self.assertIs(s["hidden_custom"], False)
+        run(self.p.set_hidden(["x"]))
+        s = run(self.p.set_hidden(None))
+        self.assertIs(s["hidden_custom"], False)
+        self.assertNotIn("--hide", self.p._argv())
+
+        for bad in ["steam", ["a,b"], [""], [1], ["x" * 65], ["x"] * 257, ["tab\there"]]:
+            with self.assertRaises(ValueError, msg=bad):
+                run(self.p.set_hidden(bad))
 
     def test_launch_argv_env(self):
         scrubbed = {"LD_LIBRARY_PATH": "/x", "LD_PRELOAD": "y", "PYTHONHOME": "z", "PYTHONPATH": "w", "KEEP": "1"}

@@ -10,7 +10,10 @@ docker run --rm $(1) \
 		$(RUST_IMAGE) sh -c 'apk add --no-cache musl-dev >/dev/null && cargo $(3)'
 endef
 
-.PHONY: typecheck build daemon daemon-linux web plugin-ui plugin test test-linux e2e dev lint fmt clean
+.PHONY: typecheck build daemon daemon-linux web plugin-ui plugin test test-linux e2e dev deck-dev lint fmt clean
+
+DECK ?= deck@steamdeck.local
+DECK_DEV_PORT ?= 8788
 
 build: daemon web plugin-ui
 
@@ -29,13 +32,15 @@ web:
 plugin-ui:
 	cd plugin && pnpm install --frozen-lockfile && pnpm build
 
-# Decky plugin zip: bin/dowserd (static linux/amd64), dist/index.js (QAM), dist/web (UI).
+# Decky plugin zip: bin/dowserd (static linux/amd64), dist/index.js (QAM), dist/web (UI),
+# hidden.txt (the default hidden processes, for the panel).
 plugin: daemon-linux web plugin-ui
 	rm -rf build/dowser && mkdir -p build/dowser/dist
 	cp -R plugin/bin build/dowser/bin
 	cp plugin/dist/index.js build/dowser/dist/
 	cp -R dist/web build/dowser/dist/web
 	cp plugin/main.py plugin/plugin.json plugin/package.json README.md LICENSE build/dowser/
+	cp daemon/src/hidden.txt build/dowser/
 	cd build && rm -f dowser.zip && zip -qr dowser.zip dowser
 	@echo "build/dowser.zip"
 
@@ -65,6 +70,16 @@ dev: web
 		-e DOWSER_PASSWORD=dev-password-123 -v "$(CURDIR)/dist/web":/web:ro \
 		-v "$(CURDIR)/e2e/dev.sh":/dev.sh:ro --entrypoint sh dowser-e2e /dev.sh
 	@echo "open http://localhost:8787 (password: dev-password-123)"
+
+# Development: this build's daemon on the Deck as root, started with sudo (asks for the
+# Deck's sudo password), without reinstalling the plugin. Runs until Ctrl+C, without a
+# password on port $(DECK_DEV_PORT), with the installed plugin's UI. Detach the plugin's
+# dowserd from the game first: only one tracer can attach.
+deck-dev: daemon-linux
+	scp plugin/bin/dowserd $(DECK):/tmp/dowserd-dev
+	ssh -t $(DECK) 'sudo /tmp/dowserd-dev --listen 0.0.0.0:$(DECK_DEV_PORT) --no-auth \
+		--web $$HOME/homebrew/plugins/dowser/dist/web --data /tmp/dowserd-dev-data; \
+		rm -f /tmp/dowserd-dev'
 
 lint:
 	cargo fmt --check

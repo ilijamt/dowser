@@ -18,6 +18,8 @@ DEFAULTS = {
     "all_users": False,
     "workers": None,
     "debugger": True,
+    # None follows the default list shipped with the daemon (hidden.txt); a list replaces it.
+    "hidden": None,
 }
 # Decky's bundled Python sets these; they break the daemon and anything it spawns.
 SCRUB_ENV = ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONPATH", "PYTHONHOME")
@@ -92,6 +94,42 @@ def _workers(v):
     return v
 
 
+MAX_HIDDEN = 256
+
+
+def default_hidden() -> list[str]:
+    """The daemon's built-in list, shipped next to it as hidden.txt."""
+    try:
+        with open(os.path.join(decky.DECKY_PLUGIN_DIR, "hidden.txt")) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        line = line.strip().lower()
+        if line and not line.startswith("#") and line not in out:
+            out.append(line)
+    return out
+
+
+def _hidden(v):
+    if v is None:
+        return None
+    if not isinstance(v, list) or len(v) > MAX_HIDDEN:
+        raise ValueError(f"hidden processes must be a list of at most {MAX_HIDDEN}")
+    out = []
+    for p in v:
+        if not isinstance(p, str):
+            raise ValueError("a hidden process must be text")
+        p = p.strip().lower()
+        if not 1 <= len(p) <= 64 or "," in p or not p.isprintable():
+            raise ValueError("a hidden process is 1-64 characters, without commas")
+        if p not in out:
+            out.append(p)
+    # The default list again: follow it, so later defaults still apply.
+    return None if out == default_hidden() else out
+
+
 def _listen_saved(v):
     # At boot the network may not be up yet, so a saved LAN IP is kept if it is an
     # address at all; a wrong one only fails to bind, it never widens what listens.
@@ -117,6 +155,7 @@ VALIDATORS = {
     "all_users": _bool,
     "workers": _workers,
     "debugger": _bool,
+    "hidden": _hidden,
 }
 
 
@@ -181,6 +220,8 @@ class Plugin:
             argv.append("--no-auth")
         if not s["debugger"]:
             argv += ["--disable", "trace,catchers"]
+        if s["hidden"] is not None:
+            argv += ["--hide", ",".join(s["hidden"])]
         return argv
 
     def _env(self) -> dict:
@@ -236,7 +277,7 @@ class Plugin:
                     os.kill(pid, sig)
                 except ProcessLookupError:
                     pass
-            for _ in range(30):
+            for _ in range(50):
                 await asyncio.sleep(0.1)
                 if not self._old_daemons():
                     return
@@ -263,7 +304,7 @@ class Plugin:
             return
         p.send_signal(signal.SIGTERM)
         try:
-            await asyncio.wait_for(p.wait(), 3)
+            await asyncio.wait_for(p.wait(), 5)
         except asyncio.TimeoutError:
             p.kill()
             await p.wait()
@@ -289,8 +330,11 @@ class Plugin:
     async def get_settings(self) -> dict:
         if self.settings is None:
             self._load()
+        hidden = self.settings["hidden"]
         return {
             **self.settings,
+            "hidden": default_hidden() if hidden is None else hidden,
+            "hidden_custom": hidden is not None,
             "running": self._running(),
             "ips": lan_ips(),
             "cpus": cpu_count(),
@@ -333,3 +377,7 @@ class Plugin:
 
     async def set_debugger(self, debugger: bool) -> dict:
         return await self._set("debugger", debugger)
+
+    async def set_hidden(self, hidden) -> dict:
+        """The whole list of hidden process patterns; None goes back to the default."""
+        return await self._set("hidden", hidden)

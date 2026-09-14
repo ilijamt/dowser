@@ -1,0 +1,63 @@
+# Processes dowser never lists: short names (without .exe), case-insensitive, one per
+# line; `*` matches any run of characters. The Decky panel starts from this list and can
+# change it ("Hidden processes"), which passes the result to dowserd as --hide.
+
+# System and session
+systemd*
+(sd-pam)
+dbus-*
+xdg-*
+sh
+bash
+sshd*
+systemctl
+conmon
+catatonit
+dconf-service
+at-spi*
+ibus-*
+speech-dispatcher
+sd_*
+cecd
+gamemoded
+dmemcg-booster
+pipewire*
+wireplumber
+xwayland
+
+# Steam, the Steam Linux Runtime and Decky
+reaper
+steam
+steamwebhelper
+exe
+steamerrorreporter
+steam_notif_daemon
+steamos-*
+steam-runtime-*
+pressure-vessel*
+pv-*
+srt-*
+*-srt-launcher-service
+gamescope*
+mangoapp
+pluginloader
+dowserd
+
+# Wine and Proton helpers
+proton
+wineserver
+wine*-preloader
+services
+winedevice
+plugplay
+explorer
+svchost
+rpcss
+tabtip
+start
+conhost
+rundll32
+xalia
+
+# Game engine helpers
+unitycrashhandler*

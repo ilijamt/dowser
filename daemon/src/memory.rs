@@ -33,6 +33,11 @@ pub trait Memory: Send + Sync {
 
     fn resume(&self) {}
 
+    /// Ends the target at once (SIGKILL).
+    fn kill(&self) -> io::Result<()> {
+        Err(io::Error::other("this process cannot be killed"))
+    }
+
     /// Debugger operations, where the target supports them.
     #[cfg(feature = "debugger")]
     fn tracee(&self) -> Option<&dyn Tracee> {
@@ -115,6 +120,10 @@ impl Memory for ProcMemory {
 
     fn resume(&self) {
         let _ = self.signal(libc::SIGCONT);
+    }
+
+    fn kill(&self) -> io::Result<()> {
+        self.signal(libc::SIGKILL)
     }
 
     #[cfg(all(feature = "debugger", target_os = "linux", target_arch = "x86_64"))]

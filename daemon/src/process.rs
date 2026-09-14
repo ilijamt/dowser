@@ -21,42 +21,19 @@ pub trait Host: Send + Sync {
     fn open(&self, pid: i32) -> io::Result<Arc<dyn Memory>>;
 }
 
-/// Short names (without `.exe`, case-insensitive) that are never games. `*` matches any run
-/// of characters.
-const BLACKLIST: &[&str] = &[
-    "systemd*",
-    "reaper",
-    "pressure-vessel*",
-    "proton",
-    "gamescope*",
-    "steamwebhelper",
-    "steam",
-    "steamerrorreporter",
-    "pipewire*",
-    "wireplumber",
-    "xwayland",
-    "mangoapp",
-    "xdg-*",
-    "sh",
-    "bash",
-    "sshd*",
-    "dbus-*",
-    "pluginloader",
-    "dowserd",
-    // Wine and Proton helpers
-    "wineserver",
-    "wine*-preloader",
-    "services",
-    "winedevice",
-    "plugplay",
-    "explorer",
-    "svchost",
-    "rpcss",
-    "tabtip",
-    "start",
-    "conhost",
-    "rundll32",
-];
+/// Short names (without `.exe`, case-insensitive) that are never games, one pattern a line;
+/// `*` matches any run of characters. Shipped in the plugin too, as the panel's default.
+const DEFAULT_HIDDEN: &str = include_str!("hidden.txt");
+
+/// The built-in hidden-process patterns.
+pub fn default_hidden() -> Vec<String> {
+    DEFAULT_HIDDEN
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
 
 /// Interpreters whose script (argv[1]) names the process for blacklisting.
 const INTERPRETERS: &[&str] = &["python*", "sh", "bash", "perl"];
@@ -73,9 +50,9 @@ fn glob(pattern: &str, s: &str) -> bool {
     }
 }
 
-fn listed(list: &[&str], name: &str) -> bool {
+fn listed<S: AsRef<str>>(list: &[S], name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    list.iter().any(|p| glob(p, &name))
+    list.iter().any(|p| glob(p.as_ref(), &name))
 }
 
 /// Last path component, for Unix and Windows paths (Proton games report `Z:\...\Game.exe`).
@@ -92,14 +69,14 @@ fn strip_exe(name: &str) -> &str {
     }
 }
 
-/// Returns `(display name, blacklisted)` for a NUL-separated cmdline.
-fn classify(args: &[&str]) -> (String, bool) {
+/// Returns `(display name, hidden)` for a NUL-separated cmdline.
+fn classify(hidden: &[String], args: &[&str]) -> (String, bool) {
     let display = basename(args[0]);
-    let mut blocked = listed(BLACKLIST, strip_exe(display));
+    let mut blocked = listed(hidden, strip_exe(display));
     if listed(INTERPRETERS, display)
         && let Some(script) = args.get(1)
     {
-        blocked |= listed(BLACKLIST, strip_exe(basename(script)));
+        blocked |= listed(hidden, strip_exe(basename(script)));
     }
     (display.to_string(), blocked)
 }
@@ -107,6 +84,8 @@ fn classify(args: &[&str]) -> (String, bool) {
 pub struct LinuxHost {
     /// Only list processes of this uid; None lists all.
     pub uid: Option<u32>,
+    /// Lowercase name patterns never listed (`default_hidden` unless `--hide` says otherwise).
+    pub hidden: Vec<String>,
 }
 
 impl Host for LinuxHost {
@@ -138,7 +117,7 @@ impl Host for LinuxHost {
             if args.is_empty() {
                 continue; // kernel thread
             }
-            let (name, blocked) = classify(&args);
+            let (name, blocked) = classify(&self.hidden, &args);
             if !blocked {
                 out.push(ProcInfo {
                     pid,
@@ -190,6 +169,17 @@ mod tests {
         assert!(!glob("sshd*", "xsshd"));
     }
 
+    fn classify(args: &[&str]) -> (String, bool) {
+        super::classify(&default_hidden(), args)
+    }
+
+    #[test]
+    fn default_list_parses() {
+        let list = default_hidden();
+        assert!(list.contains(&"wine*-preloader".to_string()));
+        assert!(list.iter().all(|p| !p.is_empty() && !p.starts_with('#')));
+    }
+
     #[test]
     fn names_and_blacklist() {
         assert_eq!(
@@ -222,6 +212,30 @@ mod tests {
             ("Xwayland".into(), true)
         );
         assert_eq!(classify(&["./celeste"]), ("celeste".into(), false));
+        // Seen on a Deck next to a Proton game.
+        for helper in [
+            r"S:\steamapps\common\Game\UnityCrashHandler64.exe",
+            r"\\?\S:\steamapps\common\Proton 11.0\files\share\wine/../xalia/xalia.exe",
+            "/usr/lib/pressure-vessel/from-host/libexec/steam-runtime-tools-0/pv-adverb",
+            "/x/srt-bwrap",
+            "steam-runtime-launch-client",
+            "/x/x86_64-linux-gnu-srt-launcher-service",
+            "/usr/lib/ibus/ibus-engine-simple",
+            "/usr/lib/at-spi2-registryd",
+            "/proc/self/exe",
+            "/usr/lib/speech-dispatcher/speech-dispatcher-modules/sd_espeak-ng",
+            "(sd-pam)",
+        ] {
+            assert!(classify(&[helper]).1, "{helper}");
+        }
+    }
+
+    #[test]
+    fn hidden_list_is_replaceable() {
+        let only = vec!["celeste".to_string()];
+        assert!(super::classify(&only, &["./celeste"]).1);
+        assert!(!super::classify(&only, &["/usr/bin/Xwayland"]).1);
+        assert!(!super::classify(&[], &["./celeste"]).1);
     }
 }
 
@@ -231,7 +245,12 @@ mod linux_tests {
 
     #[test]
     fn lists_processes_without_self() {
-        let procs = LinuxHost { uid: None }.processes().unwrap();
+        let procs = LinuxHost {
+            uid: None,
+            hidden: default_hidden(),
+        }
+        .processes()
+        .unwrap();
         let me = std::process::id() as i32;
         assert!(procs.iter().all(|p| p.pid != me));
         assert!(procs.windows(2).all(|w| w[0].pid > w[1].pid));

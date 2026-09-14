@@ -12,6 +12,8 @@ use crate::regs::gpr_index;
 
 #[cfg(feature = "debugger")]
 mod install;
+#[cfg(feature = "debugger")]
+pub use install::HookCode;
 
 /// What a catcher catches: `register` when the instruction at `code` runs.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

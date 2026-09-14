@@ -1,6 +1,7 @@
 //! Installing a catcher: the hook in the game's code, and taking it out again.
 
 use super::{Catchers, check_def, slot_at, unset};
+use crate::disasm::{Line, listing};
 use crate::engine::{Engine, Error, Result};
 use crate::inject::{self, READ, SLOT, STUB};
 use crate::memory::Memory;
@@ -16,6 +17,18 @@ pub(super) struct Installed {
     stolen: Vec<u8>,
     patch: Vec<u8>,
     stub_len: u64,
+    code: HookCode,
+}
+
+/// What an installed hook changed, disassembled: the game's instructions at the hook
+/// address, what replaced them, and the stub they moved to.
+#[derive(Clone, serde::Serialize)]
+pub struct HookCode {
+    /// Where the caught register is kept.
+    pub slot: String,
+    pub original: Vec<Line>,
+    pub patch: Vec<Line>,
+    pub stub: Vec<Line>,
 }
 
 impl Installed {
@@ -35,6 +48,10 @@ impl Installed {
 impl Catchers {
     pub(in crate::engine) fn installed(&self, name: &str) -> bool {
         self.hooks.contains_key(name)
+    }
+
+    pub(in crate::engine) fn hook_code(&self, name: &str) -> Option<HookCode> {
+        self.hooks.get(name).map(|h| h.code.clone())
     }
 
     /// Puts the code of `mem`, the process being let go, back; a game that exited has
@@ -107,11 +124,18 @@ impl Engine {
         tracee(&*mem)
             .and_then(|t| t.patch_code(&[(at, &hook.patch)], &[(at, end)]))
             .map_err(|e| fail("patching the game's code", e))?;
+        let code = HookCode {
+            slot: crate::value::fmt_addr(page + SLOT),
+            original: listing(&hook.stolen, at),
+            patch: listing(&hook.patch, at),
+            stub: listing(&hook.stub, page + STUB),
+        };
         st.catchers.hooks.insert(
             name.into(),
             Installed {
                 at,
                 page,
+                code,
                 stub_len: hook.stub.len() as u64,
                 stolen: hook.stolen,
                 patch: hook.patch,
