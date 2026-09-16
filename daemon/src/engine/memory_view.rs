@@ -1,15 +1,17 @@
-//! The memory viewer: raw bytes around an address, with the mappings they lie in.
+//! The memory viewer: raw bytes around an address, with the mappings they lie in, or
+//! the code there.
 
 use std::fmt::Write as _;
 
 use serde::Serialize;
 
 use super::{Engine, Error, Result, fmt_addr};
+use crate::disasm::{self, Disassembly, MAX_ROWS};
 use crate::location::Location;
+use crate::memory::read_pages;
 
 /// Most bytes one request reads.
 pub const MAX_VIEW: usize = 64 << 10;
-const PAGE: u64 = 4096;
 
 #[derive(Serialize)]
 pub struct MemRegion {
@@ -46,19 +48,14 @@ impl Engine {
             .checked_add(length as u64)
             .ok_or_else(|| Error::BadRequest("the range runs past the end of memory".into()))?;
 
-        // Page by page, so an unmapped page in the middle does not hide what follows.
         let mut data = String::with_capacity(length * 2);
-        let mut buf = vec![0u8; PAGE as usize];
-        let mut a = start;
-        while a < end {
-            let stop = ((a / PAGE + 1) * PAGE).min(end);
-            let want = (stop - a) as usize;
-            let n = mem.read_at(a, &mut buf[..want]);
-            for b in &buf[..n] {
-                let _ = write!(data, "{b:02x}");
+        for b in read_pages(&*mem, start, length) {
+            match b {
+                Some(b) => {
+                    let _ = write!(data, "{b:02x}");
+                }
+                None => data.push_str("??"),
             }
-            data.push_str(&"??".repeat(want - n));
-            a = stop;
         }
 
         let regions = mem
@@ -85,5 +82,24 @@ impl Engine {
             regions,
             pointer_size: ptr_size,
         })
+    }
+
+    /// `count` instructions at `address` (as `read_memory` takes it), the first up to
+    /// `before` of them leading to it.
+    pub fn disassemble(&self, address: &str, count: usize, before: usize) -> Result<Disassembly> {
+        if !(1..=MAX_ROWS).contains(&count) || before > count {
+            return Err(Error::BadRequest(format!(
+                "count must be 1 to {MAX_ROWS}, and before at most count"
+            )));
+        }
+        let loc = Location::parse(address, &[]).map_err(Error::BadRequest)?;
+        let (mem, start, mods) = {
+            let mut st = self.lock();
+            let (mem, start, _) = st.resolve_expr(&loc)?;
+            let mods = st.target_mut()?.modules(std::iter::empty()).clone();
+            (mem, start, mods)
+        };
+        // Decoded without the lock: going back tries up to `before` × 15 starts.
+        Ok(disasm::disassemble(&*mem, &mods, start, before, count))
     }
 }

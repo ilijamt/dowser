@@ -4,7 +4,7 @@ import Button from 'openvue/button'
 import Menu from 'openvue/menu'
 import type { MenuItem } from 'openvue/menuitem'
 import type { WatchItem } from '../api'
-import { can, findPointers, findWhat, viewMemory } from '../actions'
+import { can, dissect, findPointers, findWhat, viewMemory } from '../actions'
 import { isText, pointerExpr, watchSize } from '../format'
 import { useGroupedDrag } from '../composables/groups'
 import { useGuard } from '../composables/guard'
@@ -17,6 +17,8 @@ import ErrorNote from './ErrorNote.vue'
 import HelpNote from './HelpNote.vue'
 import LocationDialog from './LocationDialog.vue'
 import SavedLists from './SavedLists.vue'
+import CtNotes from './CtNotes.vue'
+import CtTable from './CtTable.vue'
 import VarList from './VarList.vue'
 import WatchRow from './WatchRow.vue'
 
@@ -101,7 +103,12 @@ const menuItems = computed<MenuItem[]>(() => {
   const traceOff = !a || !watchSize(it.type) || daemon.running
   const name = it.label || pointerExpr(it.base, it.offsets)
   const items: MenuItem[] = [{ label: 'Edit address', command: () => openDialog(it) }]
-  if (can.viewMemory) items.push({ label: 'View memory', disabled: !a, command: () => viewMemory(a!) })
+  if (can.viewMemory)
+    items.push(
+      { label: 'View memory', disabled: !a, command: () => viewMemory(a!) },
+      // A location without offsets is followed as written (a $var moves with it).
+      { label: 'Dissect structure', disabled: !a, command: () => dissect(it.offsets.length ? a! : it.base) },
+    )
   if (can.pointers)
     items.push({ label: 'Find pointers', disabled: !a || isText(it.type), command: () => findPointers(a!, it.type) })
   if (can.trace)
@@ -173,11 +180,14 @@ const {
         @load="w.loadFile"
         @remove="w.deleteFile"
         @uploaded="w.loadFiles"
-      />
+      >
+        <CtTable />
+      </SavedLists>
     </header>
     <ErrorNote at="watch" />
     <p class="visually-hidden" aria-live="polite">{{ w.addedNote }}</p>
     <LocationDialog v-model:visible="dialog" :entry="editing" />
+    <CtNotes />
     <VarList />
     <div class="table-scroll">
       <table class="wl">

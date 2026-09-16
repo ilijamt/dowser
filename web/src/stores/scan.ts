@@ -4,6 +4,7 @@ import { api, errorText, type ResultItem, type ScanRequest, type ValueType } fro
 import { reconcile } from '../poll'
 import { IDLE_MS, useDaemonStore } from './daemon'
 import { useSessionStore } from './session'
+import { useSavedFiles } from '../composables/savedFiles'
 
 export const PAGE = 100
 
@@ -99,6 +100,54 @@ export const useScanStore = defineStore('scan', () => {
   const stopScan = () => act(() => api.stop())
   const reset = () => act(() => api.reset(tab.value))
   const undo = () => act(() => api.undo(tab.value))
+  // Saved results files on the Deck (the files feature). Saving and loading run as the
+  // tab's scan job, so the progress bar shows them; `fileJob` names which one this page started.
+  const { files, error: filesError, load: loadFiles } = useSavedFiles('scans', {
+    enabled: () => daemon.has('files'),
+  })
+  const fileJob = ref<'save' | 'load' | null>(null)
+  // The file each tab's results were last saved to or loaded from, for "Save to".
+  const fileOf = ref<Record<number, string>>({})
+  const file = computed(() => (daemon.tab === undefined ? null : (fileOf.value[daemon.tab] ?? null)))
+  // What the last load kept, shown until that tab's next scan.
+  const loadNote = ref<{ tab: number; scans: number; text: string } | null>(null)
+
+  async function withFile(kind: 'save' | 'load', name: string, fn: (tab: number | undefined) => Promise<void>) {
+    const id = tab.value
+    fileJob.value = kind
+    // The request returns only when the file is done; meanwhile status shows its progress.
+    setTimeout(daemon.pollNow, 150)
+    try {
+      await act(async () => {
+        await fn(id)
+        if (id !== undefined) fileOf.value[id] = name
+      })
+    } finally {
+      fileJob.value = null
+    }
+  }
+  const saveFile = (name: string) =>
+    withFile('save', name, async (id) => {
+      await api.saveScanFile(id, name.trim())
+      await loadFiles()
+    })
+  const loadFile = (name: string) =>
+    withFile('load', name, async (id) => {
+      const r = await api.loadScanFile(id, name)
+      await daemon.refresh()
+      const s = daemon.status
+      const kept = `${r.kept.toLocaleString()} ${r.kept === 1 ? 'result' : 'results'}`
+      const dropped = r.dropped
+        ? `; ${r.dropped.toLocaleString()} dropped, no longer in the game's memory`
+        : ''
+      if (s && s.tab === id) loadNote.value = { tab: s.tab, scans: s.scans, text: `Loaded ${name}: ${kept}${dropped}.` }
+    })
+  const deleteFile = (name: string) =>
+    act(async () => {
+      await api.deleteFile('scans', name)
+      await loadFiles()
+    })
+
   const saveScan = (name: string) => act(() => api.saveScan(tab.value, name))
   const deleteSaved = (name: string) => act(() => api.deleteSaved(tab.value, name))
   /** Writes one value; false when it failed (the error is shown at the scan card). */
@@ -137,5 +186,6 @@ export const useScanStore = defineStore('scan', () => {
   return {
     tab, items, total, offset, hex, busy, type,
     select, addTab, renameTab, closeTab, startScan, stopScan, reset, undo, saveScan, deleteSaved, write, writeMany, goto,
+    files, filesError, loadFiles, fileJob, file, loadNote, saveFile, loadFile, deleteFile,
   }
 })

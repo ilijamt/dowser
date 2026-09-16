@@ -19,12 +19,15 @@ mod pointer_files;
 mod pointer_tabs;
 pub mod presets;
 pub mod saved;
+mod scan_files;
+pub mod structs;
 mod tabs;
 #[cfg(feature = "debugger")]
 mod trace_job;
 pub mod unity;
 mod vars;
 mod watch;
+mod watch_ct;
 mod watch_files;
 use crate::process::{Host, ProcInfo};
 use crate::scan::{self, Ctx, Progress, Request, ScanError, ScanSet};
@@ -40,6 +43,7 @@ pub use watch::{WatchItem, WatchPatch};
 pub use pointer_tabs::{
     ByAddress, ByValue, PathItem, PathPage, PointerStatus, PointersStatus, RescanBy,
 };
+pub use scan_files::{LoadedScan, UPLOAD_LIMIT as SCAN_UPLOAD_LIMIT};
 
 /// Most matches `write_all` will touch.
 pub const WRITE_ALL_MAX: u64 = 10_000;
@@ -88,7 +92,7 @@ impl Target {
     fn modules<'a>(&mut self, mut names: impl Iterator<Item = &'a str>) -> &Arc<Modules> {
         let stale = match &self.modules {
             None => true,
-            Some((m, at)) => at.elapsed() >= MODULES_REFRESH && names.any(|n| m.find(n).is_none()),
+            Some((m, at)) => at.elapsed() >= MODULES_REFRESH && names.any(|n| !m.has(n)),
         };
         if stale {
             let m = Modules::load(&*self.mem, &self.name).unwrap_or_else(|_| Modules {
@@ -204,6 +208,10 @@ struct State {
     presets: Vec<presets::Preset>,
     /// The last preset applied: its outcome so far.
     preset_run: Option<presets::PresetRun>,
+    /// Auto Assembler scripts from imported Cheat Engine tables: text only, never run.
+    scripts: Vec<crate::ct::Script>,
+    /// Structure dissector definitions, kept like the presets.
+    structs: Vec<structs::StructDef>,
     pointers: Pointers,
     /// Find what writes / accesses: the last one's results.
     #[cfg(feature = "debugger")]
@@ -221,6 +229,8 @@ impl Default for State {
             vars: Vars::new(),
             presets: Vec::new(),
             preset_run: None,
+            scripts: Vec::new(),
+            structs: Vec::new(),
             pointers: Pointers::default(),
             #[cfg(feature = "debugger")]
             trace: None,

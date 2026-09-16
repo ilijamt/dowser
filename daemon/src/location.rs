@@ -305,7 +305,7 @@ impl Location {
         match &self.base {
             Base::Module { name, .. } => Some(name),
             // IL2CPP's classes; the module list carries the resolver.
-            Base::Named(_) => Some("GameAssembly.dll"),
+            Base::Named(_) => Some(crate::modules::GAME_ASSEMBLY),
             Base::Var { .. } | Base::Abs(_) => None,
         }
     }

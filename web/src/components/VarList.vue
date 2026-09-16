@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import Button from 'openvue/button'
 import Menu from 'openvue/menu'
 import type { MenuItem } from 'openvue/menuitem'
@@ -9,6 +9,7 @@ import SelectButton from 'openvue/selectbutton'
 import type { CodeLine, VarItem } from '../api'
 import { pointerExpr } from '../format'
 import { useDaemonStore } from '../stores/daemon'
+import { useToolsStore } from '../stores/tools'
 import { useWatchStore } from '../stores/watch'
 import { useGuard } from '../composables/guard'
 import { overlayOpen } from '../composables/shortcuts'
@@ -148,6 +149,26 @@ function install(e: Event | HTMLElement, v: VarItem) {
     () => w.installCatch(v.name),
   )
 }
+
+// "Catch a register here" in another card (the disassembly): the form, filled with the code address and the
+// register the instruction most likely means (still editable).
+const tools = useToolsStore()
+watch(
+  () => tools.catchAt,
+  (at) => {
+    if (!at) return
+    tools.catchAt = null
+    edit(null)
+    kind.value = 'catch'
+    code.value = at.code
+    if (at.register && REGISTERS.includes(at.register)) register.value = at.register
+    void nextTick(() => {
+      const el = document.getElementById('var-name')
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      el?.focus({ preventScroll: true })
+    })
+  },
+)
 
 // One menu for every variable's actions; confirmations open next to its "…" button.
 const menu = ref<InstanceType<typeof Menu> | null>(null)

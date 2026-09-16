@@ -21,7 +21,8 @@ const daemon = useDaemonStore()
         <kbd>Alt+↑</kbd> <kbd>Alt+↓</kbd> move it
       </li>
       <li v-if="daemon.has('memory')">
-        Memory viewer: arrows move, two hex digits write a byte, <kbd>PageUp</kbd> <kbd>PageDown</kbd> scroll
+        Memory viewer: arrows move, two hex digits write a byte, <kbd>PageUp</kbd> <kbd>PageDown</kbd> scroll; in
+        Disassembly <kbd>Enter</kbd> follows a jump or call
       </li>
     </ul>
   </HelpNote>

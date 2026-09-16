@@ -6,10 +6,27 @@ use super::*;
 /// other than 404 once a process is attached.
 const ROUTES: &[(&[Feature], &str, &str)] = &[
     (&[Feature::Memory], "GET", "/api/memory?address=0x10000"),
+    (
+        &[Feature::Memory],
+        "GET",
+        "/api/memory/disasm?address=0x10000",
+    ),
+    (
+        &[Feature::Memory],
+        "GET",
+        "/api/memory/struct?address=0x10000",
+    ),
+    (&[Feature::Memory], "GET", "/api/structs"),
+    (&[Feature::Memory], "PUT", "/api/structs/s"),
     (&[Feature::Pointers], "GET", "/api/pointers"),
     (&[Feature::Pointers], "GET", "/api/pointers/targets"),
     (&[Feature::Pointers], "POST", "/api/pointer-tabs"),
     (&[Feature::Files], "GET", "/api/files/watch"),
+    (&[Feature::Files], "GET", "/api/files/scans"),
+    (&[Feature::Files], "PUT", "/api/files/scans/x/content"),
+    (&[Feature::Files], "POST", "/api/ct/import"),
+    (&[Feature::Files], "GET", "/api/ct/export"),
+    (&[Feature::Files], "GET", "/api/ct/scripts"),
     (
         &[Feature::Files, Feature::Pointers],
         "GET",

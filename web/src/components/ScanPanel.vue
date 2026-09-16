@@ -109,7 +109,10 @@ const stoppedNext = computed(
 const summary = computed(() => {
   const s = st.value
   if (!s) return ''
-  if (scan.busy) return `Scanning… ${pct.value}%`
+  if (scan.busy) {
+    const doing = scan.fileJob === 'save' ? 'Saving' : scan.fileJob === 'load' ? 'Loading' : 'Scanning'
+    return `${doing}… ${pct.value}%`
+  }
   if (stoppedFirst.value) return 'Stopped. A stopped first scan keeps no results.'
   if (s.type === null) return otherScanning.value ? 'Another scan tab is scanning.' : 'No scan yet.'
   return `${s.count.toLocaleString()} ${s.count === 1 ? 'match' : 'matches'} in ${formatDuration(s.durationMs)}`
@@ -123,6 +126,13 @@ const copies = computed(() => {
   if (!s || scan.busy || s.scans < 2 || s.count < 2 || s.count > 10 || items.length !== s.count) return false
   const v = items[0].value
   return v !== null && items.every((i) => i.value === v)
+})
+
+// What the last load into this tab kept, until its next scan.
+const loadNote = computed(() => {
+  const n = scan.loadNote
+  const s = st.value
+  return n && s && !scan.busy && n.tab === s.tab && n.scans === s.scans ? n.text : ''
 })
 
 const noMatches = computed(() => attached.value && !scan.busy && !firstScan.value && st.value?.count === 0)
@@ -489,6 +499,7 @@ async function submit() {
           : 'Nothing matched. Reset and try another value or scan type.'
       }}
     </Message>
+    <Message v-else-if="loadNote" severity="secondary" variant="simple">{{ loadNote }}</Message>
     <Message v-else-if="copies" severity="info">
       These addresses move together, so they are probably copies of one value. Write a new value to one of them and see
       whether the game uses it.

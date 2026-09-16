@@ -1,4 +1,4 @@
-//! Modules of a process: the files it maps, PE images extended to their real size.
+//! Modules of a process: the files it maps, PE and ELF images extended to their real size.
 
 use crate::maps::Region;
 use crate::memory::Memory;
@@ -37,40 +37,152 @@ pub fn mapped_files(regions: &[Region]) -> Vec<Module> {
     out
 }
 
-/// What dowser needs from a PE header (the first page of an .exe/.dll image in memory).
+/// An executable image's format: PE (Windows, under Wine) or ELF (Linux).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Pe {
-    /// 0x8664 for x86-64, 0x14c for i386 (a 32-bit game).
-    pub machine: u16,
-    /// `SizeOfImage`, when set. Wine maps only the header page of many PE images from the
-    /// file and the sections as anonymous memory, so /proc/<pid>/maps alone understates
-    /// the module's range.
-    pub image_size: Option<u64>,
+pub enum Format {
+    Pe,
+    Elf,
 }
 
-pub fn pe_header(header: &[u8]) -> Option<Pe> {
-    let u32_at = |o: usize| Some(u32::from_le_bytes(header.get(o..o + 4)?.try_into().ok()?));
-    if header.get(..2)? != b"MZ" {
+/// What dowser needs from an image's header (the first page of it in memory).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub format: Format,
+    /// False for a 32-bit image (PE `Machine` 0x14c, ELF class 1).
+    pub bits64: bool,
+    /// The image's extent from its first mapped byte, when known. Wine maps only the
+    /// header page of many PE images from the file and the sections as anonymous memory,
+    /// and an ELF's `.bss` is anonymous too, so /proc/<pid>/maps alone understates it.
+    pub size: Option<u64>,
+    /// Writable data (PE sections, ELF `PT_LOAD` segments with `PF_W`), as offsets from
+    /// the image's first mapped byte.
+    pub writable: Vec<(u64, u64)>,
+}
+
+fn u16_at(b: &[u8], o: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?))
+}
+fn u32_at(b: &[u8], o: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?))
+}
+fn u64_at(b: &[u8], o: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?))
+}
+
+/// The header of a PE or ELF image, from its first page.
+pub fn header(page: &[u8]) -> Option<Header> {
+    if page.starts_with(b"MZ") {
+        pe_header(page)
+    } else if page.starts_with(b"\x7fELF") {
+        elf_header(page)
+    } else {
+        None
+    }
+}
+
+fn pe_header(h: &[u8]) -> Option<Header> {
+    let pe = u32_at(h, 0x3c)? as usize;
+    if h.get(pe..pe + 4)? != b"PE\0\0" {
         return None;
     }
-    let pe = u32_at(0x3c)? as usize;
-    if header.get(pe..pe + 4)? != b"PE\0\0" {
-        return None;
-    }
-    let machine = u16::from_le_bytes(header.get(pe + 4..pe + 6)?.try_into().ok()?);
+    let machine = u16_at(h, pe + 4)?;
     // Optional header after the 4-byte signature and 20-byte COFF header; SizeOfImage
     // sits at offset 56 in both PE32 and PE32+.
-    let image_size = u32_at(pe + 24 + 56).filter(|&s| s > 0).map(u64::from);
-    Some(Pe {
-        machine,
-        image_size,
+    let size = u32_at(h, pe + 24 + 56).filter(|&s| s > 0).map(u64::from);
+    let count = u16_at(h, pe + 6)? as usize;
+    let first = pe + 24 + u16_at(h, pe + 20)? as usize;
+    let writable = (0..count)
+        .map_while(|i| {
+            let s = first + 40 * i;
+            let size = u32_at(h, s + 8)? as u64;
+            let rva = u32_at(h, s + 12)? as u64;
+            Some((u32_at(h, s + 36)?, rva, rva + size))
+        })
+        // IMAGE_SCN_MEM_WRITE
+        .filter(|&(flags, ..)| flags & 0x8000_0000 != 0)
+        .map(|(_, a, b)| (a, b))
+        .collect();
+    Some(Header {
+        format: Format::Pe,
+        bits64: machine != 0x14c,
+        size,
+        writable,
     })
+}
+
+/// ELF program headers. Section headers lie outside every `PT_LOAD` segment (and are
+/// often stripped), but the program headers are mapped with the first segment, so the
+/// loadable segments are read from there.
+fn elf_header(h: &[u8]) -> Option<Header> {
+    const PT_LOAD: u32 = 1;
+    const PF_W: u32 = 2;
+    const PAGE: u64 = 0x1000;
+    let bits64 = match h.get(4)? {
+        1 => false,
+        2 => true,
+        _ => return None,
+    };
+    if !bits64 {
+        // Only the class matters for a 32-bit ELF: dowser reads its pointers as 4 bytes.
+        return Some(Header {
+            format: Format::Elf,
+            bits64,
+            size: None,
+            writable: Vec::new(),
+        });
+    }
+    let phoff = u64_at(h, 0x20)? as usize;
+    let phentsize = u16_at(h, 0x36)? as usize;
+    let phnum = u16_at(h, 0x38)? as usize;
+    if phentsize < 56 {
+        return None;
+    }
+    let loads: Vec<(u32, u64, u64)> = (0..phnum)
+        .map_while(|i| {
+            let p = phoff.checked_add(i * phentsize)?;
+            let vaddr = u64_at(h, p + 16)?;
+            Some((
+                u32_at(h, p)?,
+                u32_at(h, p + 4)?,
+                vaddr,
+                vaddr.checked_add(u64_at(h, p + 40)?)?,
+            ))
+        })
+        .filter(|&(ty, ..)| ty == PT_LOAD)
+        .map(|(_, flags, start, end)| (flags, start, end))
+        .collect();
+    // The first mapped byte is the lowest segment's page: vaddr 0 for a shared library,
+    // the link address for a non-PIE executable.
+    let base = loads.iter().map(|&(_, v, _)| v).min()? / PAGE * PAGE;
+    let end = loads.iter().map(|&(.., e)| e).max()?;
+    Some(Header {
+        format: Format::Elf,
+        bits64,
+        size: Some((end - base).div_ceil(PAGE) * PAGE),
+        writable: loads
+            .iter()
+            .filter(|&&(flags, ..)| flags & PF_W != 0)
+            .map(|&(_, a, b)| (a - base, b - base))
+            .collect(),
+    })
+}
+
+/// An image's header, read from its first page in memory.
+pub fn read_header(mem: &dyn Memory, start: u64) -> Option<Header> {
+    let mut page = [0u8; 4096];
+    let n = mem.read_at(start, &mut page);
+    header(&page[..n])
 }
 
 pub fn is_pe(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     p.ends_with(".exe") || p.ends_with(".dll")
 }
+
+/// IL2CPP's module on either platform (`Modules::game_assembly`), as a name for
+/// `Modules::has`.
+pub const GAME_ASSEMBLY: &str = "GameAssembly";
+const GAME_ASSEMBLY_FILES: [&str; 2] = ["GameAssembly.dll", "GameAssembly.so"];
 
 /// Modules of the attached process, sorted by start, and its pointer size.
 #[derive(Clone, Debug, Default)]
@@ -90,25 +202,42 @@ impl Modules {
             ..Self::default()
         };
         for mut m in mapped_files(&mem.regions()?) {
-            let mut header = [0u8; 4096];
-            let n = mem.read_at(m.start, &mut header);
-            let header = &header[..n];
-            let pe = is_pe(&m.path) && header.starts_with(b"MZ");
-            if pe && let Some(h) = pe_header(header) {
-                if let Some(size) = h.image_size {
+            let mut page = [0u8; 4096];
+            let n = mem.read_at(m.start, &mut page);
+            let page = &page[..n];
+            let pe = is_pe(&m.path) && page.starts_with(b"MZ");
+            let elf = page.starts_with(b"\x7fELF");
+            if (pe || elf)
+                && let Some(h) = header(page)
+            {
+                if let Some(size) = h.size {
                     m.end = m.end.max(m.start + size);
                 }
                 let stem = m.name.rsplit_once('.').map_or(m.name.as_str(), |(s, _)| s);
                 if (stem.eq_ignore_ascii_case(process) || m.name.eq_ignore_ascii_case(process))
-                    && h.machine == 0x14c
+                    && !h.bits64
                 {
                     out.ptr_size = 4;
                 }
             }
-            m.image = pe || header.starts_with(b"\x7fELF");
+            m.image = pe || elf;
             out.list.push(m);
         }
         Ok(out)
+    }
+
+    /// IL2CPP's module: `GameAssembly.dll` (Proton) or `GameAssembly.so` (native Linux).
+    pub fn game_assembly(&self) -> Option<&Module> {
+        GAME_ASSEMBLY_FILES.iter().find_map(|n| self.find(n))
+    }
+
+    /// Whether the module `name` is loaded; `GAME_ASSEMBLY` stands for either file.
+    pub fn has(&self, name: &str) -> bool {
+        if name == GAME_ASSEMBLY {
+            self.game_assembly().is_some()
+        } else {
+            self.find(name).is_some()
+        }
     }
 
     pub fn find(&self, name: &str) -> Option<&Module> {
@@ -142,6 +271,37 @@ impl Modules {
             names: None,
         }
     }
+}
+
+/// An ELF64 header page with `PT_LOAD` segments `(flags, vaddr, filesz, memsz)`, file
+/// offsets equal to their addresses.
+#[cfg(test)]
+pub fn elf(loads: &[(u32, u64, u64, u64)]) -> Vec<u8> {
+    let mut h = vec![0u8; 4096];
+    h[..4].copy_from_slice(b"\x7fELF");
+    h[4] = 2; // ELFCLASS64
+    h[5] = 1; // little-endian
+    h[6] = 1;
+    h[0x10..0x12].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    h[0x12..0x14].copy_from_slice(&0x3eu16.to_le_bytes()); // x86-64
+    h[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes());
+    h[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+    h[0x38..0x3a].copy_from_slice(&(loads.len() as u16).to_le_bytes());
+    for (i, &(flags, vaddr, filesz, memsz)) in loads.iter().enumerate() {
+        let p = 0x40 + 56 * i;
+        h[p..p + 4].copy_from_slice(&1u32.to_le_bytes());
+        h[p + 4..p + 8].copy_from_slice(&flags.to_le_bytes());
+        for (o, v) in [
+            (8, vaddr),
+            (16, vaddr),
+            (24, vaddr),
+            (32, filesz),
+            (40, memsz),
+        ] {
+            h[p + o..p + o + 8].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    h
 }
 
 #[cfg(test)]
@@ -178,16 +338,60 @@ mod tests {
         h[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
         h[0x80 + 24 + 56..0x80 + 24 + 60].copy_from_slice(&0x2a000u32.to_le_bytes());
         assert_eq!(
-            pe_header(&h),
-            Some(Pe {
-                machine: 0x8664,
-                image_size: Some(0x2a000)
+            header(&h),
+            Some(Header {
+                format: Format::Pe,
+                bits64: true,
+                size: Some(0x2a000),
+                writable: vec![],
             })
         );
         h[0x80] = b'X';
-        assert_eq!(pe_header(&h), None);
-        assert_eq!(pe_header(b"MZ"), None);
+        assert_eq!(header(&h), None);
+        assert_eq!(header(b"MZ"), None);
         assert!(is_pe("/x/GameAssembly.DLL") && !is_pe("/usr/lib/libc.so.6"));
+    }
+
+    #[test]
+    fn reads_elf_program_headers() {
+        // Code at 0, then data at 0x3000 whose .bss runs past the file to 0x5800.
+        let h = elf(&[(5, 0, 0x2000, 0x2000), (6, 0x3000, 0x800, 0x2800)]);
+        assert_eq!(
+            header(&h),
+            Some(Header {
+                format: Format::Elf,
+                bits64: true,
+                size: Some(0x6000),
+                writable: vec![(0x3000, 0x5800)],
+            })
+        );
+        // A non-PIE executable linked at 0x400000: offsets from its first page.
+        let h = elf(&[(5, 0x40_0000, 0x1000, 0x1000), (6, 0x40_1010, 0x10, 0x100)]);
+        let e = header(&h).unwrap();
+        assert_eq!((e.size, e.writable), (Some(0x2000), vec![(0x1010, 0x1110)]));
+        let mut h32 = h.clone();
+        h32[4] = 1;
+        assert!(!header(&h32).unwrap().bits64);
+        assert_eq!(header(&h[..0x20]), None, "cut short");
+    }
+
+    #[test]
+    fn extends_elf_modules_over_bss() {
+        let mut image = elf(&[(5, 0, 0x1000, 0x1000), (6, 0x1000, 0x10, 0x2000)]);
+        image.extend([0u8; 0x10]);
+        let mem = FakeMemory::new()
+            .with_file(0x10000, image, "/g/GameAssembly.so")
+            .with_region(0x11010, vec![0; 0x1ff0])
+            .with_file(0x20000, elf(&[(5, 0, 0x1000, 0x1000)]), "/g/Game.x86_64");
+        let m = Modules::load(&mem, "Game.x86_64").unwrap();
+        let ga = m.game_assembly().unwrap();
+        assert_eq!((ga.start, ga.end), (0x10000, 0x13000));
+        assert_eq!(
+            m.static_name(0x12000).as_deref(),
+            Some("GameAssembly.so+0x2000")
+        );
+        assert!(m.has(GAME_ASSEMBLY) && !m.has("GameAssembly.dll"));
+        assert_eq!(m.ptr_size, 8);
     }
 
     #[test]

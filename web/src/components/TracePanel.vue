@@ -6,7 +6,7 @@ import InputNumber from 'openvue/inputnumber'
 import Message from 'openvue/message'
 import SelectButton from 'openvue/selectbutton'
 import type { CatchWhen, Reg, TraceItem, TraceKind } from '../api'
-import { can, closeTool, findPointers, viewMemory } from '../actions'
+import { can, closeTool, findPointers, viewCode, viewMemory } from '../actions'
 import { isUserPointer, sentence } from '../format'
 import { ask } from '../composables/ask'
 import { usePending } from '../composables/pending'
@@ -162,7 +162,16 @@ const where = (it: TraceItem) => it.static ?? it.address
                 </td>
                 <td>{{ it.access ?? '–' }}</td>
                 <td class="mono">{{ it.effective ?? '–' }}</td>
-                <td>
+                <td class="nowrap">
+                  <Button
+                    v-if="can.viewMemory"
+                    label="View code"
+                    :aria-label="`View code: ${where(it)}`"
+                    size="small"
+                    text
+                    title="Show the code around this instruction in the memory viewer"
+                    @click="viewCode(it.address)"
+                  />
                   <Button
                     :label="open[it.address] ? 'Hide details' : 'Details'"
                     :title="'Registers and the code that called it'"

@@ -5,7 +5,7 @@ import Checkbox from 'openvue/checkbox'
 import InputText from 'openvue/inputtext'
 import Message from 'openvue/message'
 import { api, errorText, type UnityClass, type UnityClassItem, type UnityField, type UnityInfo, type UnityMethod } from '../api'
-import { addToList, can, closeTool, findWhat, viewMemory } from '../actions'
+import { addToList, can, closeTool, findWhat, viewCode, viewMemory } from '../actions'
 import { toHex, watchSize } from '../format'
 import { ask } from '../composables/ask'
 import { everyCopy } from '../composables/copies'
@@ -216,23 +216,25 @@ async function findInstances() {
   document.getElementById('scan-heading')?.scrollIntoView({ behavior: 'smooth' })
 }
 
-// The first argument (rcx under the Windows x64 convention): `this` for an instance method.
+// The first argument (rcx under Windows x64, rdi under System V on a native Linux build):
+// `this` for an instance method.
 async function catchArg(m: UnityMethod) {
   const c = cls.value
   if (!m.code || !c) return
+  const reg = info.value?.firstArg ?? 'rcx'
   const name = await ask({
     title: `Catch ${m.name}'s ${m.static ? 'first argument' : 'object'}`,
     label: 'Variable name',
     value: c.name.replace(/[^A-Za-z0-9_]/g, '').replace(/^[^A-Za-z_]/, '_').slice(0, 24).toLowerCase() || 'obj',
     ok: 'Catch',
     hint:
-      `Patches the game's code at ${m.code} to keep rcx each time ${c.name}.${m.name} runs, until you uninstall ` +
-      `or detach. ${m.static ? 'rcx holds its first argument.' : 'rcx holds the object it runs on.'} Name: a letter ` +
+      `Patches the game's code at ${m.code} to keep ${reg} each time ${c.name}.${m.name} runs, until you ` +
+      `uninstall or detach. ${reg} holds ${m.static ? 'its first argument' : 'the object it runs on'}. Name: a letter ` +
       'or _, then letters, digits or _.',
     pattern: '[A-Za-z_][A-Za-z0-9_]{0,31}',
   })
   if (!name) return
-  await w.setCatch(name, m.code, 'rcx')
+  await w.setCatch(name, m.code, reg)
   await w.installCatch(name)
 }
 </script>
@@ -485,6 +487,15 @@ async function catchArg(m: UnityMethod) {
                 <td class="acts">
                   <template v-if="m.address">
                     <Button v-if="can.viewMemory" label="View memory" size="small" text @click="viewMemory(m.address)" />
+                    <Button
+                      v-if="can.viewMemory && m.code"
+                      label="View code"
+                      :aria-label="`View code: ${m.name}`"
+                      size="small"
+                      text
+                      title="Show the method's code in the memory viewer"
+                      @click="viewCode(m.code)"
+                    />
                     <Button
                       v-if="daemon.has('catchers') && m.code && (!m.static || m.params)"
                       label="Catch"

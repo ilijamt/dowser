@@ -7,7 +7,7 @@
 
 use crate::maps::Region;
 use crate::memory::Memory;
-use crate::modules::Module;
+use crate::modules::{Format, Module};
 
 mod dict;
 mod owners;
@@ -142,6 +142,8 @@ pub struct Il2cpp {
     pub count: usize,
     /// `Il2CppClass*[count]`, null for a class not used yet.
     pub table: u64,
+    /// `GameAssembly.dll` (a Windows build under Proton) or `GameAssembly.so` (native).
+    pub format: Format,
     cache: std::sync::Arc<Cache>,
 }
 
@@ -253,38 +255,30 @@ fn metadata_region(regions: &[Region]) -> Option<(u64, u64)> {
     Some((r.start, end))
 }
 
-/// The writable sections of a PE image, from its header.
-fn writable_sections(mem: &dyn Memory, image: u64) -> Vec<(u64, u64)> {
-    let Some(h) = read(mem, image, 4096) else {
-        return Vec::new();
-    };
-    let pe = u32_at(&h, 0x3c) as u64;
-    if pe + 24 > 4096 || &h[pe as usize..pe as usize + 4] != b"PE\0\0" {
-        return Vec::new();
+/// The first argument of a function, `this` of an instance method, at its first
+/// instruction: Windows x64 passes it in rcx, System V (Linux) in rdi.
+pub fn first_arg(format: Format) -> &'static str {
+    match format {
+        Format::Pe => "rcx",
+        Format::Elf => "rdi",
     }
-    let count = u16_at(&h, pe + 6) as u64;
-    let opt = u16_at(&h, pe + 20) as u64;
-    let first = pe + 24 + opt;
-    (0..count)
-        .map(|i| first + 40 * i)
-        .take_while(|&s| s + 40 <= 4096)
-        .filter(|&s| u32_at(&h, s + 36) & 0x8000_0000 != 0)
-        .map(|s| {
-            let size = u32_at(&h, s + 8) as u64;
-            let rva = u32_at(&h, s + 12) as u64;
-            (image + rva, image + rva + size)
-        })
-        .collect()
 }
 
 impl Il2cpp {
     /// Recognises an IL2CPP process: its metadata mapping, a supported version, and the
-    /// class table, found through a pointer in `GameAssembly.dll`'s data.
+    /// class table, found through a pointer in the writable data of `GameAssembly.dll`
+    /// (PE sections) or `GameAssembly.so` (ELF segments).
     pub fn detect(
         mem: &dyn Memory,
         regions: &[Region],
         game_assembly: &Module,
     ) -> Result<Self, String> {
+        let image = crate::modules::read_header(mem, game_assembly.start)
+            .filter(|h| h.bits64)
+            .ok_or(format!(
+                "{} is not a 64-bit PE or ELF image",
+                game_assembly.name
+            ))?;
         let meta = metadata_region(regions).ok_or(
             "no global-metadata.dat is mapped (not loaded yet, or the game moved or encrypted it)",
         )?;
@@ -326,11 +320,18 @@ impl Il2cpp {
             typedef_len: size / count,
             count: count as usize,
             table: 0,
+            format: image.format,
             cache: Default::default(),
         };
-        me.table = me
-            .find_table(mem, game_assembly)
-            .ok_or("the class table was not found in GameAssembly.dll's data")?;
+        let writable: Vec<(u64, u64)> = image
+            .writable
+            .iter()
+            .map(|&(a, b)| (game_assembly.start + a, game_assembly.start + b))
+            .collect();
+        me.table = me.find_table(mem, game_assembly, &writable).ok_or(format!(
+            "the class table was not found in {}'s data",
+            game_assembly.name
+        ))?;
         Ok(me)
     }
 
@@ -365,12 +366,12 @@ impl Il2cpp {
             })
     }
 
-    /// A pointer in the image's writable sections to an array of `count` entries whose
+    /// A pointer in the image's writable data to an array of `count` entries whose
     /// non-null ones are classes.
-    fn find_table(&self, mem: &dyn Memory, ga: &Module) -> Option<u64> {
+    fn find_table(&self, mem: &dyn Memory, ga: &Module, writable: &[(u64, u64)]) -> Option<u64> {
         const PROBE: usize = 64;
         let mut tried = std::collections::HashSet::new();
-        for (start, end) in writable_sections(mem, ga.start) {
+        for &(start, end) in writable {
             let mut a = start;
             while a < end {
                 let len = ((end - a) as usize).min(1 << 20);
@@ -835,9 +836,48 @@ pub mod fake {
         b[at as usize..at as usize + 8].copy_from_slice(&v.to_le_bytes());
     }
 
+    /// `GameAssembly` holding `data` (0x1000 bytes) as its writable data at 0x1000: a
+    /// `.dll` with a `.data` section, or (`native`) a `.so` whose writable segment has its
+    /// first 0x18 bytes in the file (where the games put a decoy) and the rest in `.bss`,
+    /// anonymous memory (the class table pointer, at 0x18). Its range is `GA..GA + 0x2000`
+    /// either way.
+    pub fn game_assembly(mem: FakeMemory, data: Vec<u8>, native: bool) -> (FakeMemory, Module) {
+        assert_eq!(data.len(), 0x1000);
+        let name = if native {
+            "GameAssembly.so"
+        } else {
+            "GameAssembly.dll"
+        };
+        let path = format!("/g/{name}");
+        let mem = if native {
+            let mut image =
+                crate::modules::elf(&[(5, 0, 0x1000, 0x1000), (6, 0x1000, 0x18, 0x1000)]);
+            image.extend(&data[..0x18]);
+            mem.with_file(GA, image, &path)
+                .with_region(GA + 0x1018, data[0x18..].to_vec())
+        } else {
+            let mut image = pe(0x1000, 0x1000);
+            image.extend(data);
+            mem.with_file(GA, image, &path)
+        };
+        let ga = Module {
+            name: name.into(),
+            path,
+            start: GA,
+            end: GA + 0x2000,
+            image: true,
+        };
+        (mem, ga)
+    }
+
     /// Two classes: Game.Player (loaded, a field, a static field, a method) and
     /// Game.Unused (not loaded), plus a decoy array of non-classes in the data section.
     pub fn game() -> (FakeMemory, Vec<Region>, Module) {
+        game_on(false)
+    }
+
+    /// `game`, as a Windows build or (`native`) a native Linux one.
+    pub fn game_on(native: bool) -> (FakeMemory, Vec<Region>, Module) {
         let names = [("Game", "Player"), ("Game", "Unused"), ("", "Int32")];
         let meta = metadata(&names);
         let header = 8 + 12 * 31;
@@ -915,24 +955,17 @@ pub mod fake {
         let mut data = vec![0u8; 0x1000];
         put(&mut data, 0x10, decoy);
         put(&mut data, 0x18, table);
-        let mut image = pe(0x1000, 0x1000);
-        image.extend(data);
-        let mem = FakeMemory::new()
-            .with_file(
+        let (mem, ga) = game_assembly(
+            FakeMemory::new().with_file(
                 META,
                 meta,
                 "/g/Game_Data/il2cpp_data/Metadata/global-metadata.dat",
-            )
-            .with_file(GA, image, "/g/GameAssembly.dll")
-            .with_region(HEAP, heap);
+            ),
+            data,
+            native,
+        );
+        let mem = mem.with_region(HEAP, heap);
         let regions = mem.regions().unwrap();
-        let ga = Module {
-            name: "GameAssembly.dll".into(),
-            path: "/g/GameAssembly.dll".into(),
-            start: GA,
-            end: GA + 0x2000,
-            image: true,
-        };
         (mem, regions, ga)
     }
 }
@@ -962,6 +995,11 @@ pub mod fake_dict {
     }
 
     pub fn game() -> (FakeMemory, Module) {
+        game_on(false)
+    }
+
+    /// `game`, as a Windows build or (`native`) a native Linux one.
+    pub fn game_on(native: bool) -> (FakeMemory, Module) {
         let names = [
             ("System.Collections.Generic", "Dictionary`2"),
             ("", "Entry"),
@@ -1220,23 +1258,16 @@ pub mod fake_dict {
 
         let mut data = vec![0u8; 0x1000];
         put(&mut data, 0x18, HEAP);
-        let mut image = pe(0x1000, 0x1000);
-        image.extend(data);
-        let mem = FakeMemory::new()
-            .with_file(
+        let (mem, ga) = game_assembly(
+            FakeMemory::new().with_file(
                 META,
                 meta,
                 "/g/Game_Data/il2cpp_data/Metadata/global-metadata.dat",
-            )
-            .with_file(GA, image, "/g/GameAssembly.dll")
-            .with_region(HEAP, h);
-        let ga = Module {
-            name: "GameAssembly.dll".into(),
-            path: "/g/GameAssembly.dll".into(),
-            start: GA,
-            end: GA + 0x2000,
-            image: true,
-        };
+            ),
+            data,
+            native,
+        );
+        let mem = mem.with_region(HEAP, h);
         (mem, ga)
     }
 
@@ -1299,6 +1330,24 @@ pub mod fake_dict {
         assert_eq!(walk("Holder::Instance.bag[B]"), None, "no such key");
         assert_eq!(walk("Holder::Instance.nope"), None);
         assert_eq!(walk("Nope::Instance"), None);
+    }
+
+    #[test]
+    fn walks_named_paths_in_a_native_build() {
+        use crate::location::{Base, Location};
+        let (mem, ga) = game_on(true);
+        let il = Il2cpp::detect(&mem, &mem.regions().unwrap(), &ga).unwrap();
+        let Base::Named(p) = Location::parse("Holder::Instance.bag[C]", &[])
+            .unwrap()
+            .base
+        else {
+            panic!("not a named path")
+        };
+        assert_eq!(
+            il.walk(&mem, &p, |c| (c == "Holder").then_some(4))
+                .map(|s| s.addr),
+            Some(HEAP + 0x1100 + 0x20 + 16 + 12)
+        );
     }
 
     #[test]
@@ -1379,6 +1428,48 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_table_in_a_native_build() {
+        let (mem, regions, ga) = game_on(true);
+        assert_eq!(ga.name, "GameAssembly.so");
+        let il = Il2cpp::detect(&mem, &regions, &ga).unwrap();
+        assert_eq!((il.count, il.table, il.format), (3, HEAP, Format::Elf));
+        assert_eq!(first_arg(il.format), "rdi");
+        let c = il.class(&mem, 0).unwrap();
+        assert_eq!(c.name.full(), "Game.Player");
+        assert_eq!(
+            (c.fields[0].name.as_str(), c.fields[0].offset),
+            ("hp", 0x50)
+        );
+        assert_eq!(c.fields[1].address, Some(HEAP + 0x808));
+        assert_eq!(c.methods[0].address, 0x40_1800);
+        // The table pointer sits in .bss, past the file's mapping.
+        let mods = crate::modules::Modules::load(&mem, "Game.x86_64").unwrap();
+        let so = mods.game_assembly().unwrap();
+        assert_eq!((so.start, so.end), (GA, GA + 0x2000));
+        assert_eq!(
+            mods.static_name(0x40_1800).as_deref(),
+            Some("GameAssembly.so+0x1800")
+        );
+
+        let (mem, regions, dll) = game_on(false);
+        let il = Il2cpp::detect(&mem, &regions, &dll).unwrap();
+        assert_eq!((il.table, first_arg(il.format)), (HEAP, "rcx"));
+    }
+
+    #[test]
+    fn needs_a_writable_segment() {
+        let (mem, regions, ga) = game_on(true);
+        // The data segment loses PF_W: there is no writable data to search.
+        let phdr = GA + 0x40 + 56 + 4;
+        mem.write_at(phdr, &4u32.to_le_bytes()).unwrap();
+        let e = Il2cpp::detect(&mem, &regions, &ga).unwrap_err();
+        assert_eq!(e, "the class table was not found in GameAssembly.so's data");
+        mem.write_at(GA, b"\0\0\0\0").unwrap();
+        let e = Il2cpp::detect(&mem, &regions, &ga).unwrap_err();
+        assert_eq!(e, "GameAssembly.so is not a 64-bit PE or ELF image");
+    }
+
+    #[test]
     fn reads_classes() {
         let (mem, regions, _) = game();
         let meta = metadata_region(&regions).unwrap();
@@ -1399,6 +1490,7 @@ mod tests {
             typedef_len: TYPEDEF_LEN,
             count: 3,
             table: HEAP,
+            format: Format::Pe,
             cache: Default::default(),
         };
         assert_eq!(il.name(&mem, 1).unwrap().full(), "Game.Unused");
@@ -1620,23 +1712,16 @@ pub mod fake_loc {
 
         let mut data = vec![0u8; 0x1000];
         data[0x18..0x20].copy_from_slice(&HEAP.to_le_bytes());
-        let mut image = pe(0x1000, 0x1000);
-        image.extend(data);
-        let mem = FakeMemory::new()
-            .with_file(
+        let (mem, ga) = game_assembly(
+            FakeMemory::new().with_file(
                 META,
                 meta,
                 "/g/Game_Data/il2cpp_data/Metadata/global-metadata.dat",
-            )
-            .with_file(GA, image, "/g/GameAssembly.dll")
-            .with_region(HEAP, h.h);
-        let ga = Module {
-            name: "GameAssembly.dll".into(),
-            path: "/g/GameAssembly.dll".into(),
-            start: GA,
-            end: GA + 0x2000,
-            image: true,
-        };
+            ),
+            data,
+            false,
+        );
+        let mem = mem.with_region(HEAP, h.h);
         (mem, ga, out)
     }
 }

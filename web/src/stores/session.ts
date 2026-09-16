@@ -5,7 +5,7 @@ import { api, ApiError, clearCredentials, errorText, configure, setUnauthorizedH
 const LAST_SERVER = 'dowser:last-server'
 
 /** Where an action's error is shown: next to its card's controls, or '' for the banner under the top bar. */
-export type ErrorPlace = '' | 'connect' | 'processes' | 'scan' | 'watch' | 'pointers' | 'trace' | 'unity'
+export type ErrorPlace = '' | 'connect' | 'processes' | 'scan' | 'watch' | 'pointers' | 'trace' | 'unity' | 'struct'
 
 export const useSessionStore = defineStore('session', () => {
   const saved = JSON.parse(localStorage.getItem(LAST_SERVER) ?? '{}')

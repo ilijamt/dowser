@@ -781,3 +781,155 @@ fn rescan_against_a_saved_scan() {
     .unwrap();
     assert_eq!(set.count(), 1);
 }
+
+mod files {
+    use super::*;
+    use crate::maps::RangeSet;
+    use crate::scan::file::{Loaded, Origin, read_set, write_set};
+
+    const BASE2: u64 = 0x80000;
+
+    fn saved(set: &ScanSet) -> Vec<u8> {
+        let mut out = Vec::new();
+        let origin = Origin {
+            process: "game.exe",
+            pid: 7,
+        };
+        write_set(&mut out, set, origin, &Progress::default()).unwrap();
+        out
+    }
+
+    fn readable(mem: &FakeMemory) -> RangeSet {
+        RangeSet::merge(mem.regions().unwrap().iter().map(|r| (r.start, r.end)))
+    }
+
+    fn load(file: &[u8], mem: &FakeMemory) -> Result<Loaded, String> {
+        read_set(
+            &mut &file[..],
+            Some(&readable(mem)),
+            u64::MAX,
+            &Progress::default(),
+        )
+    }
+
+    fn same(a: &ScanSet, b: &ScanSet) {
+        assert_eq!((a.ty, a.aligned, a.scans), (b.ty, b.aligned, b.scans));
+        assert_eq!(a.page(0, usize::MAX), b.page(0, usize::MAX));
+    }
+
+    /// Two regions of int32s: 0..n at BASE and 1000.. at BASE2.
+    fn two_regions(n: usize) -> FakeMemory {
+        let a: Vec<i32> = (0..n as i32).collect();
+        let b: Vec<i32> = (1000..1000 + n as i32).collect();
+        FakeMemory::new()
+            .with_region(BASE, bytes_of(&a))
+            .with_region(BASE2, bytes_of(&b))
+    }
+
+    #[test]
+    fn dense_sparse_and_all_round_trip() {
+        let env = Env::new();
+        let mem = two_regions(1000);
+        let ctx = env.ctx(&mem);
+        let t = ValueType::Int32;
+        let dense = first_scan_set(&ctx, &req(t, Op::Any, "", "", true)).unwrap();
+        let mut sparse = first_scan_set(&ctx, &req(t, Op::Eq, "5", "", false)).unwrap();
+        rescan_set(
+            &ctx,
+            &req(t, Op::Unchanged, "", "", false),
+            &mut sparse,
+            None,
+        )
+        .unwrap();
+        let all = first_scan_set(&ctx, &req(ValueType::All, Op::Eq, "1001", "", true)).unwrap();
+        let bytes = req(ValueType::Bytes, Op::Eq, "e9 03", "", false);
+        let text = first_scan_set(&ctx, &bytes).unwrap();
+        assert!(matches!(dense.parts[0].segments[0], Segment::Dense { .. }));
+        assert!(matches!(
+            sparse.parts[0].segments[0],
+            Segment::Sparse { .. }
+        ));
+        assert!(all.parts.len() > 1 && all.count() > 0 && text.count() == 1);
+        for set in [&dense, &sparse, &all, &text] {
+            let l = load(&saved(set), &mem).unwrap();
+            same(set, &l.set);
+            assert_eq!((l.kept, l.dropped), (set.count(), 0));
+        }
+        // Without a process the file is only checked.
+        let l = read_set(&mut &saved(&dense)[..], None, 0, &Progress::default()).unwrap();
+        assert_eq!(l.set.count(), 0);
+    }
+
+    #[test]
+    fn load_drops_what_is_no_longer_mapped() {
+        let env = Env::new();
+        let mem = two_regions(1000);
+        let t = ValueType::Int32;
+        let set = first_scan_set(&env.ctx(&mem), &req(t, Op::Any, "", "", true)).unwrap();
+        let file = saved(&set);
+
+        // The second region is gone.
+        let one = FakeMemory::new().with_region(BASE, vec![0; 4000]);
+        let l = load(&file, &one).unwrap();
+        assert_eq!((l.kept, l.dropped), (1000, 1000));
+        assert!(l.set.page(0, usize::MAX).iter().all(|p| p.2 < BASE2));
+
+        // The first region shrank: the dense chunk keeps its readable half, as sparse.
+        let half = FakeMemory::new()
+            .with_region(BASE, vec![0; 2000])
+            .with_region(BASE2, vec![0; 4000]);
+        let l = load(&file, &half).unwrap();
+        assert_eq!((l.kept, l.dropped), (1500, 500));
+        assert!(matches!(l.set.parts[0].segments[0], Segment::Sparse { .. }));
+        // Previous values come from the file.
+        assert_eq!(l.set.page(1, 1)[0].3, 1i32.to_le_bytes());
+    }
+
+    #[test]
+    fn a_next_scan_after_loading_compares_with_the_file() {
+        let env = Env::new();
+        let mem = two_regions(100);
+        let t = ValueType::Int32;
+        let set = first_scan_set(&env.ctx(&mem), &req(t, Op::Any, "", "", true)).unwrap();
+        let file = saved(&set);
+        put(&mem, BASE + 8, 77i32);
+        put(&mem, BASE2 + 4, 5i32);
+        let mut l = load(&file, &mem).unwrap().set;
+        let ctx = env.ctx(&mem);
+        rescan_set(&ctx, &req(t, Op::Changed, "", "", true), &mut l, None).unwrap();
+        let found: Vec<u64> = l.page(0, 10).iter().map(|p| p.2).collect();
+        assert_eq!(found, vec![BASE + 8, BASE2 + 4]);
+        assert_eq!(l.scans, 2);
+    }
+
+    #[test]
+    fn bad_files_are_refused() {
+        let env = Env::new();
+        let mem = two_regions(100);
+        let t = ValueType::Int32;
+        let set = first_scan_set(&env.ctx(&mem), &req(t, Op::Any, "", "", true)).unwrap();
+        let file = saved(&set);
+        let err = |f: &[u8]| load(f, &mem).err().unwrap();
+        assert!(err(&file[..file.len() - 1]).contains("ends early"));
+        assert!(err(b"hello world, not results").contains("not a dowser"));
+        let mut more = file.clone();
+        more.push(0);
+        assert!(err(&more).contains("after the results"));
+        // The first dense segment claims 8 bytes fewer than its bitmap covers.
+        let header = 16 + u32::from_le_bytes(file[12..16].try_into().unwrap()) as usize;
+        let at = header + 1 + 24;
+        let nbytes = u64::from_le_bytes(file[at..at + 8].try_into().unwrap());
+        let mut bad = file.clone();
+        bad[at..at + 8].copy_from_slice(&(nbytes - 8).to_le_bytes());
+        bad.drain(header + 41..header + 49);
+        assert!(err(&bad).contains("bitmap"));
+        // Too big for the budget.
+        let r = read_set(
+            &mut &file[..],
+            Some(&readable(&mem)),
+            10,
+            &Progress::default(),
+        );
+        assert!(r.err().unwrap().contains("not enough free memory"));
+    }
+}

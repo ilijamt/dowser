@@ -9,9 +9,11 @@ import { useToast } from 'openvue/usetoast'
 import ConnectForm from './components/ConnectForm.vue'
 import ProcessList from './components/ProcessList.vue'
 import ScanPanel from './components/ScanPanel.vue'
+import SavedLists from './components/SavedLists.vue'
 import TabBar from './components/TabBar.vue'
 import PointerPanel from './components/PointerPanel.vue'
 import MemoryViewer from './components/MemoryViewer.vue'
+import StructView from './components/StructView.vue'
 import TracePanel from './components/TracePanel.vue'
 import WatchList from './components/WatchList.vue'
 import NameDialog from './components/NameDialog.vue'
@@ -41,6 +43,7 @@ const trace = useTraceStore()
 // Unity group, which says where they come from.
 const TOOLS: { id: Tool; label: string; feature?: Feature; unity?: boolean }[] = [
   { id: 'memory', label: 'Memory viewer' },
+  { id: 'struct', label: 'Structure', feature: 'memory' },
   { id: 'trace', label: 'Find what writes' },
   { id: 'pointers', label: 'Pointer scan' },
   { id: 'unity', label: 'Classes', unity: true },
@@ -132,6 +135,11 @@ function openPicker() {
 
 const scanLoses = (t: TabInfo) =>
   t.type ? `Its ${t.count.toLocaleString()} ${t.count === 1 ? 'result is' : 'results are'} lost.` : ''
+const resultsLost = computed(() => {
+  const s = daemon.status
+  if (!s?.type) return ''
+  return `this tab's ${s.count.toLocaleString()} ${s.count === 1 ? 'result' : 'results'}`
+})
 const describe = (t: TabInfo) => (t.type ? `${TYPE_LABELS[t.type]}: ${t.count.toLocaleString()}` : 'new')
 const brief = (t: TabInfo) => (t.type ? t.count.toLocaleString() : 'new')
 
@@ -247,6 +255,28 @@ watch(
             @rename="scan.renameTab"
             @close="scan.closeTab"
           />
+          <SavedLists
+            v-if="daemon.has('files')"
+            kind="scans"
+            :files="scan.files"
+            :error="scan.filesError"
+            :can-save="!!daemon.status?.type && !scan.busy"
+            save-label="Save these results as"
+            :suggest="scan.file"
+            load-label="Load into this tab"
+            load-title="Replaces this tab's results"
+            :replaces="resultsLost"
+            :disabled="daemon.running"
+            @save="scan.saveFile"
+            @load="scan.loadFile"
+            @remove="scan.deleteFile"
+            @uploaded="scan.loadFiles"
+          >
+            <small class="muted saved-hint">
+              Results keep their addresses, so loading them helps mostly while the same game run goes on. After a
+              restart, only static addresses (inside a module) are likely to hold the value still.
+            </small>
+          </SavedLists>
         </div>
         <KeepAlive :max="8">
           <ScanPanel :key="scan.tab" />
@@ -272,6 +302,7 @@ watch(
         </nav>
         <div class="tool-cards">
           <MemoryViewer v-if="daemon.has('memory')" v-show="tools.open.memory" />
+          <StructView v-if="daemon.has('memory')" v-show="tools.open.struct" />
           <TracePanel v-if="daemon.has('trace')" v-show="tools.open.trace" />
           <PointerPanel v-if="daemon.has('pointers')" v-show="tools.open.pointers" />
           <UnityPanel v-if="daemon.has('unity') && il2cpp" v-show="tools.open.unity" />
@@ -470,6 +501,9 @@ watch(
 .search-tabs {
   flex: 1 1 24rem;
   min-width: 0;
+}
+.saved-hint {
+  max-width: 30rem;
 }
 .tools,
 .tool-cards {
