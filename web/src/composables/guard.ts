@@ -8,6 +8,36 @@ export const UNDO_GROUP = 'undo'
 export interface UndoDetail {
   text: string
   undo: () => unknown
+  /** After an Undo by click (whose button is gone with its toast): back to where the user was. */
+  refocus: () => void
+}
+
+// The element the user last focused outside a toast. A write often disables the button
+// that started it, so the focus is on the page by the time the toast appears.
+// Its place is taken on focus: an in-place editor is gone, and out of its cell, by then.
+let lastFocus: Element | null = null
+let lastPlace: Element | null = null
+const PLACE = 'td, li, tr, [role="row"]'
+document.addEventListener('focusin', (e) => {
+  if (!(e.target instanceof Element) || e.target.closest('.p-toast')) return
+  lastFocus = e.target
+  lastPlace = e.target.closest(PLACE)
+})
+
+const FOCUSABLE = 'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+
+/** Where the user was (their cell, row or list item), for `refocus`. */
+function placeOf(): () => void {
+  const a = document.activeElement
+  const here = a && a !== document.body && !a.closest('.p-toast')
+  const from = here ? a : lastFocus
+  const place = here ? a.closest(PLACE) : lastPlace
+  return () => {
+    const now = document.activeElement
+    if (now && now !== document.body && !now.closest('.p-toast')) return
+    if (from instanceof HTMLElement && from.isConnected && from.matches(FOCUSABLE)) return from.focus()
+    if (place?.isConnected) place.querySelector<HTMLElement>(FOCUSABLE)?.focus()
+  }
 }
 
 // Undo toasts on screen, newest last, for the keyboard shortcut (Ctrl+Z) to take.
@@ -46,10 +76,18 @@ export function useGuard() {
       acceptProps: { label: accept, severity: 'danger', size: 'small' },
       accept: () => void run(),
     })
+    // ConfirmPopup places itself next to its target only on a document click after it opened,
+    // which a click that opened it from inside a popover or menu never gives; a click inside
+    // it once shown does that without closing it.
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() =>
+        document.querySelector('.p-confirmpopup')?.dispatchEvent(new MouseEvent('click', { bubbles: true })),
+      ),
+    )
   }
 
   function undoable(text: string, undo: () => unknown) {
-    const detail: UndoDetail = { text, undo }
+    const detail: UndoDetail = { text, undo, refocus: placeOf() }
     const m: ToastMessageOptions = { group: UNDO_GROUP, severity: 'secondary', detail, life: 8000 }
     shown.push(m)
     toast.add(m)

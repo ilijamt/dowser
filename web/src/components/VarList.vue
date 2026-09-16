@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
 import Button from 'openvue/button'
+import Menu from 'openvue/menu'
+import type { MenuItem } from 'openvue/menuitem'
 import InputText from 'openvue/inputtext'
 import Select from 'openvue/select'
 import SelectButton from 'openvue/selectbutton'
@@ -22,6 +24,14 @@ const base = ref('')
 const offsets = ref('')
 const editing = ref<string | null>(null)
 const open = ref(false)
+// Folded, the list shows only the heading and its count, so entries start higher; remembered.
+const FOLDED_KEY = 'dowser.varsFolded'
+const kept = ref(localStorage.getItem(FOLDED_KEY) === '1')
+const folded = kept
+function toggleFolded() {
+  kept.value = !kept.value
+  localStorage.setItem(FOLDED_KEY, kept.value ? '1' : '0')
+}
 // Installed catchers whose hook code is shown.
 const shown = ref(new Set<string>())
 function toggleCode(n: string) {
@@ -49,6 +59,10 @@ const expr = (v: VarItem) => {
   }
   return pointerExpr(v.base, v.offsets)
 }
+// A long chain reads better as its base, then the offsets in order (as Cheat Engine's
+// pointer dialog lists them); the bracket form stays in the tooltip.
+const LONG_CHAIN = 3
+const chain = (v: VarItem) => (!v.catch && v.offsets.length >= LONG_CHAIN ? v.offsets : null)
 const where = (v: VarItem) => {
   if (v.address) return `→ ${v.address}`
   if (v.catch?.installed) return '→ waiting for the code to run'
@@ -98,16 +112,16 @@ async function save() {
 const { confirm, undoable } = useGuard()
 
 // An installed catcher's hook comes out with it; Undo would have to patch the game again, so ask instead.
-// The next variable's Edit takes the removed one's place, else the one before, else New variable.
+// The next variable's actions button takes the removed one's place, else the one before, else New variable.
 async function removed(v: VarItem, at: number) {
   if (w.vars.some((x) => x.name === v.name)) return false
   await nextTick()
-  const edits = [...(table.value?.querySelectorAll<HTMLElement>('.edit') ?? [])]
+  const edits = [...(table.value?.querySelectorAll<HTMLElement>('.more') ?? [])]
   refocus([edits[at], edits[at - 1], newButton.value?.$el], '.p-confirmpopup')
   return true
 }
 
-function remove(e: Event, v: VarItem) {
+function remove(e: Event | HTMLElement, v: VarItem) {
   const pid = daemon.proc?.pid
   const at = w.vars.findIndex((x) => x.name === v.name)
   if (v.catch?.installed) {
@@ -123,7 +137,7 @@ function remove(e: Event, v: VarItem) {
 }
 
 // Installing writes a jump into the game's code; a wrong address crashes the game, so ask.
-function install(e: Event, v: VarItem) {
+function install(e: Event | HTMLElement, v: VarItem) {
   const c = v.catch
   if (!c) return
   confirm(
@@ -135,6 +149,61 @@ function install(e: Event, v: VarItem) {
   )
 }
 
+// One menu for every variable's actions; confirmations open next to its "…" button.
+const menu = ref<InstanceType<typeof Menu> | null>(null)
+const menuFor = ref<VarItem | null>(null)
+const menuAt = ref<HTMLElement | null>(null)
+const menuOpen = ref(false)
+function openMenu(e: Event, v: VarItem) {
+  const m = menu.value
+  if (!m) return
+  if (menuOpen.value && menuFor.value?.name === v.name) return m.hide()
+  menuFor.value = v
+  menuAt.value = e.currentTarget as HTMLElement
+  m.show(e, menuAt.value)
+}
+// A confirmation opened by the menu item's own click would take that click as one outside
+// it and close at once, so it opens after the click is done.
+const later = (f: (at: HTMLElement) => void, v: VarItem) =>
+  setTimeout(() => {
+    // The row's "…" button as it is when the confirmation opens.
+    const sel = `.more[aria-label="Actions for $${CSS.escape(v.name)}"]`
+    const at = table.value?.querySelector<HTMLElement>(sel)
+    if (at) f(at)
+  })
+const menuItems = computed<MenuItem[]>(() => {
+  const v = menuFor.value
+  const at = menuAt.value
+  if (!v || !at) return []
+  const items: MenuItem[] = []
+  if (daemon.has('catchers') && v.catch)
+    items.push(
+      v.catch.installed
+        ? { label: 'Uninstall', command: () => void w.uninstallCatch(v.name) }
+        : { label: 'Install…', command: () => later((b) => install(b, v), v) },
+    )
+  if (v.catch?.hook)
+    items.push({ label: shown.value.has(v.name) ? 'Hide code' : 'Show code', command: () => toggleCode(v.name) })
+  const n = used(v)
+  items.push(
+    {
+      label: 'Edit…',
+      command: () => {
+        edit(v)
+        opener = at
+      },
+    },
+    { separator: true },
+    {
+      label: n ? `Remove (used by ${n} ${n === 1 ? 'entry' : 'entries'})` : 'Remove',
+      class: 'danger',
+      disabled: n > 0,
+      command: () => later((b) => remove(b, v), v),
+    },
+  )
+  return items
+})
+
 // Address, bytes and instruction in aligned columns.
 function lines(code: CodeLine[]) {
   const a = Math.max(...code.map((l) => l.address.length))
@@ -144,69 +213,69 @@ function lines(code: CodeLine[]) {
 
 function used(v: VarItem) {
   const ref = '$' + v.name
-  return w.items.filter((it) => it.base === ref || it.base.startsWith(ref + '+')).length
+  // `$v`, `$v+0x10`, or a named path continuing it: `$v.field`, `$v[0]`.
+  return w.items.filter((it) => it.base === ref || /^[+.[]/.test(it.base.slice(ref.length)) && it.base.startsWith(ref)).length
 }
 </script>
 
 <template>
   <div class="vars">
     <div class="vhead">
-      <h3>Variables</h3>
+      <h3 v-if="!w.vars.length">Variables</h3>
+      <h3 v-else>
+        <button
+          type="button"
+          class="fold"
+          :aria-expanded="!folded"
+          aria-controls="var-table"
+          @click="toggleFolded()"
+        >
+          <span aria-hidden="true">{{ folded ? '▸' : '▾' }}</span> Variables
+          <span class="muted count">{{ w.vars.length }}</span>
+        </button>
+      </h3>
       <Button ref="newButton" label="New variable" size="small" text @click="edit(null)" />
       <!-- With none defined, one quiet line beside the heading instead of a row of its own. -->
-      <HelpNote v-if="!w.vars.length && !open" detached lead="Named bases, like $hub.">
+      <HelpNote v-if="!w.vars.length && !open" keep detached lead="Named bases, like $hub.">
         A variable names a base, like <code>$hub</code> for <code>[GameAssembly.dll+0x4a389a0]</code>. Entries
         written as <code>$hub+0x10c</code> follow it, so when the structure moves you change one variable.
       </HelpNote>
     </div>
-    <div v-if="w.vars.length" class="table-scroll">
+    <div v-if="w.vars.length" v-show="!folded" id="var-table" class="table-scroll">
       <table ref="table" class="vt">
         <tbody>
           <template v-for="v in w.vars" :key="v.name">
           <tr>
-            <th scope="row" class="mono">{{ '$' + v.name }}</th>
-            <td class="mono">{{ expr(v) }}</td>
-            <td class="mono">{{ where(v) }}</td>
-            <td class="muted small">{{ used(v) }} {{ used(v) === 1 ? 'entry' : 'entries' }}</td>
-            <td>
+            <th scope="row" class="mono name">{{ '$' + v.name }}</th>
+            <td class="mono expr" :title="expr(v)">
+              <template v-if="chain(v)">
+                <span>{{ v.base }}</span>
+                <span class="muted small offsets">
+                  {{ chain(v)!.length }} offsets: {{ chain(v)!.join(' → ') }}
+                </span>
+              </template>
+              <template v-else>{{ expr(v) }}</template>
+            </td>
+            <td class="mono nowrap where">{{ where(v) }}</td>
+            <td class="muted small nowrap used">{{ used(v) }} {{ used(v) === 1 ? 'entry' : 'entries' }}</td>
+            <td class="acts">
               <Button
-                v-if="daemon.has('catchers') && v.catch && !v.catch.installed"
-                label="Install"
-                size="small"
-                text
-                title="Hook the game's code at that address (the game keeps running)"
-                @click="install($event, v)"
-              />
-              <Button
-                v-if="daemon.has('catchers') && v.catch?.installed"
-                label="Uninstall"
-                size="small"
-                text
-                severity="secondary"
-                title="Put the game's original code back"
-                @click="w.uninstallCatch(v.name)"
-              />
-              <Button
-                v-if="v.catch?.hook"
-                label="Code"
                 size="small"
                 text
                 severity="secondary"
-                :aria-expanded="shown.has(v.name)"
-                :aria-controls="`hook-${v.name}`"
-                title="The game's instructions the hook replaced, and what replaced them"
-                @click="toggleCode(v.name)"
-              />
-              <Button label="Edit" size="small" text class="edit" @click="edit(v)" />
-              <Button
-                label="Remove"
-                size="small"
-                text
-                severity="danger"
-                :disabled="used(v) > 0"
-                :title="used(v) ? 'Entries use it; change them first' : ''"
-                @click="remove($event, v)"
-              />
+                class="more"
+                :aria-label="`Actions for $${v.name}`"
+                aria-haspopup="menu"
+                :aria-expanded="menuOpen && menuFor?.name === v.name"
+                :title="v.catch ? 'Install, code, edit, remove' : 'Edit, remove'"
+                @click="openMenu($event, v)"
+              >
+                <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="currentColor">
+                  <circle cx="3" cy="8" r="1.5" />
+                  <circle cx="8" cy="8" r="1.5" />
+                  <circle cx="13" cy="8" r="1.5" />
+                </svg>
+              </Button>
             </td>
           </tr>
           <tr v-if="v.catch?.hook && shown.has(v.name)" :id="`hook-${v.name}`">
@@ -231,6 +300,15 @@ function used(v: VarItem) {
         </tbody>
       </table>
     </div>
+    <Menu
+      ref="menu"
+      :model="menuItems"
+      popup
+      :aria-label="menuFor ? `Actions for $${menuFor.name}` : undefined"
+      class="row-menu"
+      @show="menuOpen = true"
+      @hide="menuOpen = false"
+    />
     <form v-if="open" class="row" @submit.prevent="save" @keydown.esc="onEsc">
       <SelectButton v-model="kind" :options="KINDS" option-label="label" option-value="value" option-disabled="disabled" :allow-empty="false" size="small" class="kinds" />
       <div class="field">
@@ -343,6 +421,7 @@ function used(v: VarItem) {
 
 <style scoped>
 .vars {
+  container: vars / inline-size;
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
@@ -360,6 +439,22 @@ h3 {
   margin: 0;
   font-size: var(--text-h3);
 }
+.fold {
+  border: 0;
+  padding: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.count {
+  font-weight: 400;
+}
+@media (pointer: coarse) {
+  .fold {
+    min-height: 40px;
+  }
+}
 .vt {
   border-collapse: collapse;
 }
@@ -367,13 +462,76 @@ h3 {
 .vt td {
   padding: 0.2rem 0.75rem 0.2rem 0;
   text-align: left;
-  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+/* Only the expression wraps; names, addresses, counts and buttons stay whole. */
+.vt .name,
+.vt .nowrap {
+  white-space: nowrap;
+}
+/* The "…" button sits on the first line of text, like the name beside it. */
+.vt .acts {
+  width: 1px;
+}
+.vt .more {
+  margin-block: -0.35rem;
+}
+.vt .expr {
+  overflow-wrap: break-word;
+  min-width: 14rem;
+}
+/* Narrow: each variable on two lines, its expression the whole width of the second. */
+/* Narrow: name, where it points, its count and "…" on the first line (wrapping when they do
+   not fit), the expression on its own line under them. */
+@container vars (max-width: 56rem) {
+  .vt,
+  .vt tbody {
+    display: block;
+  }
+  .vt tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0 0.75rem;
+    padding: 0.3rem 0;
+    border-bottom: 1px solid var(--p-content-border-color);
+  }
+  .vt .expr,
+  .vt tr > td[colspan] {
+    order: 1;
+    flex-basis: 100%;
+    min-width: 0;
+  }
+  .vt .acts {
+    width: auto;
+    margin-left: auto;
+    align-self: center;
+  }
+  .vt .more {
+    margin-block: -0.5rem;
+  }
+  .vt th,
+  .vt td {
+    padding: 0;
+    min-width: 0;
+  }
+  .vt .name {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+.offsets {
+  display: block;
 }
 .hook {
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem 1.5rem;
   padding: 0.25rem 0 0.5rem;
+}
+.hook section {
+  min-width: 0;
+  max-width: 100%;
 }
 .hook h4 {
   margin: 0 0 0.25rem;

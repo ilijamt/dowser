@@ -60,6 +60,50 @@ impl Il2cpp {
             .collect()
     }
 
+    /// Whether `obj`, whose first word is the class `k`, looks like an object of it: not
+    /// a word inside a class structure (its own `klass`, a subclass's parent, an array
+    /// class's element class), not a list of class pointers (the class table), and every
+    /// reference field null or pointing at an object.
+    pub fn is_instance(&self, mem: &dyn Memory, obj: u64, k: u64) -> bool {
+        let l = self.layout;
+        let in_table = (self.table..self.table + 8 * self.count as u64).contains(&obj);
+        if in_table || read_u64(mem, obj) != Some(k) || !self.is_class(mem, k) {
+            return false;
+        }
+        let back = l.class_len as u64;
+        let from = obj.saturating_sub(back) & !7;
+        if let Some(b) = read(mem, from, (obj - from + l.this) as usize + 8) {
+            let inside = (from..=obj).step_by(8).any(|c| {
+                // A class points at itself (`klass`): cheap to test before `is_class`.
+                let at = (c + l.this).wrapping_sub(from);
+                at as usize + 8 <= b.len() && u64_at(&b, at) == c && self.is_class(mem, c)
+            });
+            if inside {
+                return false;
+            }
+        }
+        // A monitor is never a class.
+        if read_u64(mem, obj + 8).is_some_and(|m| m != 0 && self.is_class(mem, m)) {
+            return false;
+        }
+        let Some(size) = read(mem, k + l.instance_size, 4).map(|b| u32_at(&b, 0) as u64) else {
+            return false;
+        };
+        if size < 0x10 || read(mem, obj, size as usize).is_none() {
+            return false;
+        }
+        self.instance_fields(mem, k)
+            .into_iter()
+            .filter(|f| f.offset >= 0x10 && (f.offset as u64) + 8 <= size)
+            .filter(|f| self.held(mem, f.ty) == Held::Object)
+            .take(16)
+            .all(|f| match read_u64(mem, obj + f.offset as u64) {
+                Some(0) => true,
+                Some(p) => read_u64(mem, p).is_some_and(|pk| self.is_class(mem, pk)),
+                None => false,
+            })
+    }
+
     /// What holds the pointer at `at`, when it is a static field, an array element or a
     /// reference field of an object.
     pub fn owner_of(&self, mem: &dyn Memory, at: u64, statics: &[StaticRange]) -> Option<Owner> {

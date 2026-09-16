@@ -1,9 +1,9 @@
 import { defineStore } from 'pinia'
 import { ref, watch } from 'vue'
-import { api, type CatchWhen, type NewWatch, type Preset, type ValueType, type VarItem, type WatchItem, type WatchPatch } from '../api'
+import { api, errorText, type CatchWhen, type NewWatch, type Preset, type ValueType, type VarItem, type WatchItem, type WatchPatch } from '../api'
 import { useSavedFiles } from '../composables/savedFiles'
 import { isText, pointerExpr } from '../format'
-import { reconcile, usePoll } from '../poll'
+import { onVisible, reconcile, usePoll } from '../poll'
 import { useDaemonStore } from './daemon'
 import { useSessionStore } from './session'
 
@@ -63,6 +63,8 @@ export const useWatchStore = defineStore('watch', () => {
       void loadPresets()
     },
   )
+  // Changed in another browser tab meanwhile, perhaps; one request, and none without Unity.
+  onVisible(() => void loadPresets())
   const presetCall = (fn: () => Promise<unknown>) =>
     session.withReload(loadPresets)(fn, 'unity')
   const setPreset = (p: Preset) => presetCall(() => api.setPreset(p.name, p.edits))
@@ -117,6 +119,19 @@ export const useWatchStore = defineStore('watch', () => {
     await load()
   }
   const patch = (id: number, p: WatchPatch) => mutate(() => api.patchWatch(id, p))
+  /** Writes `value` to every entry, each as its own type; one that fails does not stop the rest. */
+  const setAll = (entries: WatchItem[], value: string) =>
+    mutate(async () => {
+      const failed: string[] = []
+      for (const it of entries) {
+        try {
+          await api.patchWatch(it.id, { value })
+        } catch (e) {
+          failed.push(`${it.label || pointerExpr(it.base, it.offsets)}: ${errorText(e)}`)
+        }
+      }
+      if (failed.length) throw new Error(`${failed.length} of ${entries.length} not written. ${failed.join('; ')}`)
+    })
   const remove = (id: number) => mutate(() => api.removeWatch(id))
   /** Adds a removed entry back where it was (Undo), unless another process is attached by now. */
   const restore = (it: WatchItem, at: number, pid: number | undefined) =>
@@ -176,5 +191,5 @@ export const useWatchStore = defineStore('watch', () => {
       await loadFiles()
     })
 
-  return { items, vars, presets, recording, loadPresets, setPreset, deletePreset, record, added, addedNote, addMany, setVar, deleteVar, restoreVar, setCatch, installCatch, uninstallCatch, files, filesError, start, stop, load, loadFiles, add, put, patch, remove, restore, arrange, save, loadFile, deleteFile }
+  return { items, vars, presets, recording, loadPresets, setPreset, deletePreset, record, added, addedNote, addMany, setVar, deleteVar, restoreVar, setCatch, installCatch, uninstallCatch, files, filesError, start, stop, load, loadFiles, add, put, patch, setAll, remove, restore, arrange, save, loadFile, deleteFile }
 })

@@ -228,6 +228,7 @@ mod tests {
             kinds: kinds.iter().map(|k| k.to_string()).collect(),
             title: None,
             text: None,
+            slot: None,
         }
     }
 

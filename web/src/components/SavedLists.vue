@@ -41,18 +41,30 @@ const open = ref(false)
 const ID = `saved-${props.kind}`
 const game = computed(() => daemon.proc?.name ?? '')
 
+// The list this one was last loaded from or saved to; "Save to" puts it back there in one step.
+const current = ref(props.suggest ?? '')
+const resave = computed(() => (props.files.some((f) => f.name === current.value) ? current.value : ''))
 watch(
   () => props.suggest,
   (s) => {
-    if (s) saveName.value = s
+    if (s) saveName.value = current.value = s
   },
 )
+watch(game, () => (current.value = ''))
 
 const { confirm } = useGuard()
 
-function save() {
-  emit('save', saveName.value.trim())
+function store(n: string) {
+  emit('save', n)
+  current.value = n
   pop.value?.hide()
+}
+
+// A name typed over an existing list asks first.
+function save(e: SubmitEvent) {
+  const n = saveName.value.trim()
+  const at = e.submitter ?? (e.currentTarget as HTMLElement)
+  confirm(at, `Replace the saved list ${n}?`, 'Replace', () => store(n), props.files.some((f) => f.name === n))
 }
 
 function load(e: SubmitEvent) {
@@ -64,6 +76,7 @@ function load(e: SubmitEvent) {
     props.loadLabel,
     () => {
       emit('load', n)
+      current.value = n
       pop.value?.hide()
     },
     !!props.replaces,
@@ -173,6 +186,16 @@ async function upload(e: Event) {
       <div class="lists" role="group" :aria-label="`Saved lists for ${game}`">
         <small v-if="error" class="muted">Saving is unavailable: {{ error }}</small>
         <template v-else>
+          <div v-if="canSave && resave" class="row">
+            <Button
+              :label="`Save to ${resave}`"
+              size="small"
+              severity="secondary"
+              :disabled="disabled"
+              :title="`Replace the saved list ${resave} with this one`"
+              @click="store(resave)"
+            />
+          </div>
           <form v-if="canSave" class="row" @submit.prevent="save">
             <div class="field">
               <label :for="`${ID}-save`">{{ saveLabel }}</label>

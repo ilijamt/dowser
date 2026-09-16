@@ -19,7 +19,7 @@ device. On the Deck, a Decky plugin starts and stops it and holds its settings.
 - Find what writes / accesses an address.
 - Code injection (64-bit x86 games): pointer catchers.
 - Unity IL2CPP games: classes, fields and objects by name, named paths that survive game
-  updates, a dictionary and list editor, and edit presets.
+  updates, a dictionary and list editor, edit presets, and Photon Quantum support.
 
 Optional features can be switched off with `dowserd --disable <list>`; the UI hides what
 the daemon does not offer.

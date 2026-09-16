@@ -165,6 +165,18 @@ impl T {
         panic!("the job did not finish");
     }
 
+    /// Applies preset `name` and waits for the job: its items.
+    async fn apply_preset(&self, name: &str, body: Value) -> Value {
+        let url = format!("/api/unity/presets/{name}/apply");
+        let (s, v) = self.call("POST", &url, Some(body)).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+        self.wait_idle().await;
+        let (s, v) = self.call("GET", &url, None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["running"], false, "{v}");
+        v["items"].clone()
+    }
+
     async fn attach(&self) {
         let (s, v) = self
             .call("POST", "/api/attach", Some(json!({"pid": 42})))
@@ -2265,6 +2277,25 @@ async fn unity_dictionary() {
         json!({"index": 1, "key": ["7"], "text": "C", "value": "3", "valueText": "3",
                "offsets": ["0x18", "0x3c"]})
     );
+    assert_eq!(v["total"], 2);
+    assert_eq!(v["missing"], json!([{"name": "B", "value": "5"}]));
+    // A page, and a filter: entries keep their index among all of them.
+    let (_, p) = t.call("GET", &format!("{at}&offset=1&limit=5"), None).await;
+    assert_eq!(
+        (p["total"].clone(), p["entries"].as_array().unwrap().len()),
+        (json!(2), 1)
+    );
+    assert_eq!(p["entries"][0]["index"], 1);
+    let (_, p) = t.call("GET", &format!("{at}&q=c"), None).await;
+    assert_eq!(p["total"], 1);
+    assert_eq!(p["entries"][0]["text"], "C");
+    assert_eq!(p["missing"], json!([]));
+    let (_, p) = t.call("GET", &format!("{at}&q=b&limit=0"), None).await;
+    assert_eq!(
+        (p["total"].clone(), p["entries"].clone()),
+        (json!(0), json!([]))
+    );
+    assert_eq!(p["missing"], json!([{"name": "B", "value": "5"}]));
     // The value of entry 1, through the address list's location rules.
     let (s, _) = t
         .call(
@@ -2430,7 +2461,8 @@ async fn named_locations() {
         .map(|f| f["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["bag", "arr", "Pos", "list", "vecs"]);
-    assert_eq!(v["fields"][0]["points"], "Dictionary`2");
+    assert_eq!(v["fields"][0]["points"], "2 entries");
+    assert_eq!(v["fields"][3]["points"], "1 item");
     let (_, v) = t.call("GET", &browse("Holder::Instance.Pos"), None).await;
     assert_eq!(v["kind"], "struct");
     assert_eq!(
@@ -2518,20 +2550,16 @@ async fn edit_presets() {
         .await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
     let (_, v) = t.call("GET", "/api/unity/presets", None).await;
-    assert_eq!(v, json!([{"name": "loadout", "edits": edits["edits"]}]));
+    assert_eq!(
+        v,
+        json!([{"name": "loadout", "edits": edits["edits"], "inputs": []}])
+    );
 
     // Each edit is written (with copies), a failing one does not stop the rest.
-    let (s, v) = t
-        .call(
-            "POST",
-            "/api/unity/presets/loadout/apply",
-            Some(json!({"copies": true})),
-        )
-        .await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    let v = t.apply_preset("loadout", json!({"copies": true})).await;
     assert_eq!(
         v[0],
-        json!({"path": "Holder::Instance.Pos.y", "changed": 2})
+        json!({"path": "Holder::Instance.Pos.y", "changed": 2, "previous": "4"})
     );
     assert_eq!(v[1]["changed"], 2, "the dictionary and its copy");
     assert!(v[2]["error"].is_string(), "{v}");
@@ -2580,12 +2608,184 @@ async fn edit_presets() {
     let (s, _) = t.call("DELETE", "/api/vars/h", None).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
 
+    // Inputs: listed, required, and substituted into path and value.
+    let (s, v) = t
+        .call(
+            "PUT",
+            "/api/unity/presets/with",
+            Some(json!({"edits": [
+                {"path": "Holder::Instance.bag[{key}]", "value": "{n}"},
+                {"path": "Holder::Instance.Pos.y", "value": "{n}"},
+            ]})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    let (_, v) = t.call("GET", "/api/unity/presets", None).await;
+    let with = v.as_array().unwrap().iter().find(|p| p["name"] == "with");
+    assert_eq!(with.unwrap()["inputs"], json!(["key", "n"]));
+    let (s, v) = t
+        .call(
+            "PUT",
+            "/api/unity/presets/broken",
+            Some(json!({"edits": [{"path": "Holder::Instance.bag[{key]", "value": "1"}]})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/unity/presets/with/apply",
+            Some(json!({"inputs": {"key": "C"}})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains('n'), "{v}");
+    let (_, v) = t.call("GET", &get("Holder::Instance.bag[C]"), None).await;
+    assert_eq!(v["value"], "9", "nothing written");
+    let v = t
+        .apply_preset("with", json!({"inputs": {"key": "C", "n": "7"}}))
+        .await;
+    assert_eq!(v[0]["path"], "Holder::Instance.bag[C]");
+    assert!(v[0]["changed"].is_number(), "{v}");
+    let (_, v) = t.call("GET", &get("Holder::Instance.bag[C]"), None).await;
+    assert_eq!(v["value"], "7");
+    let (_, v) = t.call("GET", &get("Holder::Instance.Pos.y"), None).await;
+    assert_eq!(v["value"], "7");
+    t.call("DELETE", "/api/unity/presets/with", None).await;
+
     let (s, _) = t.call("DELETE", "/api/unity/presets/loadout", None).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (s, _) = t
         .call("POST", "/api/unity/presets/loadout/apply", Some(json!({})))
         .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn preset_apply_is_a_job() {
+    let (mem, _) = crate::il2cpp::fake_dict::game();
+    let t = setup_with(mem);
+    t.attach().await;
+    let edits = json!({"edits": [
+        {"path": "Holder::Instance.Pos.y", "value": "{n}"},
+        {"path": "Holder::Instance.bag[C]", "value": "{n}"},
+        {"path": "Holder::Instance.Pos.x", "value": "{n}"},
+    ]});
+    let (s, v) = t.call("PUT", "/api/unity/presets/p", Some(edits)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    let url = "/api/unity/presets/p/apply";
+    let (_, v) = t.call("GET", url, None).await;
+    assert!(v.is_null(), "nothing applied yet: {v}");
+
+    // Missing inputs are refused before the job starts.
+    let (s, v) = t.call("POST", url, Some(json!({}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (_, st) = t.call("GET", "/api/status", None).await;
+    assert!(st["job"].is_null(), "{st}");
+
+    // Runs in the background: status names it, other jobs and edits wait.
+    t.mem.set_read_delay(Duration::from_millis(5));
+    let (s, v) = t
+        .call("POST", url, Some(json!({"inputs": {"n": "5"}})))
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let (_, st) = t.call("GET", "/api/status", None).await;
+    assert_eq!(st["job"], "preset", "{st}");
+    let (s, _) = t
+        .call("POST", url, Some(json!({"inputs": {"n": "5"}})))
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/scan",
+            Some(json!({"type": "int32", "op": "any"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/unity/browse",
+            Some(json!({"path": "Holder::Instance.Pos.y", "value": "1"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (_, v) = t.call("GET", url, None).await;
+    assert_eq!(
+        (v["running"].as_bool(), v["total"].as_u64()),
+        (Some(true), Some(3)),
+        "{v}"
+    );
+    t.mem.set_read_delay(Duration::ZERO);
+    let st = t.wait_idle().await;
+    assert_eq!(st["progress"], 0.0);
+    let (_, v) = t.call("GET", url, None).await;
+    assert_eq!(v["stopped"], false, "{v}");
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "{v}");
+    assert!(items.iter().all(|i| i["changed"] == 1), "{v}");
+    let get = |p: &str| format!("/api/unity/browse?path={}", urlencode(p));
+    let (_, v) = t.call("GET", &get("Holder::Instance.Pos.x"), None).await;
+    assert_eq!(v["value"], "5");
+
+    // Another preset's outcome is not this one's.
+    let (_, v) = t.call("GET", "/api/unity/presets/other/apply", None).await;
+    assert!(v.is_null(), "{v}");
+
+    // Stop ends it between edits; the edits done stay written.
+    t.mem.set_read_delay(Duration::from_millis(5));
+    let (s, _) = t
+        .call("POST", url, Some(json!({"inputs": {"n": "6"}})))
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    for _ in 0..1000 {
+        let (_, v) = t.call("GET", url, None).await;
+        if !v["items"].as_array().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (_, st) = t.call("GET", "/api/status", None).await;
+    assert!(st["progress"].as_f64().unwrap() > 0.0, "{st}");
+    let (s, _) = t.call("POST", "/api/stop", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    t.mem.set_read_delay(Duration::ZERO);
+    t.wait_idle().await;
+    let (_, v) = t.call("GET", url, None).await;
+    assert_eq!(
+        (v["running"].as_bool(), v["stopped"].as_bool()),
+        (Some(false), Some(true)),
+        "{v}"
+    );
+    let done = v["items"].as_array().unwrap().len();
+    assert!((1..3).contains(&done), "{v}");
+    let (_, v) = t.call("GET", &get("Holder::Instance.Pos.y"), None).await;
+    assert_eq!(v["value"], "6", "the first edit stays written");
+    let (_, v) = t.call("GET", &get("Holder::Instance.Pos.x"), None).await;
+    assert_eq!(v["value"], "5", "the last edit was never made");
+
+    // Refused while another job runs.
+    t.mem.set_read_delay(Duration::from_millis(5));
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/scan",
+            Some(json!({"type": "int32", "op": "any"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let (s, _) = t
+        .call("POST", url, Some(json!({"inputs": {"n": "7"}})))
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    t.mem.set_read_delay(Duration::ZERO);
+    t.wait_idle().await;
+
+    // Attach drops the outcome with the presets.
+    t.attach().await;
+    let (_, v) = t.call("GET", url, None).await;
+    assert!(v.is_null(), "{v}");
 }
 
 #[tokio::test]
@@ -2606,6 +2806,7 @@ async fn unity_browser_edits() {
         .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["changed"], 2, "the copy has the same y: {v}");
+    assert_eq!(v["previous"], "4", "what it replaced, for Undo");
     let (_, v) = t
         .call(
             "POST",
@@ -2616,6 +2817,8 @@ async fn unity_browser_edits() {
     assert_eq!(v["changed"], 1);
     let (_, v) = t.call("GET", &get("Holder::Instance.Pos.x"), None).await;
     assert_eq!(v["value"], "30");
+    let (_, v) = t.call("GET", &get("Holder::Instance.Pos.y"), None).await;
+    assert_eq!(v["value"], "40", "writing x leaves its neighbour y alone");
     let (s, _) = t
         .call(
             "POST",
@@ -2681,6 +2884,215 @@ async fn unity_browser_edits() {
     assert!(v["error"].as_str().unwrap().contains("quantum"), "{v}");
 }
 
+/// An asset engine for the fake game: asset 5 ("Hero") is the object held at
+/// `Holder::Instance`, assets 6 and 7 are both named "Twin".
+fn fake_assets(g: &crate::engines::Game) -> Result<Arc<dyn crate::engines::Assets>, String> {
+    let k = (g.class)("Holder")
+        .and_then(|i| g.il.class_ptr(g.mem, i))
+        .ok_or("no Holder")?;
+    let slot =
+        g.il.static_slot(g.mem, k, "Instance")
+            .ok_or("no Instance")?;
+    let asset = |id: i64, name: &str, slot| crate::engines::Asset {
+        id: id.to_string(),
+        name: name.into(),
+        path: format!("DB/{name}"),
+        class: "Holder".into(),
+        kinds: vec!["Holder".into()],
+        title: None,
+        text: None,
+        slot,
+    };
+    Ok(Arc::new(crate::engines::quantum::Quantum::new(vec![
+        asset(5, "Hero", Some((slot.addr, slot.ty))),
+        asset(6, "Twin", None),
+        asset(7, "Twin", None),
+    ])))
+}
+
+static FAKE_ASSETS: crate::engines::AssetEngine = crate::engines::AssetEngine {
+    feature: Feature::Quantum,
+    detect: fake_assets,
+};
+
+#[tokio::test]
+async fn unity_asset_and_object_roots() {
+    use crate::il2cpp::fake_dict::{BOSS, HOLDER, HOLDER_COPY, game};
+    let (mem, _) = game();
+    let t = setup_with(mem);
+    t.engine.set_asset_engines(vec![&FAKE_ASSETS]);
+    t.attach().await;
+    let get = |p: &str| format!("/api/unity/browse?path={}", urlencode(p));
+
+    // An object: its fields, as from a static field holding it.
+    let (s, v) = t.call("GET", &get("@0x801900"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["kind"].as_str(), v["object"].as_str(), v["type"].as_str()),
+        (Some("object"), Some("0x801900"), Some("Holder"))
+    );
+    assert_eq!(v["path"], "@0x801900");
+    let (_, v) = t.call("GET", &get("@0x804800.Pos.y"), None).await;
+    assert_eq!(v["value"], "8");
+    let (s, v) = t.call("GET", &get("@0x801904"), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "not an object: {v}");
+
+    // An asset by id or name, in the browser, the address list and a variable.
+    let (_, v) = t.call("GET", &get("@hero.Pos.x"), None).await;
+    assert_eq!(v["value"], "3", "{v}");
+    let (s, v) = t.call("GET", &get("@Twin.Pos"), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("2 assets"), "{v}");
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/watch",
+            Some(json!({"base": "@5.Pos.y", "type": "int32", "label": "y"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, _) = t
+        .call("PUT", "/api/vars/hero", Some(json!({"base": "@Hero"})))
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    t.call(
+        "POST",
+        "/api/watch",
+        Some(json!({"base": "$hero.Pos.x", "type": "int32", "label": "x"})),
+    )
+    .await;
+    let (_, w) = t.call("GET", "/api/watch", None).await;
+    assert_eq!(
+        (w[0]["value"].as_str(), w[1]["value"].as_str()),
+        (Some("4"), Some("3"))
+    );
+    // A write with every copy through an asset root reaches the holder's copy.
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/unity/browse",
+            Some(json!({"path": "@Hero.Pos.x", "value": "9", "copies": true})),
+        )
+        .await;
+    assert_eq!((s, v["changed"].as_u64()), (StatusCode::OK, Some(2)), "{v}");
+
+    // The game reloads the asset: the path follows it.
+    t.mem
+        .write_at(0x801c00, &HOLDER_COPY.to_le_bytes())
+        .unwrap();
+    t.mem
+        .write_at(HOLDER_COPY + 0x24, &44i32.to_le_bytes())
+        .unwrap();
+    let (_, w) = t.call("GET", "/api/watch", None).await;
+    assert_eq!(w[0]["address"], format!("0x{:x}", HOLDER_COPY + 0x24));
+    assert_eq!(w[0]["value"], "44");
+
+    // Instances of Holder (index 4): the holder, its copy and, with sub, the Boss; never
+    // the decoy or the class's own words.
+    let (s, v) = t
+        .call(
+            "GET",
+            "/api/unity/instances?class=4&fields=Pos,bag,%3CPos%3Ek__BackingField",
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["total"], 2, "{v}");
+    assert_eq!(v["columns"], json!(["Pos", "bag", "<Pos>k__BackingField"]));
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items[0]["address"], format!("0x{HOLDER:x}"));
+    assert_eq!(items[0]["class"], "Game.Holder");
+    assert_eq!(items[0]["values"]["Pos"], "x 9 · y 4");
+    assert_eq!(items[0]["values"]["bag"], "2 entries");
+    assert_eq!(
+        items[0]["asset"],
+        Value::Null,
+        "reloaded: no longer the asset"
+    );
+    assert_eq!(items[1]["asset"]["id"], "5");
+    assert_eq!(items[1]["asset"]["name"], "Hero");
+    let (_, v) = t
+        .call("GET", "/api/unity/instances?class=4&sub=true&limit=1", None)
+        .await;
+    assert_eq!(v["total"], 3);
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    let (_, v) = t
+        .call("GET", "/api/unity/instances?class=9&fields=Pos", None)
+        .await;
+    assert_eq!(v["items"][0]["address"], format!("0x{BOSS:x}"));
+    assert_eq!(v["items"][0]["class"], "Game.Boss");
+    assert_eq!(v["items"][0]["values"]["Pos"], "x 7 · y 8");
+    let (s, _) = t.call("GET", "/api/unity/instances?class=99", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+/// The fake asset engine with the fake game's `Vec` taken for an engine boolean whose
+/// integer is `x`, as Photon Quantum's `QBoolean` is.
+struct Bools(Arc<dyn crate::engines::Assets>);
+
+impl crate::engines::Assets for Bools {
+    fn engine(&self) -> &'static str {
+        self.0.engine()
+    }
+    fn reference(&self, t: &str) -> Option<crate::engines::Reference> {
+        self.0.reference(t)
+    }
+    fn boolean(&self, t: &str) -> Option<&'static str> {
+        (t == "Vec").then_some(".x")
+    }
+    fn get(&self, id: i64) -> Option<&crate::engines::Asset> {
+        self.0.get(id)
+    }
+    fn list(&self, kind: &str) -> Vec<&crate::engines::Asset> {
+        self.0.list(kind)
+    }
+}
+
+static BOOL_ASSETS: crate::engines::AssetEngine = crate::engines::AssetEngine {
+    feature: Feature::Quantum,
+    detect: |g| Ok(Arc::new(Bools(fake_assets(g)?))),
+};
+
+#[tokio::test]
+async fn unity_engine_booleans() {
+    use crate::il2cpp::fake_dict::game;
+    let (mem, _) = game();
+    let t = setup_with(mem);
+    t.engine.set_asset_engines(vec![&BOOL_ASSETS]);
+    t.attach().await;
+    let pos = async || {
+        let (s, v) = t
+            .call(
+                "GET",
+                &format!("/api/unity/browse?path={}", urlencode("@0x801900")),
+                None,
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "Pos")
+            .cloned()
+            .unwrap()
+    };
+    let f = pos().await;
+    assert_eq!(f["value"], "true", "x is 3: {f}");
+    assert_eq!(f["boolean"], ".x");
+    assert_eq!(f["valueType"], "int32", "the integer sits at the field");
+    assert_eq!(f["choices"][0]["name"], "false");
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/unity/browse",
+            Some(json!({"path": "@0x801900.Pos.x", "value": "0"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(pos().await["value"], "false");
+}
+
 fn urlencode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
@@ -2691,3 +3103,260 @@ fn urlencode(s: &str) -> String {
 }
 
 mod features;
+
+#[tokio::test]
+async fn quantum_component_copies() {
+    let g = crate::il2cpp::fake_quantum::game();
+    let (copy, mine) = (g.copy.clone(), g.hittable.clone());
+    let data = |v: &[(u64, u64)], e: u64| v.iter().find(|h| h.0 == e).unwrap().1;
+    let t = setup_with(g.mem);
+    t.attach().await;
+    // FP is a struct here (no asset engine to read it as a number): its raw value.
+    let p = "Runner::Frame.Hittable[PlayerInfo].currentHealth.RawValue";
+    let (s, v) = t
+        .call(
+            "GET",
+            &format!("/api/unity/copies?path={}", urlencode(p)),
+            None,
+        )
+        .await;
+    assert_eq!((s, v["count"].as_u64()), (StatusCode::OK, Some(2)), "{v}");
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/unity/browse",
+            Some(json!({"path": p, "value": "4915200", "copies": true})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["changed"], 2, "the frame and its copy: {v}");
+    let raw = async |a: u64| {
+        let (_, v) = t
+            .call("GET", &format!("/api/memory?address={a:#x}&length=8"), None)
+            .await;
+        let h = v["data"].as_str().unwrap().to_string();
+        i64::from_str_radix(
+            &h.as_bytes()
+                .chunks(2)
+                .rev()
+                .map(|c| std::str::from_utf8(c).unwrap())
+                .collect::<String>(),
+            16,
+        )
+        .unwrap()
+    };
+    assert_eq!(raw(data(&mine, 4) + 0x50).await, 75 << 16);
+    assert_eq!(raw(data(&copy, 4) + 0x50).await, 75 << 16);
+    assert_eq!(
+        raw(data(&copy, 7) + 0x50).await,
+        70 << 16,
+        "other entities untouched"
+    );
+    // Without copies only the frame the path names.
+    t.call(
+        "POST",
+        "/api/unity/browse",
+        Some(json!({"path": p, "value": "3276800", "copies": false})),
+    )
+    .await;
+    assert_eq!(raw(data(&copy, 4) + 0x50).await, 75 << 16);
+    assert_eq!(raw(data(&mine, 4) + 0x50).await, 50 << 16);
+}
+
+#[tokio::test]
+async fn quantum_collections_browse_and_copies() {
+    let g = crate::il2cpp::fake_quantum::game();
+    let (wu, items) = (g.weapon_user, g.items);
+    let t = setup_with(g.mem);
+    t.attach().await;
+    let w = "Runner::Frame.WeaponUser[PlayerInfo]";
+    let browse = async |p: &str| {
+        let (s, v) = t
+            .call(
+                "GET",
+                &format!("/api/unity/browse?path={}", urlencode(p)),
+                None,
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{p}: {v}");
+        v
+    };
+    let v = browse(w).await;
+    let member = |n: &str| {
+        v["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == n)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(member("weapons")["points"], "4 elements", "{v}");
+    assert_eq!(member("items")["points"], "3 items");
+    assert_eq!(member("empty")["open"], false);
+    assert_eq!(member("_weapons_")["points"], "16 elements");
+    // Named by what it holds, not the compiler's `<_weapons_>e__FixedBuffer`.
+    assert_eq!(member("_weapons_")["type"], "byte[16]");
+    let v = browse(&format!("{w}.items")).await;
+    assert_eq!(
+        (
+            v["kind"].as_str(),
+            v["length"].as_u64(),
+            v["capacity"].as_u64()
+        ),
+        (Some("list"), Some(3), Some(4))
+    );
+    let values: Vec<(&str, &str)> = v["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["name"].as_str().unwrap(), f["value"].as_str().unwrap()))
+        .collect();
+    assert_eq!(values, [("[0]", "11"), ("[1]", "22"), ("[2]", "33")]);
+    let v = browse(&format!("{w}.weapons")).await;
+    assert_eq!(v["fields"][3]["value"], "4", "{v}");
+    assert_eq!(v["kind"], "array", "a fixed buffer has a fixed length");
+
+    // Every copy: the same element in the other frame, through its own heap.
+    let read32 = async |a: u64| {
+        let (_, v) = t
+            .call("GET", &format!("/api/memory?address={a:#x}&length=4"), None)
+            .await;
+        let h = v["data"].as_str().unwrap().to_string();
+        let b: Vec<u8> = (0..4)
+            .map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        u32::from_le_bytes(b.try_into().unwrap())
+    };
+    for (p, at) in [
+        ("items[1]", items.map(|a| a + 4)),
+        ("weapons[2]", wu.map(|a| a + 8)),
+    ] {
+        let path = format!("{w}.{p}");
+        let (s, v) = t
+            .call(
+                "GET",
+                &format!("/api/unity/copies?path={}", urlencode(&path)),
+                None,
+            )
+            .await;
+        assert_eq!(
+            (s, v["count"].as_u64()),
+            (StatusCode::OK, Some(2)),
+            "{p}: {v}"
+        );
+        let (s, v) = t
+            .call(
+                "POST",
+                "/api/unity/browse",
+                Some(json!({"path": path, "value": "99", "copies": true})),
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{p}: {v}");
+        assert_eq!(v["changed"], 2, "{p}: {v}");
+        assert_eq!(read32(at[0]).await, 99, "{p}");
+        assert_eq!(read32(at[1]).await, 99, "{p} in the copy");
+    }
+    assert_eq!(read32(items[1]).await, 11, "other elements untouched");
+    let (s, _) = t
+        .call(
+            "GET",
+            &format!(
+                "/api/unity/browse?path={}",
+                urlencode(&format!("{w}.items[3]"))
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn quantum_list_edits() {
+    let g = crate::il2cpp::fake_quantum::game();
+    let items = g.items;
+    let t = setup_with(g.mem);
+    t.attach().await;
+    let w = "Runner::Frame.WeaponUser[PlayerInfo]";
+    let path = format!("{w}.items");
+    let read32 = async |a: u64| {
+        let (_, v) = t
+            .call("GET", &format!("/api/memory?address={a:#x}&length=4"), None)
+            .await;
+        let h = v["data"].as_str().unwrap().to_string();
+        let b: Vec<u8> = (0..4)
+            .map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        u32::from_le_bytes(b.try_into().unwrap())
+    };
+    // The `QListInternal`'s `_count` sits 0x30 before its elements in the fake heap.
+    let list = async |at: u64| {
+        let n = read32(at - 0x30).await;
+        let mut out = Vec::new();
+        for i in 0..4 {
+            out.push(read32(at + 4 * i).await);
+        }
+        (n, out)
+    };
+    let edit = async |action: &str, index: u64, to: u64, copies: bool| {
+        t.call(
+            "POST",
+            "/api/unity/list",
+            Some(
+                json!({"path": path, "action": action, "index": index, "to": to, "copies": copies}),
+            ),
+        )
+        .await
+    };
+    let (s, v) = t
+        .call(
+            "GET",
+            &format!("/api/unity/copies?path={}", urlencode(&path)),
+            None,
+        )
+        .await;
+    assert_eq!((s, v["count"].as_u64()), (StatusCode::OK, Some(2)), "{v}");
+
+    // Duplicate [0] at the end, in both frames' heaps.
+    let (s, v) = edit("add", 0, 0, true).await;
+    assert_eq!((s, v["changed"].as_u64()), (StatusCode::OK, Some(2)), "{v}");
+    for at in items {
+        assert_eq!(list(at).await, (4, vec![11, 22, 33, 11]));
+    }
+    // Full: the game would have to grow it.
+    let (s, v) = edit("add", 1, 0, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("full"), "{v}");
+    let (s, v) = edit("move", 1, 3, true).await;
+    assert_eq!((s, v["changed"].as_u64()), (StatusCode::OK, Some(2)), "{v}");
+    assert_eq!(list(items[1]).await, (4, vec![11, 33, 11, 22]));
+    // Remove: later elements move up, the freed place is cleared.
+    let (s, v) = edit("remove", 0, 0, true).await;
+    assert_eq!((s, v["changed"].as_u64()), (StatusCode::OK, Some(2)), "{v}");
+    for at in items {
+        assert_eq!(list(at).await, (3, vec![33, 11, 22, 0]));
+    }
+    let (s, _) = edit("remove", 3, 0, false).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "past the count");
+
+    // Without copies only the frame the path names; then the copy no longer matches.
+    edit("remove", 0, 0, false).await;
+    assert_eq!(list(items[0]).await, (2, vec![11, 22, 0, 0]));
+    assert_eq!(list(items[1]).await, (3, vec![33, 11, 22, 0]));
+    let (s, v) = edit("add", 1, 0, true).await;
+    assert_eq!((s, v["changed"].as_u64()), (StatusCode::OK, Some(1)), "{v}");
+    assert_eq!(list(items[0]).await, (3, vec![11, 22, 22, 0]));
+    assert_eq!(list(items[1]).await, (3, vec![33, 11, 22, 0]));
+
+    // A fixed array and a null `Ptr` are not lists to edit.
+    for p in ["weapons", "empty"] {
+        let (s, v) = t
+            .call(
+                "POST",
+                "/api/unity/list",
+                Some(json!({"path": format!("{w}.{p}"), "action": "add", "index": 0})),
+            )
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{p}: {v}");
+    }
+}

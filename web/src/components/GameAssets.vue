@@ -5,7 +5,7 @@ import InputText from 'openvue/inputtext'
 import Message from 'openvue/message'
 import Select from 'openvue/select'
 import { api, errorText, type GameAsset } from '../api'
-import { closeTool } from '../actions'
+import { browseUnity, closeTool } from '../actions'
 import { useDaemonStore } from '../stores/daemon'
 import { useToolsStore } from '../stores/tools'
 import HelpNote from './HelpNote.vue'
@@ -27,10 +27,6 @@ const items = ref<GameAsset[]>([])
 const shown = ref(0)
 const error = ref('')
 const loading = ref(false)
-
-// A page where no asset has a name from the game's text would repeat the asset column.
-const titled = computed(() => items.value.some((a) => a.title))
-const described = computed(() => items.value.some((a) => a.text))
 
 const kindOptions = computed(() => [
   { label: `Every kind (${total.value.toLocaleString()})`, value: '' },
@@ -118,7 +114,7 @@ async function copy(id: string) {
       <HelpNote lead="What a field that refers to an asset can hold, by kind.">
         The asset engine that recognised the game lists its assets; names and descriptions come from the game's
         own string tables (Unity's Localization package) when it uses them, matched to an asset by spelling. X stands
-        for a number the game fills in. Change an asset field in the Unity browser; the id is what it stores.
+        for a number the game fills in. Change an asset field in the Unity browser; the id is what it stores. Browse opens a loaded asset itself there (@id).
       </HelpNote>
       <div class="row">
         <div class="field">
@@ -136,19 +132,20 @@ async function copy(id: string) {
       <div v-if="items.length" class="table-scroll list">
         <table class="ut">
           <thead>
-            <tr><th v-if="titled" scope="col">Name</th><th scope="col">Asset</th><th v-if="described" scope="col">Description</th><th scope="col">Id</th></tr>
+            <tr><th scope="col">Asset</th><th scope="col">Id</th></tr>
           </thead>
           <tbody>
             <tr v-for="a in items" :key="a.id">
-              <td v-if="titled" class="name">
-                <template v-if="a.title">{{ a.title }}</template>
-                <span v-else class="muted" title="No name in the game's text">–</span>
-              </td>
               <td>
-                <span class="mono">{{ a.name }}</span>
-                <span v-if="a.class" class="muted small kind">{{ a.class }}</span>
+                <div class="what">
+                  <span v-if="a.title" class="name">{{ a.title }}</span>
+                  <span class="line">
+                    <span class="mono">{{ a.name }}</span>
+                    <span v-if="a.class" class="muted small"> · {{ a.class }}</span>
+                  </span>
+                  <span v-if="a.text" class="muted small desc">{{ a.text }}</span>
+                </div>
               </td>
-              <td v-if="described" class="desc">{{ a.text ?? '' }}</td>
               <td class="id">
                 <span class="mono muted small">{{ a.id }}</span>
                 <Button
@@ -157,6 +154,15 @@ async function copy(id: string) {
                   text
                   :aria-label="`Copy the id of ${a.title ?? a.name}`"
                   @click="copy(a.id)"
+                />
+                <Button
+                  v-if="a.class"
+                  label="Browse"
+                  size="small"
+                  text
+                  :aria-label="`Browse ${a.title ?? a.name}`"
+                  title="Open the asset's object in the Unity browser"
+                  @click="browseUnity('@' + a.id)"
                 />
               </td>
             </tr>
@@ -223,18 +229,22 @@ async function copy(id: string) {
   background: var(--p-content-background);
   font-size: var(--text-meta);
 }
+.what {
+  display: grid;
+  gap: 0.1rem;
+}
 .name {
   font-weight: 600;
 }
-.kind {
-  display: block;
+.line {
+  overflow-wrap: anywhere;
 }
 .desc {
-  min-width: 16rem;
-  max-width: 40rem;
+  max-width: 48rem;
 }
 .id {
   white-space: nowrap;
+  width: 1%;
 }
 @container assets (max-width: 40rem) {
   .ut thead {
@@ -249,8 +259,8 @@ async function copy(id: string) {
     border: 0;
     padding: 0.1rem 0;
   }
-  .desc {
-    min-width: 0;
+  .id {
+    width: auto;
   }
 }
 </style>

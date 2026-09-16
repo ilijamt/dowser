@@ -8,6 +8,7 @@ import { can, findPointers, findWhat, viewMemory } from '../actions'
 import { isText, pointerExpr, watchSize } from '../format'
 import { useGroupedDrag } from '../composables/groups'
 import { useGuard } from '../composables/guard'
+import { ask } from '../composables/ask'
 import { coarse } from '../composables/pointer'
 import { refocus } from '../composables/refocus'
 import { useDaemonStore } from '../stores/daemon'
@@ -20,6 +21,8 @@ import VarList from './VarList.vue'
 import WatchRow from './WatchRow.vue'
 
 const w = useWatchStore()
+// The description column fits the longest description (in characters, up to a limit), so
+// none is cut off; longer ones show in full in their tooltip.
 const daemon = useDaemonStore()
 const dialog = ref(false)
 const editing = ref<WatchItem | null>(null)
@@ -53,6 +56,22 @@ function openMenu(e: Event, it: WatchItem, at: HTMLElement) {
 }
 
 const { undoable } = useGuard()
+
+// One value for every address of a group (copies of a value, or the same stat on several
+// characters), each written as its own type; unresolved ones are left out.
+async function setAll(name: string, entries: WatchItem[]) {
+  const live = entries.filter((it) => it.address !== null)
+  const n = live.length
+  const v = await ask({
+    title: `Set every value in ${name}`,
+    label: 'Value',
+    value: live[0]?.value ?? '',
+    ok: n === 1 ? 'Write it' : `Write to all ${n}`,
+    hint: `Written to its ${n} ${n === 1 ? 'address' : 'addresses'}, each as its own type` +
+      (n < entries.length ? `; ${entries.length - n} not resolved now are left out.` : '.'),
+  })
+  if (v?.trim()) await w.setAll(live, v.trim())
+}
 
 // Cheat Engine toggles a freeze with Space on the selected row; here a row's fields take Space,
 // so it is Alt+Enter, next to Alt+Up/Down.
@@ -102,6 +121,29 @@ const menuItems = computed<MenuItem[]>(() => {
   return items
 })
 
+// A group's actions in a menu of their own, so its header reads as a heading.
+const groupMenu = ref<InstanceType<typeof Menu> | null>(null)
+const groupFor = ref<{ name: string; items: WatchItem[] } | null>(null)
+const groupOpen = ref(false)
+function openGroupMenu(e: Event, sec: { name: string; items: WatchItem[] }) {
+  const same = groupOpen.value && groupFor.value?.name === sec.name
+  groupFor.value = sec
+  if (same) groupMenu.value?.hide()
+  else groupMenu.value?.show(e)
+}
+const groupItems = computed<MenuItem[]>(() => {
+  const g = groupFor.value
+  if (!g) return []
+  return [
+    { label: 'Set all…', disabled: !g.items.some((it) => it.address !== null), command: () => void setAll(g.name, g.items) },
+    { label: 'Rename…', command: () => void renameGroup(g.name) },
+    { label: 'Ungroup', command: () => setGroup(g.name, '') },
+  ]
+})
+// Entries whose location does not lead anywhere now (a restarted game, a menu not yet open).
+const lost = (items: WatchItem[]) => items.filter((it) => it.address === null).length
+const LOST_TITLE = 'Their pointers or named steps lead nowhere now; they resolve by themselves once the game has them again.'
+
 onMounted(() => w.start())
 onUnmounted(() => w.stop())
 
@@ -139,6 +181,16 @@ const {
     <VarList />
     <div class="table-scroll">
       <table class="wl">
+        <!-- Fixed widths, so long descriptions and addresses wrap or shorten instead of pushing
+             Value, Freeze and the menu out of the card. -->
+        <colgroup>
+          <col class="w-label" />
+          <col />
+          <col class="w-type" />
+          <col class="w-value" />
+          <col class="w-freeze" />
+          <col class="w-more" />
+        </colgroup>
         <thead>
           <tr>
             <th scope="col">Description</th>
@@ -169,17 +221,27 @@ const {
                   {{ sec.name || 'No group' }}
                   <span class="muted count">{{ sec.items.length }}</span>
                 </button>
-                <template v-if="sec.name">
-                  <Button label="Rename" size="small" text severity="secondary" @click="renameGroup(sec.name)" />
-                  <Button
-                    label="Ungroup"
-                    size="small"
-                    text
-                    severity="secondary"
-                    title="Move its addresses out of the group"
-                    @click="setGroup(sec.name, '')"
-                  />
-                </template>
+                <span v-if="lost(sec.items)" class="muted count" :title="LOST_TITLE">
+                  {{ lost(sec.items) }} of {{ sec.items.length }} not resolved
+                </span>
+                <Button
+                  v-if="sec.name"
+                  size="small"
+                  text
+                  severity="secondary"
+                  class="more gmore"
+                  :aria-label="`Actions for group ${sec.name}`"
+                  aria-haspopup="menu"
+                  :aria-expanded="groupOpen && groupFor?.name === sec.name"
+                  title="Set all, rename, ungroup"
+                  @click="openGroupMenu($event, sec)"
+                >
+                  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="currentColor">
+                    <circle cx="3" cy="8" r="1.5" />
+                    <circle cx="8" cy="8" r="1.5" />
+                    <circle cx="13" cy="8" r="1.5" />
+                  </svg>
+                </Button>
               </div>
             </th>
           </tr>
@@ -226,6 +288,14 @@ const {
       @show="menuOpen = true"
       @hide="menuOpen = false"
     />
+    <Menu
+      ref="groupMenu"
+      :model="groupItems"
+      popup
+      :aria-label="groupFor ? `Actions for group ${groupFor.name}` : undefined"
+      @show="groupOpen = true"
+      @hide="groupOpen = false"
+    />
     <HelpNote v-if="w.items.length > 1 && coarse" lead="Reorder from an entry's actions menu (…).">
       Move up and Move down move it within its group; Move to group… puts it in another group or a new one.
     </HelpNote>
@@ -240,6 +310,22 @@ const {
 .wl {
   width: 100%;
   border-collapse: collapse;
+  table-layout: fixed;
+}
+.w-label {
+  width: 30%;
+}
+.w-type {
+  width: 6.5rem;
+}
+.w-value {
+  width: 8rem;
+}
+.w-freeze {
+  width: 4.25rem;
+}
+.w-more {
+  width: 3rem;
 }
 .wl th,
 .wl td {
@@ -277,6 +363,17 @@ const {
 .count {
   font-weight: 400;
 }
+.gmore {
+  margin-left: auto;
+}
+/* Docked, the table scrolls inside the card: a shadow on its bottom edge says entries are
+   hidden below; the cover at the end of the list scrolls in over it. */
+.watch > .table-scroll {
+  background:
+    linear-gradient(transparent, var(--p-content-background) 60%) center bottom / 100% 2.5rem no-repeat local,
+    radial-gradient(farthest-side at 50% 100%, color-mix(in srgb, var(--p-text-color) 25%, transparent), transparent)
+      center bottom / 100% 0.75rem no-repeat scroll;
+}
 @media (pointer: coarse) {
   .toggle {
     min-height: 40px;
@@ -304,11 +401,13 @@ const {
   box-shadow: inset 0 -1px 0 var(--p-content-border-color);
 }
 /* Narrow card: entries stack (WatchRow), so the column headers no longer line up with anything. */
+/* Very narrow: the heading on a line of its own, its actions together under it. */
 @container watch (max-width: 30rem) {
-  /* The heading on a line of its own, its actions together under it. */
   .toolbar > h2 {
     flex-basis: 100%;
   }
+}
+@container watch (max-width: 40rem) {
   .wl,
   .wl tbody {
     display: block;

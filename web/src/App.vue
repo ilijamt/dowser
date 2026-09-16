@@ -27,6 +27,7 @@ import { useModulesStore } from './stores/modules'
 import { SECTIONS, closeTool, reveal } from './actions'
 import { steady } from './poll'
 import { UNDO_GROUP, forgetUndo, takeUndo, useGuard, type UndoDetail } from './composables/guard'
+import { hints } from './composables/hints'
 import { MOD, isTyping, modKey, overlayOpen, useKeys } from './composables/shortcuts'
 
 const s = useSessionStore()
@@ -100,10 +101,12 @@ function kill(e: Event) {
 }
 
 const undoDetail = (m: ToastMessageOptions) => m.detail as UndoDetail
-function undo(m: ToastMessageOptions) {
+async function undo(m: ToastMessageOptions, click = false) {
   forgetUndo(m)
   toast.remove(m)
-  void undoDetail(m).undo()
+  const d = undoDetail(m)
+  await d.undo()
+  if (click) d.refocus()
 }
 const undoKeys = MOD === '⌘' ? 'Meta+Z' : 'Control+Z'
 
@@ -118,7 +121,7 @@ useKeys((e) => {
     const m = takeUndo()
     if (!m) return
     e.preventDefault()
-    undo(m)
+    void undo(m)
   }
 })
 
@@ -171,6 +174,14 @@ watch(
           title="Release the process: drops results and the address list, stops freezing"
           @click="detach"
         />
+        <Button
+          :label="hints ? 'Hide hints' : 'Show hints'"
+          size="small"
+          severity="secondary"
+          text
+          title="The one-line explanations with More… under the cards' controls"
+          @click="hints = !hints"
+        />
       </div>
       <div class="controls">
         <Button
@@ -212,37 +223,35 @@ watch(
     <ProcessList />
   </main>
   <main v-else-if="s.connected" class="layout" :class="{ 'under-strip': paused }">
-    <section class="card searches" aria-labelledby="scan-heading">
-      <div class="scan-head">
-        <h2 id="scan-heading">Scan</h2>
-        <TabBar
-          class="search-tabs"
-          :tabs="tabs"
-          :active="scan.tab"
-          noun="Scan"
-          what="scan"
-          :describe="describe"
-          :brief="brief"
-          :running="daemon.status?.scanningTab"
-          running-title="Scanning"
-          kind="search"
-          new-title="Another independent search on this process, with its own results"
-          :close-disabled="scan.busy"
-          :close-loses="scanLoses"
-          @select="scan.select"
-          @add="scan.addTab()"
-          @rename="scan.renameTab"
-          @close="scan.closeTab"
-        />
-      </div>
-      <KeepAlive :max="8">
-        <ScanPanel :key="scan.tab" />
-      </KeepAlive>
-    </section>
-    <!-- The address list and the tools: side by side with the scan card from 1100px, one docked
-         pane on the right from 1600px. -->
-    <div class="dock" :class="{ 'with-tool': anyOpen }">
-      <WatchList class="side" />
+    <!-- The scan card and the tools under it; the address list beside them from 1100px. -->
+    <div class="work" :class="{ 'with-tool': anyOpen }">
+      <section class="card searches" aria-labelledby="scan-heading">
+        <div class="scan-head">
+          <h2 id="scan-heading">Scan</h2>
+          <TabBar
+            class="search-tabs"
+            :tabs="tabs"
+            :active="scan.tab"
+            noun="Scan"
+            what="scan"
+            :describe="describe"
+            :brief="brief"
+            :running="daemon.status?.scanningTab"
+            running-title="Scanning"
+            kind="search"
+            new-title="Another independent search on this process, with its own results"
+            :close-disabled="scan.busy"
+            :close-loses="scanLoses"
+            @select="scan.select"
+            @add="scan.addTab()"
+            @rename="scan.renameTab"
+            @close="scan.closeTab"
+          />
+        </div>
+        <KeepAlive :max="8">
+          <ScanPanel :key="scan.tab" />
+        </KeepAlive>
+      </section>
       <div v-if="offered.length" class="tools">
         <nav class="tools-bar" aria-label="Tools">
           <span v-for="g in toolGroups" :key="g.id" class="tool-group" role="group" :aria-labelledby="`tg-${g.id}`">
@@ -270,6 +279,7 @@ watch(
         </div>
       </div>
     </div>
+    <WatchList class="side" />
   </main>
   <main v-else>
     <ConnectForm />
@@ -281,6 +291,7 @@ watch(
     :group="UNDO_GROUP"
     position="bottom-left"
     :breakpoints="{ '600px': { width: 'calc(100vw - 2.5rem)' } }"
+    :close-button-props="{ autofocus: false }"
     @close="forgetUndo($event.message)"
     @life-end="forgetUndo($event.message)"
   >
@@ -294,7 +305,7 @@ watch(
           severity="secondary"
           :aria-keyshortcuts="undoKeys"
           :title="`Undo (${MOD}Z)`"
-          @click="undo(message)"
+          @click="undo(message, true)"
         />
       </div>
     </template>
@@ -423,11 +434,25 @@ watch(
 .layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: 'scan' 'side' 'tools';
   gap: 1rem;
   padding: 1rem;
 }
-.layout > * {
+.layout > *,
+.work > * {
   min-width: 0;
+}
+.work {
+  display: contents;
+}
+.searches {
+  grid-area: scan;
+}
+.tools {
+  grid-area: tools;
+}
+.side {
+  grid-area: side;
 }
 @media (max-width: 39.99rem) {
   .layout {
@@ -445,9 +470,6 @@ watch(
 .search-tabs {
   flex: 1 1 24rem;
   min-width: 0;
-}
-.dock {
-  display: contents;
 }
 .tools,
 .tool-cards {
@@ -474,8 +496,8 @@ watch(
 .tool-group > .muted {
   margin-right: 0.25rem;
 }
-/* Wide: the scan loop in the main column, the address list docked beside it. From 1100px,
-   so an 11-inch iPad in landscape (1194px) gets it too. */
+/* Wide: the scan loop and the tools in the main column, the address list docked beside them,
+   as tall as the window. From 1100px, so an 11-inch iPad in landscape (1194px) gets it too. */
 @media (min-width: 1100px) {
   .layout {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -483,14 +505,7 @@ watch(
     grid-template-areas: 'scan side' 'tools side';
     align-items: start;
   }
-  .searches {
-    grid-area: scan;
-  }
-  .tools {
-    grid-area: tools;
-  }
   .side {
-    grid-area: side;
     position: sticky;
     top: 1rem;
     max-height: calc(100dvh - 2rem);
@@ -501,56 +516,43 @@ watch(
     max-height: calc(100dvh - 4.75rem);
   }
 }
-/* Wider and tall enough: the scan card keeps the left column, and the right one becomes a
-   pane that stays in view: the address list on top, the tools under it, each scrolling on
-   its own, so an open tool no longer pushes the scan form off screen. A shorter window
-   cannot split its height in two usefully, so it keeps the layout above. */
+/* Wider and tall enough, while a tool is open: the left column becomes a pane of the window's
+   height, the scan card on top and the tool cards under it scrolling on their own, so an open
+   tool never pushes the scan form off screen. The scan card keeps its own height and gives
+   way only so the tools keep half the pane. A shorter window cannot split its height
+   usefully, so it keeps the layout above. */
 @media (min-width: 100rem) and (min-height: 56rem) {
   .layout {
     grid-template-rows: auto;
-    grid-template-areas: 'scan dock';
+    grid-template-areas: 'work side';
   }
-  .dock {
-    grid-area: dock;
+  .work {
+    grid-area: work;
     display: flex;
     flex-direction: column;
     gap: 1rem;
+  }
+  .work.with-tool {
     position: sticky;
     top: 1rem;
-    max-height: calc(100dvh - 2rem);
-    min-width: 0;
-  }
-  .under-strip .dock {
-    top: 3.75rem;
-    max-height: calc(100dvh - 4.75rem);
-  }
-  .dock > .side,
-  .under-strip .dock > .side {
-    position: static;
-    flex: 0 1 auto;
-    min-height: 0;
-    max-height: none;
-  }
-  .tools {
-    display: flex;
-    flex-direction: column;
-    flex: none;
-    gap: 1rem;
-  }
-  /* While a tool is open the pane fills the height. The address list keeps its own height
-     and gives way only when the tools would get less than 40% (it scrolls past that); the
-     tools take whatever the list leaves. */
-  .dock.with-tool {
     height: calc(100dvh - 2rem);
   }
-  .under-strip .dock.with-tool {
+  .under-strip .work.with-tool {
+    top: 3.75rem;
     height: calc(100dvh - 4.75rem);
   }
-  .dock.with-tool > .tools {
-    flex: 1 0 40%;
+  .with-tool > .searches {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow: auto;
+  }
+  .with-tool > .tools {
+    display: flex;
+    flex-direction: column;
+    flex: 1 0 50%;
     min-height: 0;
   }
-  .tool-cards {
+  .with-tool .tool-cards {
     min-height: 0;
     overflow: auto;
   }

@@ -15,6 +15,8 @@ pub enum ValueType {
     Uint64,
     Float32,
     Float64,
+    /// A 64-bit integer with 16 fraction bits (Q48.16, Photon Quantum's `FP`).
+    Fixed,
     /// Array of bytes, typed as hex with `??` wildcards: `12 ?? ab`.
     Bytes,
     /// Text, matched as its UTF-8 bytes.
@@ -33,7 +35,7 @@ impl ValueType {
             Self::Int16 | Self::Uint16 | Self::Utf16 => 2,
             Self::Int32 | Self::Uint32 | Self::Float32 => 4,
             // All: the largest, so an aligned range start suits every type.
-            Self::Int64 | Self::Uint64 | Self::Float64 | Self::All => 8,
+            Self::Int64 | Self::Uint64 | Self::Float64 | Self::Fixed | Self::All => 8,
         }
     }
 
@@ -230,6 +232,10 @@ macro_rules! with_type {
                 type $T = f64;
                 $body
             }
+            $crate::value::ValueType::Fixed => {
+                type $T = $crate::value::Fixed;
+                $body
+            }
             $crate::value::ValueType::Bytes
             | $crate::value::ValueType::Utf8
             | $crate::value::ValueType::Utf16
@@ -368,6 +374,106 @@ macro_rules! float_num {
     )*};
 }
 float_num!(f32, f64);
+
+/// A Q48.16 fixed-point number, kept as its raw integer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Fixed(pub i64);
+
+const FIXED_ONE: u128 = 1 << 16;
+
+/// `a × 65536 / scale`, rounded half away from zero (on the magnitude).
+fn to_raw(a: u128, scale: u128) -> u128 {
+    (a * FIXED_ONE + scale / 2) / scale
+}
+
+impl Num for Fixed {
+    const SIZE: usize = 8;
+    #[inline(always)]
+    fn load(b: &[u8]) -> Self {
+        Self(i64::load(b))
+    }
+    fn store(self, out: &mut [u8]) {
+        self.0.store(out)
+    }
+    #[inline(always)]
+    fn same(self, o: Self) -> bool {
+        self == o
+    }
+    #[inline(always)]
+    fn sub(self, o: Self) -> Self {
+        Self(self.0.wrapping_sub(o.0))
+    }
+    /// `t` carries the number of typed decimals, not a tolerance: half a unit of the
+    /// last digit is rarely a whole raw unit, so the bounds are worked out here.
+    fn band(v: Self, t: Self, r: Rounding) -> (Self, Self) {
+        let half = 0.5 * 10f64.powi(-(t.0 as i32)) * FIXED_ONE as f64;
+        let (v, unit) = (v.0 as f64, 2.0 * half);
+        let raw = |x: f64| Self(x as i64);
+        // Inclusive raw bounds; open ends step one raw unit inwards.
+        let incl = |lo: f64, hi: f64| (raw(lo.ceil()), raw(hi.floor()));
+        let open_lo = |x: f64| raw(x.floor() + 1.0);
+        let open_hi = |x: f64| raw(x.ceil() - 1.0);
+        match r {
+            Rounding::Rounded => incl(v - half, v + half),
+            Rounding::Extreme => (open_lo(v - unit), open_hi(v + unit)),
+            Rounding::Truncated if v < 0.0 => (open_lo(v - unit), raw(v)),
+            Rounding::Truncated => (raw(v), open_hi(v + unit)),
+        }
+    }
+    fn parse(s: &str) -> Result<(Self, Self), String> {
+        let t = s.trim();
+        let bad = || format!("{t:?} is not a number");
+        let range = || format!("{t:?} is out of range for fixed");
+        if t.contains(['e', 'E']) {
+            let v: f64 = t.parse().map_err(|_| bad())?;
+            let r = (v * FIXED_ONE as f64).round();
+            if !r.is_finite() || r.abs() >= i64::MAX as f64 {
+                return Err(range());
+            }
+            return Ok((Self(r as i64), Self(decimals(t) as i64)));
+        }
+        let (neg, rest) = split_sign(t);
+        let (int, frac) = rest.split_once('.').unwrap_or((rest, ""));
+        let digits = |d: &str| d.bytes().all(|b| b.is_ascii_digit());
+        if int.is_empty() && frac.is_empty() || !digits(int) || !digits(frac) {
+            return Err(bad());
+        }
+        // Keeps n × 65536 within a u128; more digits are below a raw unit or out of range.
+        if int.trim_start_matches('0').len() > 16 {
+            return Err(range());
+        }
+        let frac = &frac[..frac.len().min(16)];
+        let n: u128 = format!("{int}{frac}").parse().map_err(|_| range())?;
+        let mag = to_raw(n, 10u128.pow(frac.len() as u32));
+        let raw = if neg {
+            0i128
+                .checked_sub_unsigned(mag)
+                .filter(|&r| r >= i64::MIN as i128)
+        } else {
+            Some(mag as i128).filter(|&r| r <= i64::MAX as i128)
+        };
+        let raw = raw.ok_or_else(range)?;
+        Ok((Self(raw as i64), Self(decimals(t) as i64)))
+    }
+    /// The shortest decimal that parses back to the same raw value.
+    fn format(self) -> String {
+        let a = self.0.unsigned_abs() as u128;
+        let sign = if self.0 < 0 { "-" } else { "" };
+        for d in 0..=16u32 {
+            let scale = 10u128.pow(d);
+            let n = (a * scale + FIXED_ONE / 2) >> 16;
+            if to_raw(n, scale) != a {
+                continue;
+            }
+            let (i, f) = (n / scale, n % scale);
+            return match d {
+                0 => format!("{sign}{i}"),
+                _ => format!("{sign}{i}.{f:0w$}", w = d as usize),
+            };
+        }
+        unreachable!("16 decimals represent every raw value exactly")
+    }
+}
 
 /// `s` without a leading `0x` or `0X`.
 pub fn strip_0x(s: &str) -> &str {
@@ -556,6 +662,82 @@ mod tests {
         assert_eq!(
             parse_bytes(ValueType::Int16, "-2").unwrap(),
             vec![0xfe, 0xff]
+        );
+    }
+
+    #[test]
+    fn fixed_parses_and_formats_exactly() {
+        let raw = |s: &str| Fixed::parse(s).map(|(v, _)| v.0);
+        assert_eq!(raw("100"), Ok(6_553_600));
+        assert_eq!(raw("-0.5"), Ok(-32768));
+        assert_eq!(raw("97.5"), Ok(6_389_760));
+        assert_eq!(raw("0.00001"), Ok(1)); // 0.655 of a raw unit, rounded
+        assert_eq!(raw("1e2"), Ok(6_553_600));
+        assert_eq!(raw(".25"), Ok(16384));
+        assert!(Fixed::parse("1.2.3").is_err() && Fixed::parse("").is_err());
+        assert!(Fixed::parse("0x10").is_err() && Fixed::parse("-").is_err());
+        assert!(raw("140737488355328").unwrap_err().contains("out of range"));
+        assert_eq!(raw("140737488355327.99998"), Ok(i64::MAX));
+        assert_eq!(raw("-140737488355328"), Ok(i64::MIN));
+        assert!(raw("99999999999999999999999").is_err());
+        assert_eq!(Fixed::parse("97.5").unwrap().1, Fixed(1));
+
+        for (r, text) in [
+            (6_553_600, "100"),
+            (98304, "1.5"),
+            (-32768, "-0.5"),
+            (0, "0"),
+            (1, "0.00002"),
+            (-1, "-0.00002"),
+            (6554, "0.1"),
+        ] {
+            assert_eq!(Fixed(r).format(), text, "{r}");
+        }
+        // Every raw value reads back from its text.
+        for r in [
+            1,
+            3,
+            7,
+            6553,
+            65535,
+            65537,
+            123_456_789,
+            -98765,
+            i64::MAX,
+            i64::MIN,
+        ] {
+            assert_eq!(raw(&Fixed(r).format()), Ok(r), "{r}");
+        }
+        assert_eq!(
+            format_bytes(ValueType::Fixed, &6_389_760i64.to_le_bytes()),
+            "97.5"
+        );
+        assert_eq!(
+            parse_bytes(ValueType::Fixed, "-1").unwrap(),
+            (-65536i64).to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn fixed_tolerance_in_raw_units() {
+        let band = |s: &str, r: Rounding| {
+            let (v, t) = Fixed::parse(s).unwrap();
+            let (lo, hi) = Fixed::band(v, t, r);
+            (lo.0 as f64 / 65536.0, hi.0 as f64 / 65536.0)
+        };
+        assert_eq!(band("100", Rounding::Rounded), (99.5, 100.5));
+        let (lo, hi) = band("97.5", Rounding::Rounded);
+        assert!((97.45..97.4501).contains(&lo) && (97.5499..=97.55).contains(&hi));
+        let (lo, hi) = band("1.5", Rounding::Extreme);
+        assert!(lo > 1.4 && lo < 1.40002 && hi < 1.6 && hi > 1.59998);
+        let (lo, hi) = band("1.5", Rounding::Truncated);
+        assert!(lo == 1.5 && hi < 1.6 && hi > 1.59998);
+        let (lo, hi) = band("-1.5", Rounding::Truncated);
+        assert!(hi == -1.5 && lo > -1.6 && lo < -1.59998);
+        // Below a raw unit the value itself still matches.
+        assert_eq!(
+            Fixed::band(Fixed(5), Fixed(9), Rounding::Rounded),
+            (Fixed(5), Fixed(5))
         );
     }
 

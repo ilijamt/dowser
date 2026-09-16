@@ -1,5 +1,12 @@
 import { computed } from 'vue'
 
+/** Calls `fn` each time the browser tab is shown again. */
+export function onVisible(fn: () => void) {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') fn()
+  })
+}
+
 export interface PollOptions {
   /** Skip ticks while the browser tab is hidden. */
   visibleOnly?: boolean
@@ -36,8 +43,8 @@ export function usePoll(fn: () => Promise<unknown> | void, ms: number | (() => n
 
   // Back in view: refresh at once instead of after the rest of the interval.
   if (opts.visibleOnly)
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState !== 'visible' || !active || !skipped || calling) return
+    onVisible(() => {
+      if (!active || !skipped || calling) return
       clearTimeout(timer)
       void tick(run)
     })

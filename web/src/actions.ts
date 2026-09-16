@@ -73,6 +73,13 @@ export async function findWhat(address: string, type: ValueType, kind: TraceKind
   void reveal('trace')
 }
 
+/** Opens the Unity browser (in the Unity classes card) at a named path, such as `@<asset id>`. */
+export function browseUnity(path: string) {
+  if (!can.unity) return
+  useToolsStore().browse = path
+  void reveal('unity')
+}
+
 /** Adds an entry to the address list: an address, `module+offset` or `$var`, with pointer offsets. */
 export function addToList(base: string, type: ValueType, offsets?: string[]) {
   return useWatchStore().add(base, type, '', offsets)

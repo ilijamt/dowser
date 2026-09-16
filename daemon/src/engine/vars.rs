@@ -138,6 +138,12 @@ impl Engine {
                 .clone();
             (items, t.mem.clone(), mods)
         };
+        if items
+            .iter()
+            .any(|(_, l)| super::unity::uses_asset(l, &Vars::new()))
+        {
+            self.ready_assets();
+        }
         items
             .into_iter()
             .map(|(mut item, l)| {

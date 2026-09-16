@@ -211,7 +211,8 @@ function focusValue() {
   } else submitButton.value?.$el.focus()
 }
 const idle = (el: Element | null) => !el || el === document.body
-onMounted(() => idle(document.activeElement) && focusValue())
+// A tab just opened with New tab: its value is where the user goes next.
+onMounted(() => (idle(document.activeElement) || document.activeElement?.closest('[data-new-tab]')) && focusValue())
 
 // On a touch screen the tap that brings up the keyboard also places the caret, which undoes
 // the selection above, so the next value would be appended to the old one. The first tap after
@@ -494,7 +495,7 @@ async function submit() {
     </Message>
 
     <div class="progress">
-      <ProgressBar :value="scan.busy ? pct : 0" :show-value="false" class="bar" aria-label="Scan progress" />
+      <ProgressBar v-if="scan.busy" :value="pct" :show-value="false" class="bar" aria-label="Scan progress" />
       <span role="status">{{ attached ? summary : '' }}</span>
       <KeysHelp class="keys" />
     </div>

@@ -5,12 +5,20 @@ import { usePoll } from '../poll'
 import { useDaemonStore } from './daemon'
 import { useSessionStore } from './session'
 
+const SECONDS_KEY = 'dowser.traceSeconds'
+const clampSeconds = (n: unknown) =>
+  typeof n === 'number' && Number.isFinite(n) ? Math.min(60, Math.max(1, Math.round(n))) : 10
+
 // Find what writes / accesses: one watch at a time, results kept on the daemon until cleared.
 export const useTraceStore = defineStore('trace', () => {
   const session = useSessionStore()
   const daemon = useDaemonStore()
   const view = ref<TraceView | null>(null)
-  const seconds = ref(10)
+  /** How long new watches run; remembered, since a game often needs more than the default. */
+  const seconds = ref<number | null>(clampSeconds(Number(localStorage.getItem(SECONDS_KEY) ?? 10)))
+  watch(seconds, (n) => {
+    if (n != null) localStorage.setItem(SECONDS_KEY, String(clampSeconds(n)))
+  })
   const running = computed(() => daemon.job === 'trace')
   /** Seconds left while running. */
   const left = computed(() =>
@@ -47,9 +55,13 @@ export const useTraceStore = defineStore('trace', () => {
 
   const start = (address: string, size: number, kind: TraceKind) =>
     daemon.act(async () => {
-      await api.startTrace(address, size, kind, seconds.value)
+      await api.startTrace(address, size, kind, clampSeconds(seconds.value))
       await load()
     }, 'trace')
+  /** The last watch again (same address and size), as writes or accesses. */
+  async function again(kind: TraceKind) {
+    if (view.value) await start(view.value.address, view.value.size, kind)
+  }
   const stop = () => daemon.stopJob()
   const clear = () =>
     daemon.act(async () => {
@@ -57,5 +69,5 @@ export const useTraceStore = defineStore('trace', () => {
       view.value = null
     }, 'trace')
 
-  return { view, seconds, running, left, load, start, stop, clear }
+  return { view, seconds, running, left, load, start, again, stop, clear }
 })

@@ -1,5 +1,5 @@
-//! The one background job that may run at a time: a value scan, a pointer job or find
-//! what writes.
+//! The one background job that may run at a time: a value scan, a pointer job, find
+//! what writes or applying an edit preset.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -17,6 +17,7 @@ pub(super) enum Job {
     },
     #[cfg(feature = "debugger")]
     Trace,
+    Preset,
 }
 
 impl Job {
@@ -28,6 +29,7 @@ impl Job {
                 Job::Pointers { .. } => "a pointer scan is running; stop it first",
                 #[cfg(feature = "debugger")]
                 Job::Trace => "find what writes is running; stop it first",
+                Job::Preset => "a preset is being applied; stop it first",
             }
             .into(),
         )
@@ -40,6 +42,7 @@ impl Job {
             Job::Pointers { .. } => "pointers",
             #[cfg(feature = "debugger")]
             Job::Trace => "trace",
+            Job::Preset => "preset",
         }
     }
 
