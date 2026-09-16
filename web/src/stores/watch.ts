@@ -1,11 +1,12 @@
 import { defineStore } from 'pinia'
 import { ref, watch } from 'vue'
-import { api, errorText, type CatchWhen, type NewWatch, type Preset, type ValueType, type VarItem, type WatchItem, type WatchPatch } from '../api'
+import { api, errorText, saveBlob, type CatchWhen, type CtReport, type CtScript, type NewWatch, type Preset, type ValueType, type VarItem, type WatchItem, type WatchPatch } from '../api'
 import { useSavedFiles } from '../composables/savedFiles'
 import { isText, pointerExpr } from '../format'
 import { onVisible, reconcile, usePoll } from '../poll'
 import { useDaemonStore } from './daemon'
 import { useSessionStore } from './session'
+import { useStructStore } from './structs'
 
 export const useWatchStore = defineStore('watch', () => {
   const session = useSessionStore()
@@ -30,12 +31,15 @@ export const useWatchStore = defineStore('watch', () => {
     stop()
     void poll.start()
     void loadPresets()
+    void loadScripts()
   }
   function stop() {
     poll.stop()
     items.value = []
     vars.value = []
     presets.value = []
+    scripts.value = []
+    ctReport.value = null
     recording.value = null
   }
 
@@ -183,13 +187,57 @@ export const useWatchStore = defineStore('watch', () => {
   const loadFile = (name: string) =>
     mutate(async () => {
       await api.loadWatch(name)
-      await loadPresets()
+      await Promise.all([loadPresets(), loadScripts(), useStructStore().loadDefs()])
     })
+  // Cheat Engine tables: their scripts are kept as text with the list (never run); the last
+  // import's or export's report shows in the card until closed.
+  const scripts = ref<CtScript[]>([])
+  const ctReport = ref<CtReport | null>(null)
+  async function loadScripts() {
+    if (!daemon.has('files') || !daemon.proc) {
+      scripts.value = []
+      return
+    }
+    try {
+      scripts.value = await api.ctScripts()
+    } catch (e) {
+      session.report(e, 'watch')
+    }
+  }
+  watch(
+    () => daemon.proc?.pid,
+    () => {
+      ctReport.value = null
+      void loadScripts()
+    },
+  )
+  const importCt = (file: Blob, append: boolean) =>
+    mutate(async () => {
+      ctReport.value = null
+      try {
+        ctReport.value = await api.importCt(file, append)
+      } finally {
+        await loadScripts()
+      }
+    })
+  const exportCt = () =>
+    mutate(async () => {
+      ctReport.value = null
+      const x = await api.exportCt()
+      saveBlob(new Blob([x.content], { type: 'application/xml' }), x.name)
+      ctReport.value = x.report
+    })
+  const clearScripts = () =>
+    mutate(async () => {
+      await api.clearCtScripts()
+      await loadScripts()
+    })
+
   const deleteFile = (name: string) =>
     mutate(async () => {
       await api.deleteFile('watch', name)
       await loadFiles()
     })
 
-  return { items, vars, presets, recording, loadPresets, setPreset, deletePreset, record, added, addedNote, addMany, setVar, deleteVar, restoreVar, setCatch, installCatch, uninstallCatch, files, filesError, start, stop, load, loadFiles, add, put, patch, setAll, remove, restore, arrange, save, loadFile, deleteFile }
+  return { scripts, ctReport, importCt, exportCt, clearScripts, items, vars, presets, recording, loadPresets, setPreset, deletePreset, record, added, addedNote, addMany, setVar, deleteVar, restoreVar, setCatch, installCatch, uninstallCatch, files, filesError, start, stop, load, loadFiles, add, put, patch, setAll, remove, restore, arrange, save, loadFile, deleteFile }
 })

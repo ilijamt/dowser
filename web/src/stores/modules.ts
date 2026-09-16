@@ -60,12 +60,12 @@ export const useModulesStore = defineStore('modules', () => {
   )
 
   /** The game's engine, told by the libraries it maps; `tools` when dowser has tools for it
-   * (IL2CPP under Wine: `GameAssembly.dll`). Null when nothing is recognised. */
+   * (IL2CPP: `GameAssembly.dll` under Wine, `GameAssembly.so` native). Null when nothing is
+   * recognised. */
   const engine = computed<Engine | null>(() => {
     const names = new Set(list.value.map((m) => m.name.toLowerCase()))
     const has = (...n: string[]) => n.some((x) => names.has(x))
-    if (has('gameassembly.dll')) return { name: 'Unity', runtime: 'IL2CPP', tools: true }
-    if (has('gameassembly.so')) return { name: 'Unity', runtime: 'IL2CPP', tools: false }
+    if (has('gameassembly.dll', 'gameassembly.so')) return { name: 'Unity', runtime: 'IL2CPP', tools: true }
     if (has('unityplayer.dll', 'unityplayer.so')) {
       const mono = has('mono-2.0-bdwgc.dll', 'mono.dll', 'libmonobdwgc-2.0.so', 'libmono.so')
       return { name: 'Unity', runtime: mono ? 'Mono' : undefined, tools: false }

@@ -1,13 +1,14 @@
 import { defineStore } from 'pinia'
 import { reactive, ref } from 'vue'
 
-export type Tool = 'memory' | 'pointers' | 'trace' | 'unity' | 'assets'
+export type Tool = 'memory' | 'struct' | 'pointers' | 'trace' | 'unity' | 'assets'
 
-// The tool cards (memory viewer, pointer scan, find what writes, Unity classes, Unity assets) open on demand; a closed
+// The tool cards (memory viewer, structure dissector, pointer scan, find what writes, Unity classes, Unity assets) open on demand; a closed
 // card stays mounted, so it keeps its state.
 export const useToolsStore = defineStore('tools', () => {
   const open = reactive<Record<Tool, boolean>>({
     memory: false,
+    struct: false,
     pointers: false,
     trace: false,
     unity: false,
@@ -15,5 +16,7 @@ export const useToolsStore = defineStore('tools', () => {
   })
   // A path another card asked the Unity browser to open; the Unity card takes it.
   const browse = ref<string | null>(null)
-  return { open, browse }
+  // A code address (and the register likely meant) another card asked the Variables form to catch; the form takes it.
+  const catchAt = ref<{ code: string; register?: string } | null>(null)
+  return { open, browse, catchAt }
 })

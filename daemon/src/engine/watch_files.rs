@@ -4,8 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use super::presets::{Preset, import_presets};
 use super::saved::{Kind, file_error};
+use super::structs::{StructDef, import_structs};
 use super::vars::{Catches, SavedVar, import_vars};
 use super::{Engine, Error, Result, Watch};
+use crate::ct::{MAX_SCRIPTS, Script};
 use crate::files;
 use crate::location::{Location, Vars};
 
@@ -41,6 +43,11 @@ enum File {
         entries: Vec<Saved>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         presets: Vec<Preset>,
+        /// Scripts from imported Cheat Engine tables, kept as text.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        scripts: Vec<Script>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        structs: Vec<StructDef>,
     },
     Entries(Vec<Saved>),
 }
@@ -54,21 +61,36 @@ struct Entry {
 }
 
 /// Reads and checks a saved address list and its variables.
-type Parsed = (Vec<Entry>, Vars, Catches, Vec<Preset>);
+type Parsed = (
+    Vec<Entry>,
+    Vars,
+    Catches,
+    Vec<Preset>,
+    Vec<Script>,
+    Vec<StructDef>,
+);
 
 fn parse_list(text: &[u8], name: &str) -> Result<Parsed> {
     let file: File = serde_json::from_slice(text)
         .map_err(|e| Error::BadRequest(format!("{name:?} is not an address list: {e}")))?;
-    let (saved_vars, list, presets) = match file {
+    let (saved_vars, list, presets, scripts, structs) = match file {
         File::WithVars {
             vars,
             entries,
             presets,
-        } => (vars, entries, presets),
-        File::Entries(entries) => (Vec::new(), entries, Vec::new()),
+            scripts,
+            structs,
+        } => (vars, entries, presets, scripts, structs),
+        File::Entries(entries) => (Vec::new(), entries, Vec::new(), Vec::new(), Vec::new()),
     };
+    if scripts.len() > MAX_SCRIPTS {
+        return Err(Error::BadRequest(format!(
+            "{name:?} holds more than {MAX_SCRIPTS} scripts"
+        )));
+    }
     let (vars, catches) = import_vars(saved_vars, name)?;
     let presets = import_presets(presets, name)?;
+    let structs = import_structs(structs, name)?;
     if list.len() > MAX_ENTRIES {
         return Err(Error::BadRequest(format!(
             "{name:?} holds more than {MAX_ENTRIES} entries"
@@ -101,7 +123,7 @@ fn parse_list(text: &[u8], name: &str) -> Result<Parsed> {
             group,
         });
     }
-    Ok((entries, vars, catches, presets))
+    Ok((entries, vars, catches, presets, scripts, structs))
 }
 
 /// Checks an uploaded address list.
@@ -114,7 +136,12 @@ impl Engine {
     pub fn save_watch(&self, name: &str) -> Result<()> {
         let st = self.lock();
         let (path, name) = self.saved_path(&st, Kind::Watch, name)?;
-        if st.watch.is_empty() && st.vars.is_empty() && st.presets.is_empty() {
+        if st.watch.is_empty()
+            && st.vars.is_empty()
+            && st.presets.is_empty()
+            && st.scripts.is_empty()
+            && st.structs.is_empty()
+        {
             return Err(Error::BadRequest("the watch list is empty".into()));
         }
         let list: Vec<Saved> = st
@@ -130,13 +157,19 @@ impl Engine {
                 frozen: w.frozen.as_ref().map(|b| format_bytes(w.ty, b)),
             })
             .collect();
-        let file = if st.vars.is_empty() && st.presets.is_empty() {
+        let file = if st.vars.is_empty()
+            && st.presets.is_empty()
+            && st.scripts.is_empty()
+            && st.structs.is_empty()
+        {
             File::Entries(list)
         } else {
             File::WithVars {
                 vars: st.export_vars(),
                 entries: list,
                 presets: st.presets.clone(),
+                scripts: st.scripts.clone(),
+                structs: st.structs.clone(),
             }
         };
         drop(st);
@@ -156,7 +189,7 @@ impl Engine {
             (path, name, st.target()?.mem.clone())
         };
         let text = std::fs::read(&path).map_err(|e| file_error(name, "opening", e))?;
-        let (entries, vars, catches, presets) = parse_list(&text, name)?;
+        let (entries, vars, catches, presets, scripts, structs) = parse_list(&text, name)?;
         let mut st = self.lock();
         // Read outside the lock: the game may have been switched meanwhile.
         if !st
@@ -189,6 +222,8 @@ impl Engine {
         st.vars = vars;
         st.catchers.defs = catches;
         st.presets = presets;
+        st.scripts = scripts;
+        st.structs = structs;
         Ok(n)
     }
 }

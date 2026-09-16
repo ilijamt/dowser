@@ -72,6 +72,24 @@ export interface PointerTargets {
   targets: { address: string; count: number }[]
 }
 
+/** What importing or exporting a Cheat Engine table did. */
+export interface CtReport {
+  imported?: number
+  exported?: number
+  /** Auto Assembler scripts kept as text (never run) or written back. */
+  scripts: number
+  skipped: { name: string; reason: string }[]
+  /** Entries whose base is a symbol from a table's script, not a module: they never resolve. */
+  unresolved: string[]
+  notes: string[]
+}
+
+/** An Auto Assembler script from an imported table: text only, never run. */
+export interface CtScript {
+  name: string
+  script: string
+}
+
 export interface SavedFile {
   name: string
   size: number
@@ -181,6 +199,89 @@ export interface MemoryView {
   pointerSize: number
 }
 
+/** A structure dissector field's type: a value type (not `all`) or a pointer. */
+export type FieldType = Exclude<ValueType, 'all'> | 'pointer'
+
+/** A field of a user structure. */
+export interface StructField {
+  offset: string
+  name?: string
+  type: FieldType
+  /** Bytes and strings: their size. */
+  length?: number
+  /** The structure a pointer leads to. */
+  struct?: string
+}
+
+export interface StructDef {
+  name: string
+  fields: StructField[]
+}
+
+/** Where a pointer field leads. */
+export interface PointerTarget {
+  address: string
+  kind: 'code' | 'data'
+  static?: string
+  /** The IL2CPP class of the object there. */
+  object?: string
+  /** The IL2CPP class it is. */
+  class?: string
+  /** A System.String's text. */
+  string?: string
+}
+
+export interface DissectField {
+  offset: string
+  size: number
+  type: FieldType
+  name?: string
+  /** Fixed by the structure, not guessed. */
+  defined: boolean
+  struct?: string
+  /** The bytes differ between the addresses compared. */
+  differs: boolean
+  /** Other readings of the first address's bytes. */
+  candidates: { type: FieldType; text: string }[]
+  /** One per address; text null where unreadable. */
+  cells: { text: string | null; target?: PointerTarget }[]
+}
+
+export interface Dissection {
+  pointerSize: number
+  length: number
+  columns: { address: string | null; error?: string }[]
+  fields: DissectField[]
+}
+
+/** One instruction of the memory viewer's disassembly. */
+export interface CodeRow {
+  address: string
+  /** `module+offset` inside a module's image. */
+  static?: string
+  /** Hex, space-separated; "??" for bytes that could not be read. */
+  bytes: string
+  /** Intel syntax; "??" for unreadable bytes, "(bad)" for a byte that starts no instruction. */
+  text: string
+  len: number
+  /** Where a branch or call goes (also through a fixed pointer slot). */
+  target?: string
+  targetStatic?: string
+  /** A memory operand's fixed address (RIP-relative or absolute), and its size in bytes. */
+  operand?: string
+  operandStatic?: string
+  operandSize?: number
+  /** The register a catcher here most likely keeps: the memory operand's base, else a register operand. */
+  register?: string
+}
+
+export interface Disassembly {
+  address: string
+  /** The address right after the last row. */
+  next: string
+  items: CodeRow[]
+}
+
 /** A named set of Unity browser writes, applied together (a loadout, say). */
 export interface Preset {
   name: string
@@ -242,6 +343,10 @@ export interface UnityInfo {
   version: number
   classes: number
   loaded: number
+  /** `windows`: GameAssembly.dll under Proton; `linux`: GameAssembly.so, a native build. */
+  platform: 'windows' | 'linux'
+  /** The register holding a method's first argument (`this`) as it starts: rcx or rdi. */
+  firstArg: string
 }
 
 export interface UnityClassItem {
@@ -560,13 +665,18 @@ async function request<T>(method: string, path: string, body?: unknown, timeout?
   return (text ? JSON.parse(text) : undefined) as T
 }
 
-export type SavedKind = 'watch' | 'pointers'
+export type SavedKind = 'watch' | 'pointers' | 'scans'
 
 /** Saves a saved list from the Deck to the browser's downloads. */
 async function downloadSaved(kind: SavedKind, name: string) {
   const res = await send('GET', `/api/files/${kind}/${encodeURIComponent(name)}/content`, undefined, undefined, 0)
   const file = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1] ?? name
-  const url = URL.createObjectURL(await res.blob())
+  saveBlob(await res.blob(), file)
+}
+
+/** Puts `blob` in the browser's downloads as `file`. */
+export function saveBlob(blob: Blob, file: string) {
+  const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
   a.download = file
@@ -606,6 +716,24 @@ export const api = {
     request<Results>('GET', `/api/results?offset=${offset}&limit=${limit}${t(tab, '&')}`),
   memory: (address: string, length: number) =>
     request<MemoryView>('GET', `/api/memory?address=${encodeURIComponent(address)}&length=${length}`),
+  /** `count` instructions at `address`, the first up to `before` of them the ones leading to it. */
+  /** The memory at each address as fields, guessed around structure `struct`; `offsets` are pointers followed first. */
+  dissect: (addresses: string[], o: { length?: number; struct?: string | null; offsets?: string[] }) =>
+    request<Dissection>('POST', '/api/memory/struct', {
+      addresses,
+      length: o.length,
+      struct: o.struct ?? undefined,
+      offsets: o.offsets ?? [],
+    }),
+  structs: () => request<StructDef[]>('GET', '/api/structs'),
+  setStruct: (name: string, fields: StructField[]) =>
+    request<void>('PUT', `/api/structs/${encodeURIComponent(name)}`, { fields }),
+  deleteStruct: (name: string) => request<void>('DELETE', `/api/structs/${encodeURIComponent(name)}`),
+  disasm: (address: string, count: number, before = 0) =>
+    request<Disassembly>(
+      'GET',
+      `/api/memory/disasm?address=${encodeURIComponent(address)}&count=${count}&before=${before}`,
+    ),
   write: (address: string, type: ValueType, value: string) =>
     request<void>('POST', '/api/write', { address, type, value }),
   watch: () => request<WatchItem[]>('GET', '/api/watch'),
@@ -630,12 +758,24 @@ export const api = {
   rescanPointers: (tab: number, by: { address: string; seconds?: number } | { type: ValueType; value: string }) =>
     request<void>('POST', `/api/pointers/rescan?tab=${tab}`, by),
   clearPointers: (tab: number) => request<void>('DELETE', `/api/pointers?tab=${tab}`),
+  // Saved results can be gigabytes: no time limit.
+  saveScanFile: (tab: number | undefined, name: string) =>
+    request<void>('POST', `/api/files/scans${t(tab)}`, { name }, 0),
+  loadScanFile: (tab: number | undefined, name: string) =>
+    request<{ kept: number; dropped: number }>('POST', `/api/files/scans/load${t(tab)}`, { name }, 0),
   saveWatch: (name: string) => request<void>('POST', '/api/files/watch', { name }),
   loadWatch: (name: string) => request<{ loaded: number }>('POST', '/api/files/watch/load', { name }),
   files: (kind: SavedKind) => request<SavedFile[]>('GET', `/api/files/${kind}`),
   deleteFile: (kind: SavedKind, name: string) =>
     request<void>('DELETE', `/api/files/${kind}/${encodeURIComponent(name)}`),
   downloadSaved,
+  importCt: (file: Blob, append: boolean) =>
+    send('POST', `/api/ct/import?mode=${append ? 'append' : 'replace'}`, file, 'application/xml', 0).then(
+      (r) => r.json() as Promise<CtReport>,
+    ),
+  exportCt: () => request<{ name: string; content: string; report: CtReport }>('GET', '/api/ct/export'),
+  ctScripts: () => request<CtScript[]>('GET', '/api/ct/scripts'),
+  clearCtScripts: () => request<void>('DELETE', '/api/ct/scripts'),
   uploadSaved: (kind: SavedKind, name: string, file: Blob) =>
     send('PUT', `/api/files/${kind}/${encodeURIComponent(name)}/content`, file, 'application/octet-stream', 0),
   unity: () => request<UnityInfo>('GET', '/api/unity'),

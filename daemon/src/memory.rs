@@ -45,6 +45,26 @@ pub trait Memory: Send + Sync {
     }
 }
 
+const PAGE: u64 = 4096;
+
+/// `len` bytes at `addr`, read page by page so an unreadable page does not hide the
+/// ones after it; `None` for a byte that could not be read.
+pub fn read_pages(mem: &dyn Memory, addr: u64, len: usize) -> Vec<Option<u8>> {
+    let end = addr.saturating_add(len as u64);
+    let mut out = Vec::with_capacity(len);
+    let mut buf = vec![0u8; PAGE as usize];
+    let mut a = addr;
+    while a < end {
+        let stop = ((a / PAGE).saturating_add(1).saturating_mul(PAGE)).min(end);
+        let want = (stop - a) as usize;
+        let n = mem.read_at(a, &mut buf[..want]);
+        out.extend(buf[..n].iter().map(|&b| Some(b)));
+        out.resize(out.len() + want - n, None);
+        a = stop;
+    }
+    out
+}
+
 /// Pauses the target for its lifetime, so it resumes even if the scan panics.
 pub struct Paused<'a>(&'a dyn Memory);
 

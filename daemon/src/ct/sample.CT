@@ -1,0 +1,144 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CheatTable CheatEngineTableVersion="45">
+  <CheatEntries>
+    <CheatEntry>
+      <ID>0</ID>
+      <Description>"Gold"</Description>
+      <ShowAsSigned>0</ShowAsSigned>
+      <VariableType>4 Bytes</VariableType>
+      <Address>"Game.exe"+123456</Address>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>1</ID>
+      <Description>"Player"</Description>
+      <Options moHideChildren="1"/>
+      <GroupHeader>1</GroupHeader>
+      <CheatEntries>
+        <CheatEntry>
+          <ID>2</ID>
+          <Description>"Name"</Description>
+          <VariableType>String</VariableType>
+          <Length>16</Length>
+          <Unicode>1</Unicode>
+          <CodePage>0</CodePage>
+          <ZeroTerminate>1</ZeroTerminate>
+          <Address>7FF6A0001000</Address>
+        </CheatEntry>
+        <CheatEntry>
+          <ID>3</ID>
+          <Description>"Stats"</Description>
+          <GroupHeader>1</GroupHeader>
+          <CheatEntries>
+            <CheatEntry>
+              <ID>4</ID>
+              <Description>"Health"</Description>
+              <VariableType>Float</VariableType>
+              <Address>"UnityPlayer.dll"+1A2B3C</Address>
+              <Offsets>
+                <Offset>10</Offset>
+                <Offset>20</Offset>
+                <Offset>30</Offset>
+              </Offsets>
+            </CheatEntry>
+          </CheatEntries>
+        </CheatEntry>
+        <CheatEntry>
+          <ID>5</ID>
+          <Description>"Inventory"</Description>
+          <VariableType>4 Bytes</VariableType>
+          <Address>Game.exe+2000</Address>
+          <CheatEntries>
+            <CheatEntry>
+              <ID>6</ID>
+              <Description>"Slot 1"</Description>
+              <VariableType>4 Bytes</VariableType>
+              <Address>Game.exe+2004</Address>
+            </CheatEntry>
+          </CheatEntries>
+        </CheatEntry>
+        <CheatEntry>
+          <ID>7</ID>
+          <Description>"Lives"</Description>
+          <ShowAsSigned>1</ShowAsSigned>
+          <VariableType>Byte</VariableType>
+          <Address>"Game.exe"+2010</Address>
+        </CheatEntry>
+      </CheatEntries>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>8</ID>
+      <Description>"Tag"</Description>
+      <VariableType>String</VariableType>
+      <Address>0x7FF6A0002000</Address>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>9</ID>
+      <Description>"Signature"</Description>
+      <VariableType>Array of byte</VariableType>
+      <ByteLength>6</ByteLength>
+      <Address>"Game.exe"+3000</Address>
+      <Offsets>
+        <Offset>-8</Offset>
+      </Offsets>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>10</ID>
+      <Description>"Score"</Description>
+      <VariableType>8 Bytes</VariableType>
+      <Address>"Game.exe"+3100</Address>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>11</ID>
+      <Description>"Hex value"</Description>
+      <ShowAsHex>1</ShowAsHex>
+      <VariableType>2 Bytes</VariableType>
+      <Address>"Game.exe"+200</Address>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>12</ID>
+      <Description>"Flags"</Description>
+      <VariableType>Binary</VariableType>
+      <BitStart>0</BitStart>
+      <BitLength>1</BitLength>
+      <Address>"Game.exe"+3200</Address>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>13</ID>
+      <Description>"Speed"</Description>
+      <VariableType>Custom</VariableType>
+      <CustomType>Fixed16</CustomType>
+      <Address>"Game.exe"+3300</Address>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>14</ID>
+      <Description>"Computed"</Description>
+      <VariableType>4 Bytes</VariableType>
+      <Address>[Game.exe+100]+8</Address>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>15</ID>
+      <Description>"Infinite health"</Description>
+      <VariableType>Auto Assembler Script</VariableType>
+      <AssemblerScript>[ENABLE]
+aobscanmodule(hp,Game.exe,89 46 44 8B)
+alloc(newmem,$1000,hp)
+label(playerBase)
+registersymbol(playerBase)
+newmem:
+  mov [playerBase],rsi
+  jmp return
+[DISABLE]
+unregistersymbol(playerBase)
+dealloc(newmem)
+</AssemblerScript>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>16</ID>
+      <Description>"Ammo"</Description>
+      <VariableType>4 Bytes</VariableType>
+      <Address>playerBase+10</Address>
+    </CheatEntry>
+  </CheatEntries>
+  <LuaScript>print("hello")
+</LuaScript>
+</CheatTable>

@@ -54,6 +54,10 @@ impl WatchList {
         self.items.iter()
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.items.len()
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -96,7 +100,7 @@ impl WatchList {
 pub(super) struct Resolver {
     pub(super) mem: Arc<dyn Memory>,
     mods: Arc<Modules>,
-    vars: Vars,
+    pub(super) vars: Vars,
 }
 
 impl Resolver {
@@ -108,7 +112,7 @@ impl Resolver {
 impl State {
     /// A resolver for the watch list's locations (one module lookup for all of them);
     /// None when nothing is attached.
-    fn watch_resolver(&mut self) -> Option<Resolver> {
+    pub(super) fn watch_resolver(&mut self) -> Option<Resolver> {
         let State {
             target,
             watch,

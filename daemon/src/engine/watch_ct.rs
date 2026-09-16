@@ -1,0 +1,223 @@
+//! Cheat Engine tables (.CT) into and out of the address list. Scripts are kept as text
+//! and never run.
+
+use serde::Serialize;
+
+use super::{Engine, Error, Result, Watch, fmt_addr};
+use crate::ct::{self, MAX_ENTRIES, MAX_SCRIPTS, Out, Report, Script};
+use crate::files;
+use crate::location::{Base, Location};
+use crate::value::ValueType;
+
+#[derive(Serialize)]
+pub struct CtExport {
+    /// The file name to save it as.
+    pub name: String,
+    pub content: String,
+    pub report: Report,
+}
+
+impl Engine {
+    /// Adds a table's entries and scripts to the address list, or replaces the list's
+    /// entries and scripts with them (variables and presets stay). Nothing is frozen.
+    pub fn import_ct(&self, bytes: &[u8], append: bool) -> Result<Report> {
+        let table = ct::parse(bytes).map_err(Error::BadRequest)?;
+        let mut st = self.lock();
+        st.target()?;
+        let mut report = table.report;
+        if !append {
+            st.watch = st.watch.cleared();
+            st.scripts.clear();
+        }
+        let room = MAX_ENTRIES.saturating_sub(st.watch.len());
+        let n = table.entries.len();
+        if n > room {
+            report.notes.push(format!(
+                "{} entries were left out: an address list holds at most {MAX_ENTRIES}.",
+                n - room
+            ));
+        }
+        for e in table.entries.into_iter().take(room) {
+            st.watch.push(Watch {
+                id: 0,
+                loc: e.loc,
+                ty: e.ty,
+                size: e.size,
+                label: e.label,
+                group: e.group,
+                frozen: None,
+            });
+        }
+        let room_s = MAX_SCRIPTS.saturating_sub(st.scripts.len());
+        let s = table.scripts.len();
+        if s > room_s {
+            report.notes.push(format!(
+                "{} scripts were left out: at most {MAX_SCRIPTS} are kept.",
+                s - room_s
+            ));
+        }
+        st.scripts.extend(table.scripts.into_iter().take(room_s));
+        report.imported = Some(n.min(room));
+        report.scripts = s.min(room_s);
+        Ok(report)
+    }
+
+    /// The address list as a Cheat Engine table. Bases CE cannot express (variables,
+    /// named paths) become the address they resolve to now; freezes are not written.
+    pub fn export_ct(&self) -> Result<CtExport> {
+        let (r, game, entries, scripts, vars, catchers, presets) = {
+            let mut st = self.lock();
+            let game = st.target()?.name.clone();
+            let r = st.watch_resolver().ok_or_else(super::attach_first)?;
+            let entries: Vec<(String, String, Location, ValueType, usize, bool)> = st
+                .watch
+                .iter()
+                .map(|w| {
+                    let label = w.label.clone();
+                    let group = w.group.clone();
+                    (
+                        label,
+                        group,
+                        w.loc.clone(),
+                        w.ty,
+                        w.size,
+                        w.frozen.is_some(),
+                    )
+                })
+                .collect();
+            (
+                r,
+                game,
+                entries,
+                st.scripts.clone(),
+                st.vars.len().saturating_sub(st.catchers.defs.len()),
+                st.catchers.defs.len(),
+                st.presets.len(),
+            )
+        };
+        if entries
+            .iter()
+            .any(|e| super::unity::uses_asset(&e.2, &r.vars))
+        {
+            self.ready_assets();
+        }
+        let mut report = Report::default();
+        let mut kept: Vec<(String, String, Location, ValueType, usize)> = Vec::new();
+        let mut frozen = 0;
+        for (label, group, loc, ty, size, fr) in entries {
+            let shown = if label.is_empty() {
+                "(no description)".to_string()
+            } else {
+                label.clone()
+            };
+            let shown = shown.as_str();
+            if !ct::writable(ty) {
+                report.skip(shown, format!("Cheat Engine has no type for {ty:?}"));
+                continue;
+            }
+            let (loc, label) = match &loc.base {
+                Base::Abs(_) | Base::Module { .. } => (loc, label),
+                Base::Var { .. } | Base::Named(_) => {
+                    let base_only = Location {
+                        base: loc.base.clone(),
+                        offsets: Vec::new(),
+                    };
+                    let Some(a) = r.resolve(&base_only) else {
+                        report.skip(
+                            shown,
+                            format!(
+                                "{} has no Cheat Engine equivalent and does not resolve now",
+                                loc.base_string()
+                            ),
+                        );
+                        continue;
+                    };
+                    let note = format!("(at export: {})", loc.base_string());
+                    report.notes.push(format!(
+                        "{shown}: {} exported as {}, the address it has now.",
+                        loc.base_string(),
+                        fmt_addr(a)
+                    ));
+                    let label = if label.is_empty() {
+                        note
+                    } else {
+                        format!("{label} {note}")
+                    };
+                    (
+                        Location {
+                            base: Base::Abs(a),
+                            offsets: loc.offsets,
+                        },
+                        label,
+                    )
+                }
+            };
+            if ty == ValueType::Fixed {
+                report.notes.push(format!(
+                    "{shown}: Fixed exported as 8 Bytes (its raw integer)."
+                ));
+            }
+            frozen += usize::from(fr);
+            kept.push((label, group, loc, ty, size));
+        }
+        let out: Vec<Out> = kept
+            .iter()
+            .map(|(label, group, loc, ty, size)| Out {
+                label,
+                group,
+                loc,
+                ty: *ty,
+                size: *size,
+            })
+            .collect();
+        let content = ct::write(&out, &scripts);
+        let mut not = |n: usize, one: &str, many: &str, why: &str| {
+            if n > 0 {
+                let what = if n == 1 { one } else { many };
+                report
+                    .notes
+                    .push(format!("{n} {what} not exported: {why}."));
+            }
+        };
+        not(
+            frozen,
+            "freeze was",
+            "freezes were",
+            "Cheat Engine would write the value on opening the table",
+        );
+        not(
+            vars,
+            "variable was",
+            "variables were",
+            "Cheat Engine has no equivalent",
+        );
+        not(
+            catchers,
+            "pointer catcher was",
+            "pointer catchers were",
+            "they are dowser's own",
+        );
+        not(
+            presets,
+            "preset was",
+            "presets were",
+            "they are dowser's own",
+        );
+        report.exported = Some(out.len());
+        report.scripts = scripts.len();
+        Ok(CtExport {
+            name: format!("{}.CT", files::game_folder(&game)),
+            content,
+            report,
+        })
+    }
+
+    /// Scripts kept from imported tables (text, never run).
+    pub fn ct_scripts(&self) -> Vec<Script> {
+        self.lock().scripts.clone()
+    }
+
+    pub fn clear_ct_scripts(&self) {
+        self.lock().scripts.clear();
+    }
+}

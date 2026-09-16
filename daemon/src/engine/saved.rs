@@ -12,6 +12,7 @@ use crate::files::{self, FileInfo};
 pub enum Kind {
     Watch,
     Pointers,
+    Scans,
 }
 
 impl Kind {
@@ -19,6 +20,7 @@ impl Kind {
         match self {
             Kind::Watch => ".json",
             Kind::Pointers => ".txt",
+            Kind::Scans => ".scan",
         }
     }
 
@@ -27,6 +29,7 @@ impl Kind {
         match self {
             Kind::Watch => "watch",
             Kind::Pointers => "pointers",
+            Kind::Scans => "scans",
         }
     }
 
@@ -34,6 +37,7 @@ impl Kind {
         match self {
             Kind::Watch => "application/json",
             Kind::Pointers => "text/plain; charset=utf-8",
+            Kind::Scans => "application/octet-stream",
         }
     }
 
@@ -108,6 +112,7 @@ impl Engine {
         match kind {
             Kind::Watch => super::watch_files::check_list(bytes, name)?,
             Kind::Pointers => super::pointer_files::check_list(bytes, name)?,
+            Kind::Scans => super::scan_files::check_file(&mut &bytes[..], name)?,
         }
         let (path, name) = self.saved_path(&self.lock(), kind, name)?;
         files::write_private(&path, |w| w.write_all(bytes))

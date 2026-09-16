@@ -10,22 +10,23 @@ axum = { version = "0.8.9", features = ["macros"] }
 clap = { version = "4.6.10", features = ["derive"] }
 hyper = { version = "1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
-iced-x86 = { version = "1.22.0", optional = true, default-features = false, features = ["std", "decoder", "encoder", "block_encoder", "intel", "instr_info"] }
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
 libc = "0.2.191"
 memchr = "2.8.3"
 moka = { version = "0.12.16", features = ["sync"] }
 rayon = "1.12.0"
+roxmltree = { version = "0.21.2", default-features = false, features = ["std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 subtle = "2.6.1"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "signal"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"] }
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["fs", "cors", "limit", "set-header"] }
 
 [features]
 default = ["debugger"]
-# Find what writes and pointer catchers: ptrace, code injection, x86 decoding.
-debugger = ["dep:iced-x86"]
+# Find what writes and pointer catchers: ptrace, code injection, the x86 encoder.
+debugger = ["iced-x86/encoder", "iced-x86/block_encoder"]
 # FakeMemory and FakeHost outside tests, for the benchmark.
 fake = []
 

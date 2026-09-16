@@ -1,6 +1,7 @@
 pub mod api;
-#[cfg(feature = "debugger")]
+pub mod ct;
 pub mod disasm;
+pub mod dissect;
 pub mod engine;
 pub mod engines;
 pub mod features;

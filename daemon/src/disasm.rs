@@ -1,11 +1,16 @@
-//! x86-64 decoding with iced-x86: the instruction that hit a data watchpoint.
+//! x86-64 decoding with iced-x86: the instruction that hit a data watchpoint, and the
+//! memory viewer's disassembly.
 
 use iced_x86::{
-    Code, Decoder, DecoderOptions, Formatter, InstructionInfoFactory, IntelFormatter, OpAccess,
-    Register,
+    Code, Decoder, DecoderError, DecoderOptions, FlowControl, Formatter, Instruction,
+    InstructionInfoFactory, IntelFormatter, OpAccess, OpKind, Register,
 };
+use serde::Serialize;
 
+use crate::memory::{Memory, read_pages};
+use crate::modules::Modules;
 use crate::regs::Regs;
+use crate::value::fmt_addr;
 
 /// Longest x86 instruction.
 pub const MAX_LEN: usize = 15;
@@ -189,6 +194,304 @@ pub fn listing(code: &[u8], ip: u64) -> Vec<Line> {
     out
 }
 
+const PAGE: u64 = 4096;
+
+/// Most instructions one disassembly lists.
+pub const MAX_ROWS: usize = 256;
+
+/// One row of the memory viewer's disassembly.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Row {
+    pub address: String,
+    /// `module+offset` inside a module's image.
+    #[serde(rename = "static", skip_serializing_if = "Option::is_none")]
+    pub static_name: Option<String>,
+    /// Hex, space-separated; `??` for bytes that could not be read.
+    pub bytes: String,
+    /// Intel syntax; `??` for bytes that could not be read (or an instruction they cut
+    /// off), `(bad)` for a byte that starts no instruction.
+    pub text: String,
+    pub len: usize,
+    /// Where a branch or call goes: its operand, or the pointer an indirect one reads
+    /// from a fixed address (an import slot).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_static: Option<String>,
+    /// A memory operand's fixed address (RIP-relative or absolute).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operand: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operand_static: Option<String>,
+    /// The memory operand's size in bytes, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operand_size: Option<usize>,
+    /// The register a pointer catcher here most likely keeps: the memory operand's base,
+    /// else the first register operand (64-bit name; never rsp or rip).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub register: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Disassembly {
+    /// The first row's address.
+    pub address: String,
+    /// The address right after the last row.
+    pub next: String,
+    pub items: Vec<Row>,
+}
+
+/// What the bytes at one place hold.
+enum Piece {
+    Ins(Instruction),
+    /// Readable bytes that do not decode, and the text for them.
+    Bad(usize, &'static str),
+    /// A byte that could not be read.
+    Unread,
+}
+
+/// Bytes read around the requested address.
+struct Window {
+    bytes: Vec<Option<u8>>,
+    /// The address of `bytes[0]`.
+    lo: u64,
+    bitness: u32,
+}
+
+impl Window {
+    fn piece(&self, i: usize) -> Piece {
+        if self.bytes[i].is_none() {
+            return Piece::Unread;
+        }
+        let run: Vec<u8> = self.bytes[i..]
+            .iter()
+            .take(MAX_LEN)
+            .map_while(|b| *b)
+            .collect();
+        let mut dec =
+            Decoder::with_ip(self.bitness, &run, self.lo + i as u64, DecoderOptions::NONE);
+        let ins = dec.decode();
+        if !ins.is_invalid() {
+            return Piece::Ins(ins);
+        }
+        let cut = dec.last_error() == DecoderError::NoMoreBytes
+            && self.bytes.get(i + run.len()).is_some_and(Option::is_none);
+        if cut {
+            Piece::Bad(run.len(), "??")
+        } else {
+            Piece::Bad(1, "(bad)")
+        }
+    }
+
+    /// The length of the instruction at `i`, if one decodes there.
+    fn ins_len(&self, i: usize) -> Option<usize> {
+        match self.piece(i) {
+            Piece::Ins(ins) => Some(ins.len()),
+            _ => None,
+        }
+    }
+
+    /// The starts of up to `want` instructions that run into `at` exactly.
+    ///
+    /// x86 code cannot be decoded backwards, so every start before `at` is tried and
+    /// the one whose instructions land on `at` from furthest away wins: decoding falls
+    /// into step with the real instructions after a few, so the longest run is the
+    /// likeliest to be the real code (padding between functions can still mislead it).
+    fn before(&self, at: usize, want: usize) -> Vec<usize> {
+        // reach[p]: how many instructions from p land on `at`; 0 when they miss it.
+        let mut reach = vec![0usize; at];
+        for p in (0..at).rev() {
+            if let Some(n) = self.ins_len(p).map(|l| p + l) {
+                reach[p] = match n.cmp(&at) {
+                    std::cmp::Ordering::Equal => 1,
+                    std::cmp::Ordering::Less if reach[n] > 0 => reach[n] + 1,
+                    _ => 0,
+                };
+            }
+        }
+        let Some(mut p) = (0..at).find(|&p| reach[p] > 0) else {
+            return Vec::new();
+        };
+        let mut starts = Vec::new();
+        while p < at {
+            starts.push(p);
+            p += self.ins_len(p).expect("on the chain");
+        }
+        starts.split_off(starts.len().saturating_sub(want))
+    }
+
+    fn row(&self, i: usize, mem: &dyn Memory, mods: &Modules, f: &mut IntelFormatter) -> Row {
+        let addr = self.lo + i as u64;
+        let hex = |n: usize| {
+            self.bytes[i..i + n]
+                .iter()
+                .map(|b| b.map_or("??".to_string(), |b| format!("{b:02x}")))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let base = |len: usize, text: &str| Row {
+            address: fmt_addr(addr),
+            static_name: mods.static_name(addr),
+            bytes: hex(len),
+            text: text.into(),
+            len,
+            ..Row::default()
+        };
+        let ins = match self.piece(i) {
+            Piece::Ins(ins) => ins,
+            Piece::Bad(n, text) => return base(n, text),
+            Piece::Unread => return base(1, "??"),
+        };
+        let mut text = String::new();
+        f.format(&ins, &mut text);
+        let mut row = base(ins.len(), &text);
+
+        let kinds: Vec<OpKind> = (0..ins.op_count()).map(|k| ins.op_kind(k)).collect();
+        let mut target = kinds
+            .iter()
+            .any(|k| {
+                matches!(
+                    k,
+                    OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+                )
+            })
+            .then(|| ins.near_branch_target());
+        let operand = if !kinds.contains(&OpKind::Memory) {
+            None
+        } else if ins.is_ip_rel_memory_operand() {
+            Some(ins.ip_rel_memory_address())
+        } else if ins.memory_base() == Register::None
+            && ins.memory_index() == Register::None
+            // fs: and gs: point into thread blocks: not a fixed address.
+            && matches!(ins.segment_prefix(), Register::None | Register::DS)
+        {
+            Some(ins.memory_displacement64())
+        } else {
+            None
+        };
+        if let Some(op) = operand {
+            let size = ins.memory_size().size();
+            row.operand_size = (size > 0).then_some(size);
+            if matches!(
+                ins.flow_control(),
+                FlowControl::IndirectBranch | FlowControl::IndirectCall
+            ) {
+                let mut p = [0u8; 8];
+                let n = mods.ptr_size.min(8);
+                if mem.read_at(op, &mut p[..n]) == n {
+                    target = Some(u64::from_le_bytes(p)).filter(|&t| t != 0);
+                }
+            }
+            row.operand = Some(fmt_addr(op));
+            row.operand_static = mods.static_name(op);
+        }
+        if let Some(t) = target {
+            row.target = Some(fmt_addr(t));
+            row.target_static = mods.static_name(t);
+        }
+        row.register = catch_register(&ins, &kinds);
+        row
+    }
+}
+
+/// The general register a catcher at `ins` is most likely meant to keep: the object a
+/// store or load goes through (`rsi` for `mov [rsi+80h],r8d`), else the register it
+/// writes or reads (`r8` for `mov r8d,[rip+x]`). rsp is skipped: a stack slot's base
+/// is rarely the value wanted.
+fn catch_register(ins: &Instruction, kinds: &[OpKind]) -> Option<String> {
+    let usable = |r: Register| {
+        let full = r.full_register();
+        (r.is_gpr() && full != Register::RSP).then(|| format!("{full:?}").to_lowercase())
+    };
+    let base = kinds
+        .contains(&OpKind::Memory)
+        .then(|| usable(ins.memory_base()))
+        .flatten();
+    base.or_else(|| {
+        (0..ins.op_count())
+            .filter(|&k| ins.op_kind(k) == OpKind::Register)
+            .find_map(|k| usable(ins.op_register(k)))
+    })
+}
+
+/// `count` rows of code from `addr`; with `before`, the first up to `before` of them are
+/// the instructions that lead to `addr` (for scrolling up). Decoded as 32-bit code when
+/// the game is 32-bit (`mods.ptr_size` 4).
+pub fn disassemble(
+    mem: &dyn Memory,
+    mods: &Modules,
+    addr: u64,
+    before: usize,
+    count: usize,
+) -> Disassembly {
+    let bitness = if mods.ptr_size == 4 { 32 } else { 64 };
+    let mut f = IntelFormatter::new();
+    let lo = addr.saturating_sub((before * MAX_LEN) as u64);
+    let back = Window {
+        bytes: read_pages(mem, lo, (addr - lo) as usize + MAX_LEN),
+        lo,
+        bitness,
+    };
+    let starts = back.before((addr - lo) as usize, before);
+    let mut items: Vec<Row> = starts
+        .iter()
+        .map(|&p| back.row(p, mem, mods, &mut f))
+        .collect();
+
+    // Each row takes at most MAX_LEN bytes, so one read covers the rest unless a hole
+    // stops it; a hole is one row up to the next readable memory, and reading goes on there.
+    let mut a = addr;
+    while items.len() < count {
+        let w = Window {
+            bytes: read_pages(mem, a, (count - items.len()) * MAX_LEN),
+            lo: a,
+            bitness,
+        };
+        let mut i = 0;
+        while items.len() < count && w.bytes.get(i).is_some_and(Option::is_some) {
+            let row = w.row(i, mem, mods, &mut f);
+            i += row.len;
+            items.push(row);
+        }
+        a += i as u64;
+        if items.len() == count {
+            break;
+        }
+        let Some(next) = readable_after(mem, a) else {
+            break;
+        };
+        items.push(Row {
+            address: fmt_addr(a),
+            static_name: mods.static_name(a),
+            bytes: "??".into(),
+            text: "??".into(),
+            len: (next - a) as usize,
+            ..Row::default()
+        });
+        a = next;
+    }
+    Disassembly {
+        address: fmt_addr(starts.first().map_or(addr, |&p| lo + p as u64)),
+        next: fmt_addr(a),
+        items,
+    }
+}
+
+/// Where readable memory starts again after the unreadable byte at `a`: the next page
+/// inside a readable mapping (a page that failed to read), else the next readable
+/// mapping; None past the last one.
+fn readable_after(mem: &dyn Memory, a: u64) -> Option<u64> {
+    let page = (a / PAGE + 1) * PAGE;
+    let regions = mem.regions().ok()?;
+    let r = regions.iter().find(|r| r.read && r.end > a)?;
+    Some(if r.start <= a {
+        page.min(r.end)
+    } else {
+        r.start
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +625,124 @@ mod tests {
         );
         assert_eq!(f.text, "inc dword ptr [rax]");
         assert_eq!(f.bytes, [0xff, 0x00]);
+    }
+
+    use crate::memory::FakeMemory;
+
+    /// Game.exe at 0x1000..0x3000: code at 0x1000, an import slot at 0x2000 holding
+    /// 0x1100.
+    fn game() -> (FakeMemory, Modules) {
+        let mut image = vec![0xcc; 0x2000];
+        let code: &[u8] = &[
+            0x48, 0x8b, 0x05, 0xf9, 0x0f, 0x00, 0x00, // 0x1000 mov rax,[rip+0xff9] = [0x2000]
+            0xe8, 0xf4, 0x00, 0x00, 0x00, // 0x1007 call 0x1100
+            0x74, 0x02, // 0x100c je 0x1010
+            0xff, 0x25, 0xec, 0x0f, 0x00, 0x00, // 0x100e jmp [rip+0xfec] = [0x2000]
+            0xc3, // 0x1014 ret
+            0x65, 0x48, 0x8b, 0x04, 0x25, 0x30, 0, 0, 0, // 0x1015 mov rax,gs:[30h]
+        ];
+        image[..code.len()].copy_from_slice(code);
+        image[0x1000..0x1008].copy_from_slice(&0x1100u64.to_le_bytes());
+        (
+            FakeMemory::new().with_region(0x1000, image),
+            Modules::one("Game.exe", 0x1000, 0x3000, 8),
+        )
+    }
+
+    #[test]
+    fn lists_branches_and_fixed_operands() {
+        let (mem, mods) = game();
+        let d = disassemble(&mem, &mods, 0x1000, 0, 6);
+        assert_eq!((d.address.as_str(), d.next.as_str()), ("0x1000", "0x101e"));
+        let it = &d.items;
+        assert_eq!(it.len(), 6);
+        assert_eq!(it[0].text, "mov rax,[2000h]");
+        assert_eq!(it[0].bytes, "48 8b 05 f9 0f 00 00");
+        assert_eq!(it[0].static_name.as_deref(), Some("Game.exe+0x0"));
+        assert_eq!(it[0].operand.as_deref(), Some("0x2000"));
+        assert_eq!(it[0].operand_static.as_deref(), Some("Game.exe+0x1000"));
+        assert_eq!((it[0].operand_size, &it[0].target), (Some(8), &None));
+
+        assert_eq!(it[1].text, "call 0000000000001100h");
+        assert_eq!(it[1].target.as_deref(), Some("0x1100"));
+        assert_eq!(it[1].target_static.as_deref(), Some("Game.exe+0x100"));
+        assert_eq!(it[1].operand, None);
+        assert_eq!(it[2].target.as_deref(), Some("0x1010"));
+
+        // An indirect jump through a fixed slot goes where the slot points.
+        assert_eq!(it[3].operand.as_deref(), Some("0x2000"));
+        assert_eq!(it[3].target.as_deref(), Some("0x1100"));
+        assert_eq!((it[4].text.as_str(), it[4].len), ("ret", 1));
+        // gs: is the thread block, not an address.
+        assert_eq!((it[5].len, &it[5].operand), (9, &None));
+    }
+
+    #[test]
+    fn suggests_the_register_to_catch() {
+        let code: &[u8] = &[
+            0x44, 0x89, 0x86, 0x80, 0, 0, 0, // mov [rsi+80h],r8d: the base
+            0x48, 0x89, 0x44, 0x24, 0x28, // mov [rsp+28h],rax: not rsp, the source
+            0x48, 0x8b, 0x05, 0, 0, 0, 0, // mov rax,[rip]: not rip, the destination
+            0x48, 0x8b, 0xd3, // mov rdx,rbx
+            0xe8, 0, 0, 0, 0,    // call: none
+            0xc3, // ret: none
+        ];
+        let mem = FakeMemory::new().with_region(0x1000, code.to_vec());
+        let d = disassemble(&mem, &Modules::default(), 0x1000, 0, 6);
+        let regs: Vec<_> = d.items.iter().map(|r| r.register.as_deref()).collect();
+        assert_eq!(
+            regs,
+            [
+                Some("rsi"),
+                Some("rax"),
+                Some("rax"),
+                Some("rdx"),
+                None,
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn steps_back_onto_the_instructions_before() {
+        let (mem, mods) = game();
+        let d = disassemble(&mem, &mods, 0x1014, 2, 3);
+        assert_eq!(d.address, "0x100c");
+        let at: Vec<_> = d.items.iter().map(|r| r.address.as_str()).collect();
+        assert_eq!(at, ["0x100c", "0x100e", "0x1014"]);
+        // Nothing readable before the module: no rows before it.
+        let d = disassemble(&mem, &mods, 0x1000, 4, 4);
+        assert_eq!(
+            (d.address.as_str(), d.items[0].address.as_str()),
+            ("0x1000", "0x1000")
+        );
+        assert_eq!(d.items.len(), 4);
+    }
+
+    #[test]
+    fn unreadable_pages_become_one_row() {
+        // nop, then a 7-byte mov cut off by an unmapped page, then nop after it.
+        let mut a = vec![0x90; 0x1000];
+        a[0xffd..].copy_from_slice(&[0x48, 0x8b, 0x05]);
+        let mem = FakeMemory::new()
+            .with_region(0x4000, a)
+            .with_region(0x6000, vec![0x90; 0x1000]);
+        let mods = Modules::default();
+        let d = disassemble(&mem, &mods, 0x4ffc, 0, 4);
+        let rows: Vec<_> = d
+            .items
+            .iter()
+            .map(|r| (r.address.as_str(), r.bytes.as_str(), r.text.as_str(), r.len))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("0x4ffc", "90", "nop", 1),
+                ("0x4ffd", "48 8b 05", "??", 3),
+                ("0x5000", "??", "??", 0x1000),
+                ("0x6000", "90", "nop", 1),
+            ]
+        );
+        assert_eq!(rows.iter().filter(|r| r.0 == "0x6000").count(), 1);
     }
 }

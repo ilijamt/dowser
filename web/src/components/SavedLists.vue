@@ -39,6 +39,13 @@ const pop = ref<InstanceType<typeof Popover> | null>(null)
 const open = ref(false)
 
 const ID = `saved-${props.kind}`
+// Errors show at the card's own controls.
+const place = props.kind === 'scans' ? 'scan' : props.kind
+const ACCEPT: Record<SavedKind, string> = {
+  watch: '.json,application/json',
+  pointers: '.txt,text/plain',
+  scans: '.scan',
+}
 const game = computed(() => daemon.proc?.name ?? '')
 
 // The list this one was last loaded from or saved to; "Save to" puts it back there in one step.
@@ -141,13 +148,13 @@ async function download() {
   try {
     await api.downloadSaved(props.kind, name.value)
   } catch (e) {
-    session.report(e, props.kind)
+    session.report(e, place)
   }
 }
 
 // "Game.exe run 1.json" (a download) is uploaded as "run 1".
 function listName(file: string) {
-  let n = file.replace(/\.(json|txt)$/i, '')
+  let n = file.replace(/\.(json|txt|scan)$/i, '')
   const prefix = `${game.value} `
   if (n.startsWith(prefix)) n = n.slice(prefix.length)
   return n.replace(/[^A-Za-z0-9 _.-]/g, '_').replace(/^\.+/, '').slice(0, 64) || 'uploaded'
@@ -164,7 +171,7 @@ async function upload(e: Event) {
     name.value = n
     emit('uploaded')
   } catch (err) {
-    session.report(err, props.kind)
+    session.report(err, place)
   }
 }
 </script>
@@ -264,7 +271,7 @@ async function upload(e: Event) {
     <input
       ref="picker"
       type="file"
-      :accept="kind === 'watch' ? '.json,application/json' : '.txt,text/plain'"
+      :accept="ACCEPT[kind]"
       hidden
       @change="upload"
     />

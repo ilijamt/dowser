@@ -15,9 +15,9 @@ device. On the Deck, a Decky plugin starts and stops it and holds its settings.
 - An address list with freeze, groups, `module+offset` addresses, pointer paths and
   variables.
 - Pointer scans and rescans, to find a value again after the game restarts.
-- A memory viewer with a hex editor.
+- A memory viewer with a hex editor, a disassembler and a structure dissector.
 - Find what writes / accesses an address.
-- Code injection (64-bit x86 games): pointer catchers.
+- Code injection (64-bit x86 games): pointer catchers, and `.CT` table import and export.
 - Unity IL2CPP games: classes, fields and objects by name, named paths that survive game
   updates, a dictionary and list editor, edit presets, and Photon Quantum support.
 

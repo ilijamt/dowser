@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import Button from 'openvue/button'
 import type { ValueType } from '../api'
-import { addToList, can, findWhat } from '../actions'
+import { addToList, can, dissect, findWhat } from '../actions'
 import { NUMBER_TYPES, TYPE_LABELS, decodeLE, readPointer, toHex } from '../format'
 import { useDaemonStore } from '../stores/daemon'
 import { useModulesStore } from '../stores/modules'
@@ -75,6 +75,16 @@ function add(t: ValueType) {
         </tr>
       </tbody>
     </table>
+    <div class="trace-btns">
+      <Button
+        label="Dissect"
+        size="small"
+        text
+        :disabled="selAddr === null"
+        title="Open the memory from here as a structure: fields with guessed types"
+        @click="selAddr !== null && dissect(toHex(selAddr))"
+      />
+    </div>
     <div v-if="can.trace" class="trace-btns">
       <Button
         label="Find what writes"

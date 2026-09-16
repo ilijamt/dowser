@@ -19,7 +19,8 @@ mod instances;
 pub use browse::{BrowseEdit, ListAction, ListEdit};
 pub use instances::MAX_INSTANCES;
 
-/// Found once per attach: detection reads `GameAssembly.dll`'s data and every class name.
+/// Found once per attach: detection reads `GameAssembly.dll`'s (or `.so`'s) data and every
+/// class name.
 pub struct Unity {
     pid: i32,
     il: Il2cpp,
@@ -115,8 +116,8 @@ impl UnityCell {
         }
         let found = (|| {
             let ga = mods
-                .find("GameAssembly.dll")
-                .ok_or("not a Unity IL2CPP game (no GameAssembly.dll)")?;
+                .game_assembly()
+                .ok_or("not a Unity IL2CPP game (no GameAssembly.dll or GameAssembly.so)")?;
             let regions = mem
                 .regions()
                 .map_err(|e| format!("reading the memory map: {e}"))?;
@@ -128,6 +129,28 @@ impl UnityCell {
             Err(e) => CellState::Failed(e.clone(), Instant::now()),
         };
         found
+    }
+}
+
+impl UnityCell {
+    /// The IL2CPP data when already found; never detects, never waits.
+    pub(super) fn detected(&self) -> Option<Arc<Unity>> {
+        match &*self.state.try_lock().ok()? {
+            CellState::Found(u) => Some(u.clone()),
+            _ => None,
+        }
+    }
+}
+
+impl Unity {
+    /// The class of the object at `a` (its header word names it), or the class `a` is
+    /// (`true`), as `Namespace.Name`.
+    pub(super) fn class_near(&self, mem: &dyn Memory, a: u64) -> Option<(String, bool)> {
+        if let Some(n) = self.il.class_full_name(mem, a) {
+            return Some((n, true));
+        }
+        let k = crate::location::read_ptr(mem, a, 8)?;
+        Some((self.il.class_full_name(mem, k)?, false))
     }
 }
 
@@ -170,12 +193,17 @@ pub(super) fn uses_asset(loc: &Location, vars: &crate::location::Vars) -> bool {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UnityInfo {
     pub version: u32,
     /// Type definitions.
     pub classes: usize,
     /// Classes the game has set up so far.
     pub loaded: usize,
+    /// `windows` (GameAssembly.dll, under Proton) or `linux` (GameAssembly.so).
+    pub platform: &'static str,
+    /// The register holding a method's first argument (`this`) as it starts.
+    pub first_arg: &'static str,
 }
 
 #[derive(Serialize)]
@@ -243,7 +271,9 @@ impl Engine {
         let (mem, cell, mods) = {
             let mut st = self.lock();
             let t = st.target_mut()?;
-            let mods = t.modules(std::iter::once("GameAssembly.dll")).clone();
+            let mods = t
+                .modules(std::iter::once(crate::modules::GAME_ASSEMBLY))
+                .clone();
             let cell = t
                 .unity
                 .clone()
@@ -261,6 +291,11 @@ impl Engine {
             version: u.il.version,
             classes: u.il.count,
             loaded: u.il.entries(&*mem).iter().filter(|&&k| k != 0).count(),
+            platform: match u.il.format {
+                crate::modules::Format::Pe => "windows",
+                crate::modules::Format::Elf => "linux",
+            },
+            first_arg: crate::il2cpp::first_arg(u.il.format),
         })
     }
 

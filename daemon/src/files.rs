@@ -89,6 +89,16 @@ pub fn write_private(
     path: &Path,
     write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<()> {
+    write_checked(path, write, |_| Ok(()))
+}
+
+/// Like `write_private`, with `check` run on the written temporary file before the
+/// rename: an error from it leaves no file.
+pub fn write_checked(
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    check: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -101,12 +111,12 @@ pub fn write_private(
         .truncate(true)
         .mode(0o600)
         .open(&tmp)?;
-    let mut w = io::BufWriter::new(f);
+    let mut w = io::BufWriter::with_capacity(1 << 20, f);
     let res = write(&mut w)
         .and_then(|()| w.flush())
         .and_then(|()| w.get_ref().sync_all());
     drop(w);
-    if let Err(e) = res {
+    if let Err(e) = res.and_then(|()| check(&tmp)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }

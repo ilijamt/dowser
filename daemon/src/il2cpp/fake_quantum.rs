@@ -371,23 +371,16 @@ pub fn game() -> Built {
 
     let mut data = vec![0u8; 0x1000];
     data[0x18..0x20].copy_from_slice(&HEAP.to_le_bytes());
-    let mut image = pe(0x1000, 0x1000);
-    image.extend(data);
-    let mem = FakeMemory::new()
-        .with_file(
+    let (mem, ga) = game_assembly(
+        FakeMemory::new().with_file(
             META,
             meta,
             "/g/Game_Data/il2cpp_data/Metadata/global-metadata.dat",
-        )
-        .with_file(GA, image, "/g/GameAssembly.dll")
-        .with_region(HEAP, h.h);
-    let ga = Module {
-        name: "GameAssembly.dll".into(),
-        path: "/g/GameAssembly.dll".into(),
-        start: GA,
-        end: GA + 0x2000,
-        image: true,
-    };
+        ),
+        data,
+        false,
+    );
+    let mem = mem.with_region(HEAP, h.h);
     Built {
         mem,
         ga,

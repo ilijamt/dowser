@@ -255,6 +255,19 @@ impl Il2cpp {
         ))
     }
 
+    /// `Namespace.Name` of the class at `k`, when `k` is a class at all.
+    pub fn class_full_name(&self, mem: &dyn Memory, k: u64) -> Option<String> {
+        if !self.is_class(mem, k) {
+            return None;
+        }
+        let (ns, n) = self.class_name_at(mem, k)?;
+        Some(if ns.is_empty() {
+            n
+        } else {
+            format!("{ns}.{n}")
+        })
+    }
+
     /// Field `name` of class `k` or one of its parents; `Name` also matches the
     /// compiler's `<Name>k__BackingField`. Found ones are cached by class and name.
     pub fn field_of(&self, mem: &dyn Memory, k: u64, name: &str) -> Option<FieldRef> {

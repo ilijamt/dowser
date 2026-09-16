@@ -7,8 +7,9 @@ import Select from 'openvue/select'
 import type { ValueType } from '../api'
 import { closeTool } from '../actions'
 import { TYPE_SIZE, decodeLE } from '../format'
-import { useViewerStore, type ViewMode } from '../stores/viewer'
+import { CODE_ROWS, useViewerStore, type ViewMode } from '../stores/viewer'
 import ByteInspector from './ByteInspector.vue'
+import CodeView from './CodeView.vue'
 import HelpNote from './HelpNote.vue'
 
 const v = useViewerStore()
@@ -56,12 +57,15 @@ const MODES: { value: ViewMode; label: string }[] = [
   { value: 'int32', label: '4 Bytes' },
   { value: 'float32', label: 'Float' },
   { value: 'int64', label: '8 Bytes' },
+  { value: 'code', label: 'Disassembly' },
 ]
-// Bytes per grid cell: 1 in hex mode, else the number type's size.
-const width = computed(() => (v.mode === 'hex' ? 1 : TYPE_SIZE[v.mode]!))
+// Bytes per grid cell: 1 in hex mode, else the number type's size (code has no grid).
+const width = computed(() => (v.mode === 'hex' || v.mode === 'code' ? 1 : TYPE_SIZE[v.mode]!))
 const cols = computed(() => row.value / width.value)
+// The number type of a numbers mode.
+const num = computed<ValueType | null>(() => (v.mode === 'hex' || v.mode === 'code' ? null : v.mode))
 const modeLabel = computed(() => MODES.find((m) => m.value === v.mode)?.label ?? '')
-const cellCh = computed(() => ({ hex: 2, int32: 11, float32: 14, int64: 20 })[v.mode])
+const cellCh = computed(() => ({ hex: 2, int32: 11, float32: 14, int64: 20, code: 2 })[v.mode])
 const cellAt = (r: number, c: number) => (r - 1) * row.value + (c - 1) * width.value
 // The number cell being edited (its first byte) and the text typed into it.
 const editing = ref<number | null>(null)
@@ -99,7 +103,7 @@ function commitEdit() {
   const i = editing.value
   const text = editText.value.trim()
   endEdit()
-  if (i !== null && text && v.mode !== 'hex') void v.writeValue(i, v.mode, text)
+  if (i !== null && text && num.value) void v.writeValue(i, num.value, text)
 }
 
 function cellChanged(i: number) {
@@ -127,11 +131,11 @@ function onKey(e: KeyboardEvent) {
     // Dropping a half-typed byte is this Esc's job, not stopping the running job.
     if (pending.value !== null) e.preventDefault()
     pending.value = null
-  } else if (v.mode !== 'hex') {
-    if (decodeAt(v.selected, v.mode) === null) return
+  } else if (num.value) {
+    if (decodeAt(v.selected, num.value) === null) return
     if (e.key === 'Enter') {
       e.preventDefault()
-      startEdit(decodeAt(v.selected, v.mode) ?? '')
+      startEdit(decodeAt(v.selected, num.value) ?? '')
     } else if (/^[-+.0-9]$/.test(e.key)) {
       e.preventDefault()
       startEdit(e.key)
@@ -152,7 +156,12 @@ function onKey(e: KeyboardEvent) {
   }
 }
 
-const decodeAt = (i: number, t: ValueType) => decodeLE(v.bytes, i, t)
+const decodeAt = (i: number, t: ValueType | null) => (t ? decodeLE(v.bytes, i, t) : null)
+
+function pageBy(dir: 1 | -1) {
+  if (v.mode === 'code') void v.scrollCode(dir * CODE_ROWS)
+  else v.scroll(dir * page.value)
+}
 </script>
 
 <template>
@@ -181,24 +190,26 @@ const decodeAt = (i: number, t: ValueType) => decodeLE(v.bytes, i, t)
       />
       <Button type="submit" label="Go" size="small" :disabled="!input.trim()" />
       <Button type="button" label="Back" size="small" text :disabled="!v.history.length" @click="v.back()" />
-      <Button type="button" label="Page up" size="small" text :disabled="!v.view" @click="v.scroll(-page)" />
-      <Button type="button" label="Page down" size="small" text :disabled="!v.view" @click="v.scroll(page)" />
+      <Button type="button" label="Page up" size="small" text :disabled="!v.loaded" @click="pageBy(-1)" />
+      <Button type="button" label="Page down" size="small" text :disabled="!v.loaded" @click="pageBy(1)" />
       <Select
-        v-model="v.mode"
+        :model-value="v.mode"
         :options="MODES"
         option-label="label"
         option-value="value"
         size="small"
         aria-label="Show bytes as"
-        title="Show each row as hex bytes or as aligned numbers"
+        title="Show each row as hex bytes, as aligned numbers, or the memory as code"
+        @update:model-value="v.setMode"
       />
     </form>
     <Message v-if="v.error" severity="error" size="small">{{ v.error }}</Message>
-    <p v-if="!v.view && !v.error" class="muted">
+    <p v-if="!v.loaded && !v.error" class="muted">
       Type an address, or use <em>View memory</em> on an address list entry.
     </p>
 
-    <div v-if="v.view" class="body">
+    <CodeView v-if="v.mode === 'code' && v.code" />
+    <div v-else-if="v.view && v.mode !== 'code'" class="body">
       <div
         ref="grid"
         class="hex mono"
@@ -235,11 +246,11 @@ const decodeAt = (i: number, t: ValueType) => decodeLE(v.bytes, i, t)
                 :class="{
                   sel: cellAt(r, c) === v.selected,
                   changed: cellChanged(cellAt(r, c)),
-                  unread: decodeAt(cellAt(r, c), v.mode) === null,
+                  unread: decodeAt(cellAt(r, c), num) === null,
                 }"
                 :aria-selected="cellAt(r, c) === v.selected"
                 @mousedown.prevent="select(cellAt(r, c))"
-                >{{ decodeAt(cellAt(r, c), v.mode) ?? '?' }}</span
+                >{{ decodeAt(cellAt(r, c), num) ?? '?' }}</span
               >
             </template>
           </span>
@@ -274,11 +285,16 @@ const decodeAt = (i: number, t: ValueType) => decodeLE(v.bytes, i, t)
 
       <ByteInspector />
     </div>
-    <HelpNote v-if="v.view && v.mode === 'hex'" lead="Click a byte and type two hex digits to write it.">
+    <HelpNote v-if="v.code && v.mode === 'code'" lead="Read-only. Click an instruction to see where it goes and what it reads.">
+      Arrows move; PageUp/PageDown scroll; Enter or a click on → follows a jump or call (Back returns). Going up, the
+      instructions before are found by decoding forwards from further back, so the first rows after a jump up can
+      be wrong in padding or data. <code>??</code> marks memory that cannot be read.
+    </HelpNote>
+    <HelpNote v-else-if="v.view && v.mode === 'hex'" lead="Click a byte and type two hex digits to write it.">
       Arrows move; PageUp/PageDown scroll. <code>??</code> marks a byte that cannot be read; changed bytes are
       highlighted.
     </HelpNote>
-    <HelpNote v-else-if="v.view" lead="Click a value, type a new one and press Enter to write it.">
+    <HelpNote v-else-if="v.view && v.mode !== 'code'" lead="Click a value, type a new one and press Enter to write it.">
       Each row shows {{ cols }} values ({{ modeLabel }}); <code>?</code> where a byte cannot be read. Arrows move;
       PageUp/PageDown scroll. Changed values are highlighted.
     </HelpNote>

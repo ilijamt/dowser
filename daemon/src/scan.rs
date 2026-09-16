@@ -9,6 +9,7 @@ use crate::memory::Memory;
 use crate::value::{Pattern, ValueType};
 use crate::with_type;
 
+pub mod file;
 mod kernel;
 mod request;
 mod results;
