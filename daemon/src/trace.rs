@@ -100,13 +100,14 @@ impl Callers {
         }
     }
 
-    /// The return addresses on the stack at `rsp`, innermost first.
-    pub fn at(&mut self, mem: &dyn Memory, rsp: u64) -> Vec<u64> {
+    /// The return addresses on the stack at `rsp`, innermost first, each with its offset
+    /// from `rsp` (where a conditional catcher can compare it).
+    pub fn at(&mut self, mem: &dyn Memory, rsp: u64) -> Vec<(u64, u32)> {
         let mut stack = vec![0u8; STACK_SCAN];
         let n = mem.read_at(rsp, &mut stack) / 8 * 8;
         let mut out = Vec::new();
         let (words, _) = stack[..n].as_chunks::<8>();
-        for &v in words {
+        for (i, &v) in words.iter().enumerate() {
             let v = u64::from_le_bytes(v);
             if v < 8 || !self.code.contains(v) {
                 continue;
@@ -116,7 +117,7 @@ impl Callers {
                 mem.read_at(v - 7, &mut before) == 7 && disasm::call_before(&before, v)
             });
             if call {
-                out.push(v);
+                out.push((v, 8 * i as u32));
                 if out.len() == MAX_FRAMES {
                     break;
                 }
@@ -129,6 +130,8 @@ impl Callers {
 /// One call stack seen at an instruction, and how often.
 pub struct Stack {
     pub frames: Vec<u64>,
+    /// Each frame's offset from rsp, at the first hit with this stack.
+    pub offsets: Vec<u32>,
     pub count: u64,
 }
 
@@ -145,10 +148,11 @@ pub struct Item {
 }
 
 impl Item {
-    fn add_stack(&mut self, frames: Vec<u64>) {
-        if frames.is_empty() {
+    fn add_stack(&mut self, stack: Vec<(u64, u32)>) {
+        if stack.is_empty() {
             return;
         }
+        let (frames, offsets): (Vec<u64>, Vec<u32>) = stack.into_iter().unzip();
         let key = &frames[..frames.len().min(STACK_KEY)];
         if let Some(s) = self
             .stacks
@@ -157,7 +161,11 @@ impl Item {
         {
             s.count += 1;
         } else if self.stacks.len() < MAX_STACKS {
-            self.stacks.push(Stack { frames, count: 1 });
+            self.stacks.push(Stack {
+                frames,
+                offsets,
+                count: 1,
+            });
         }
     }
 }
@@ -165,7 +173,7 @@ impl Item {
 impl Hits {
     /// Records a hit; `code` is the up to 15 bytes that end at its rip, `stack` the
     /// return addresses on its stack.
-    pub fn add(&mut self, hit: &RawHit, code: &[u8], stack: Vec<u64>, req: &Request) {
+    pub fn add(&mut self, hit: &RawHit, code: &[u8], stack: Vec<(u64, u32)>, req: &Request) {
         self.total += 1;
         let rip = hit.regs.rip;
         if let Some(&i) = self.index.get(&rip) {

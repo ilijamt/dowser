@@ -18,6 +18,8 @@ device. On the Deck, a Decky plugin starts and stops it and holds its settings.
 - A memory viewer with a hex editor.
 - Find what writes / accesses an address.
 - Code injection (64-bit x86 games): pointer catchers.
+- Unity IL2CPP games: classes, fields and objects by name, named paths that survive game
+  updates, a dictionary and list editor, and edit presets.
 
 Optional features can be switched off with `dowserd --disable <list>`; the UI hides what
 the daemon does not offer.
@@ -45,9 +47,14 @@ attach to `target`. It holds an int32 counter (123456) and a float32 (87.5). Cha
 counter from another terminal with `docker exec dowser-dev sh -c 'echo inc > /tmp/ctl'`;
 `echo print > /tmp/ctl` and `docker logs --tail 1 dowser-dev` show its values.
 
+To work on a real game's memory away from the Deck, `cargo run --release --example snapshot -- <dir>`
+serves the API and UI over a memory snapshot: a folder with `maps`, `process.txt` and
+`mem/<start>-<end>.bin` per readable region (copied from the Deck with `GET /api/memory`).
+Writes stay in memory. `DOWSER_DISABLE` in the environment works as `--disable`.
+
 ## Docs
 
-- `docs/dev/`: how the scanner, pointers and code injection work.
+- `docs/dev/`: how the scanner, pointers, code injection and Unity IL2CPP support work.
 - `AGENTS.md`: rules for working on the code, for people and AI agents.
 
 ## License

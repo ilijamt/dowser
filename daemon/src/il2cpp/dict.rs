@@ -1,0 +1,892 @@
+//! .NET `Dictionary<TKey, TValue>` objects: read
+//! through the runtime's own field and class data, and changed by key.
+
+use super::{Il2cpp, read, read_u64, u32_at, u64_at};
+use crate::memory::Memory;
+use crate::value::{ValueType, format_bytes, parse_bytes};
+
+/// An array object's length and first element.
+const ARRAY_LEN: u64 = 0x18;
+const ARRAY_DATA: u64 = 0x20;
+/// IL2CPP counts a boxed value type's object header in its field offsets.
+const BOXED_HEADER: i32 = 0x10;
+/// More entries than a dictionary worth editing by hand has.
+const MAX_ENTRIES: usize = 1 << 16;
+
+/// One number in a key or value: the whole of a number or enum, a field of a struct.
+#[derive(Clone, Debug)]
+pub struct Part {
+    pub name: String,
+    /// From the start of the key or value.
+    pub offset: usize,
+    pub kind: u8,
+    pub ty: ValueType,
+    /// An enum's named values.
+    pub choices: Vec<(String, i64)>,
+}
+
+/// A key's or value's type; no parts when it is not made of numbers (a reference, a
+/// string, a nested struct), which can only be shown.
+#[derive(Clone, Debug)]
+pub struct Shape {
+    pub name: String,
+    pub parts: Vec<Part>,
+    pub size: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub hash: i32,
+    pub next: i32,
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+/// Offsets in the dictionary object.
+#[derive(Clone, Debug)]
+struct Fields {
+    buckets: u64,
+    entries: u64,
+    count: u64,
+    free_count: u64,
+    version: u64,
+    comparer: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Dict {
+    pub address: u64,
+    pub klass: u64,
+    pub name: String,
+    f: Fields,
+    buckets: u64,
+    /// The entries array object; 0 before the first add.
+    pub array: u64,
+    /// Offset of `_entries` in the object.
+    pub entries_field: u64,
+    n_buckets: usize,
+    pub capacity: usize,
+    pub count: usize,
+    pub free_count: i32,
+    version: i32,
+    comparer: u64,
+    pub entry_size: usize,
+    hash_off: usize,
+    next_off: usize,
+    key_off: usize,
+    pub value_off: usize,
+    pub key: Shape,
+    pub value: Shape,
+    /// The value's `Il2CppType`, for a path that goes on from it.
+    pub value_ty: u64,
+}
+
+/// What a planned change writes.
+pub type Writes = Vec<(u64, Vec<u8>)>;
+
+fn element(kind: u8) -> Option<ValueType> {
+    Some(match kind {
+        0x02 | 0x05 => ValueType::Uint8,
+        0x04 => ValueType::Int8,
+        0x03 | 0x07 => ValueType::Uint16,
+        0x06 => ValueType::Int16,
+        0x08 => ValueType::Int32,
+        0x09 => ValueType::Uint32,
+        0x0a => ValueType::Int64,
+        0x0b => ValueType::Uint64,
+        0x0c => ValueType::Float32,
+        0x0d => ValueType::Float64,
+        _ => return None,
+    })
+}
+
+fn is_int(kind: u8) -> bool {
+    matches!(kind, 0x02..=0x0b)
+}
+
+impl Part {
+    fn size(&self) -> usize {
+        self.ty.size()
+    }
+
+    fn bytes<'a>(&self, b: &'a [u8]) -> &'a [u8] {
+        &b[self.offset..self.offset + self.size()]
+    }
+
+    /// The part as a sign-extended integer (integers only).
+    fn int(&self, b: &[u8]) -> i64 {
+        let mut w = [0u8; 8];
+        let s = self.bytes(b);
+        w[..s.len()].copy_from_slice(s);
+        let u = u64::from_le_bytes(w);
+        let bits = 64 - 8 * s.len() as u32;
+        match self.ty {
+            ValueType::Int8 | ValueType::Int16 | ValueType::Int32 | ValueType::Int64 => {
+                ((u << bits) as i64) >> bits
+            }
+            _ => u as i64,
+        }
+    }
+
+    /// The number, or the enum name for it.
+    pub fn text(&self, b: &[u8]) -> String {
+        let n = format_bytes(self.ty, self.bytes(b));
+        if is_int(self.kind)
+            && let Some((name, _)) = self.choices.iter().find(|(_, v)| *v == self.int(b))
+        {
+            return name.clone();
+        }
+        n
+    }
+
+    /// The bytes for `s`: a number, or one of the enum's names.
+    fn encode(&self, s: &str) -> Result<Vec<u8>, String> {
+        let s = s.trim();
+        if let Some((_, v)) = self.choices.iter().find(|(n, _)| n == s) {
+            return Ok(v.to_le_bytes()[..self.size()].to_vec());
+        }
+        parse_bytes(self.ty, s).map_err(|e| format!("{}: {e}", self.name))
+    }
+}
+
+impl Shape {
+    fn opaque(name: String, size: usize) -> Self {
+        Self {
+            name,
+            parts: Vec::new(),
+            size,
+        }
+    }
+
+    /// The bytes that tell two keys apart: the parts, or all of it.
+    fn identity(&self, b: &[u8]) -> Vec<u8> {
+        if self.parts.is_empty() {
+            return b.to_vec();
+        }
+        self.parts
+            .iter()
+            .flat_map(|p| p.bytes(b).to_vec())
+            .collect()
+    }
+
+    pub fn text(&self, b: &[u8]) -> String {
+        if self.parts.is_empty() {
+            return b
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        self.parts
+            .iter()
+            .map(|p| p.text(b))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Each part as a number (enum names as their value), for a form.
+    pub fn numbers(&self, b: &[u8]) -> Vec<String> {
+        self.parts
+            .iter()
+            .map(|p| format_bytes(p.ty, p.bytes(b)))
+            .collect()
+    }
+
+    /// The bytes for one string per part.
+    pub fn encode(&self, parts: &[String]) -> Result<Vec<u8>, String> {
+        if self.parts.is_empty() {
+            return Err(format!("values of type {} cannot be typed in", self.name));
+        }
+        if parts.len() != self.parts.len() {
+            return Err(format!(
+                "{} needs {} part(s), got {}",
+                self.name,
+                self.parts.len(),
+                parts.len()
+            ));
+        }
+        let mut b = vec![0u8; self.size];
+        for (p, s) in self.parts.iter().zip(parts) {
+            let v = p.encode(s)?;
+            b[p.offset..p.offset + v.len()].copy_from_slice(&v);
+        }
+        Ok(b)
+    }
+}
+
+/// A rule for a key's hash code.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rule {
+    /// .NET's `GetHashCode` of a lone number or enum.
+    Net,
+    /// The parts shifted left by these bits and added.
+    Shifts([u32; 4]),
+}
+
+fn net_hash(p: &Part, b: &[u8]) -> Option<u32> {
+    let v = p.int(b);
+    Some(match p.ty {
+        ValueType::Int8 => (v as i32 ^ ((v as i32) << 8)) as u32,
+        ValueType::Int16 => (v as u16 as u32) | ((v as i32) << 16) as u32,
+        // char: value | value << 16; ushort: the value
+        ValueType::Uint16 if p.kind == 0x03 => (v as u32) | ((v as u32) << 16),
+        ValueType::Int64 | ValueType::Uint64 => (v as u64 as u32) ^ ((v as u64 >> 32) as u32),
+        _ if is_int(p.kind) => v as u32,
+        _ => return None,
+    })
+}
+
+impl Shape {
+    fn rules(&self) -> Vec<(Rule, bool)> {
+        let ints = !self.parts.is_empty()
+            && self.parts.len() <= 4
+            && self.parts.iter().all(|p| is_int(p.kind) && p.size() <= 4);
+        let mut rules = Vec::new();
+        if self.parts.len() == 1 && is_int(self.parts[0].kind) {
+            rules.push(Rule::Net);
+        }
+        if ints {
+            let n = self.parts.len() as u32;
+            for code in 0..4u32.pow(n) {
+                let mut s = [0u32; 4];
+                for (i, x) in s.iter_mut().enumerate().take(n as usize) {
+                    *x = 8 * ((code / 4u32.pow(i as u32)) % 4);
+                }
+                rules.push(Rule::Shifts(s));
+            }
+        }
+        rules
+            .into_iter()
+            .flat_map(|r| [(r, false), (r, true)])
+            .collect()
+    }
+
+    fn hash(&self, (rule, mask): (Rule, bool), b: &[u8]) -> Option<i32> {
+        let h = match rule {
+            Rule::Net => net_hash(&self.parts[0], b)?,
+            Rule::Shifts(s) => self
+                .parts
+                .iter()
+                .zip(s)
+                .fold(0u32, |h, (p, s)| h.wrapping_add((p.int(b) as u32) << s)),
+        };
+        Some(if mask { h & 0x7fff_ffff } else { h } as i32)
+    }
+}
+
+impl Il2cpp {
+    /// A key's or value's shape, from its `Il2CppType` and the room it has in an entry.
+    pub fn shape(&self, mem: &dyn Memory, ty: u64, size: usize) -> Shape {
+        let name = self.type_name(mem, ty, 0).0;
+        let Some((kind, data)) = self.type_kind(mem, ty) else {
+            return Shape::opaque(name, size);
+        };
+        if let Some(t) = element(kind) {
+            return Shape {
+                name,
+                parts: vec![Part {
+                    name: "value".into(),
+                    offset: 0,
+                    kind,
+                    ty: t,
+                    choices: Vec::new(),
+                }],
+                size,
+            };
+        }
+        // A value type: an enum, or a struct of numbers and enums.
+        let class = (kind == 0x11)
+            .then(|| self.def_index(data))
+            .flatten()
+            .and_then(|i| self.class(mem, i));
+        let Some(c) = class else {
+            return Shape::opaque(name, size);
+        };
+        if let Some((k, choices)) = self.enum_values(mem, &c) {
+            return match element(k) {
+                Some(t) => Shape {
+                    name,
+                    parts: vec![Part {
+                        name: "value".into(),
+                        offset: 0,
+                        kind: k,
+                        ty: t,
+                        choices,
+                    }],
+                    size,
+                },
+                None => Shape::opaque(name, size),
+            };
+        }
+        let mut parts = Vec::new();
+        for f in c.fields.iter().filter(|f| !f.is_static && !f.literal) {
+            let off = f.offset - BOXED_HEADER;
+            let Some((k, d)) = self.type_kind(mem, f.ty) else {
+                return Shape::opaque(name, size);
+            };
+            let (k, choices) = if element(k).is_some() {
+                (k, Vec::new())
+            } else {
+                let e = (k == 0x11)
+                    .then(|| self.def_index(d))
+                    .flatten()
+                    .and_then(|i| self.class(mem, i))
+                    .and_then(|ec| self.enum_values(mem, &ec));
+                match e {
+                    Some(v) => v,
+                    None => return Shape::opaque(name, size),
+                }
+            };
+            let Some(t) = element(k) else {
+                return Shape::opaque(name, size);
+            };
+            if off < 0 || off as usize + t.size() > size {
+                return Shape::opaque(name, size);
+            }
+            parts.push(Part {
+                name: f.name.clone(),
+                offset: off as usize,
+                kind: k,
+                ty: t,
+                choices,
+            });
+        }
+        if parts.is_empty() {
+            return Shape::opaque(name, size);
+        }
+        Shape { name, parts, size }
+    }
+
+    /// The dictionary object at `obj`; its layout is worked out once per class.
+    pub fn dict(&self, mem: &dyn Memory, obj: u64) -> Result<Dict, String> {
+        let k =
+            read_u64(mem, obj).ok_or_else(|| format!("0x{obj:x} is not a Dictionary object"))?;
+        let cached = self.cache.dicts.lock().unwrap().get(&k).cloned();
+        if let Some(mut d) = cached {
+            d.address = obj;
+            d.load(mem)?;
+            return Ok(d);
+        }
+        let d = self.dict_layout(mem, obj)?;
+        self.cache.dicts.lock().unwrap().insert(k, d.clone());
+        Ok(d)
+    }
+
+    fn dict_layout(&self, mem: &dyn Memory, obj: u64) -> Result<Dict, String> {
+        let not = || format!("0x{obj:x} is not a Dictionary object");
+        let k = read_u64(mem, obj).ok_or_else(not)?;
+        let c = self.class_at(mem, k).ok_or_else(not)?;
+        if c.name.namespace != "System.Collections.Generic" || c.name.name != "Dictionary`2" {
+            return Err(format!(
+                "0x{obj:x} is a {}, not a Dictionary",
+                c.name.full()
+            ));
+        }
+        let field = |names: [&str; 2]| {
+            c.fields
+                .iter()
+                .find(|f| !f.is_static && names.contains(&f.name.as_str()))
+                .map(|f| f.offset as u64)
+                .ok_or_else(|| format!("this Dictionary has no {} field", names[0]))
+        };
+        let f = Fields {
+            buckets: field(["_buckets", "buckets"])?,
+            entries: field(["_entries", "entries"])?,
+            count: field(["_count", "count"])?,
+            free_count: field(["_freeCount", "freeCount"])?,
+            version: field(["_version", "version"])?,
+            comparer: field(["_comparer", "comparer"])?,
+        };
+        let top = [
+            f.buckets,
+            f.entries,
+            f.count,
+            f.free_count,
+            f.version,
+            f.comparer,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        let o = read(mem, obj, top as usize + 8).ok_or_else(not)?;
+        let buckets = u64_at(&o, f.buckets);
+        let array = u64_at(&o, f.entries);
+        let count = u32_at(&o, f.count) as i32;
+        let free_count = u32_at(&o, f.free_count) as i32;
+        let version = u32_at(&o, f.version) as i32;
+        let comparer = u64_at(&o, f.comparer);
+
+        // The entry type: from the array's element class when there is an array, else
+        // from the dictionary's generic arguments is not needed (nothing to show or add).
+        if array == 0 || buckets == 0 {
+            return Err("this Dictionary has no storage yet (the game has not added to it)".into());
+        }
+        let ak = read_u64(mem, array).ok_or("the entries array could not be read")?;
+        let l = self.layout;
+        let ek = read_u64(mem, ak + l.element_class).ok_or("the entries array has no class")?;
+        let esize = read(mem, ak + l.element_size, 4)
+            .map(|b| u32_at(&b, 0) as usize)
+            .filter(|&s| (8..=4096).contains(&s))
+            .ok_or("the entries' size is not readable")?;
+        let ec = self
+            .class_at(mem, ek)
+            .ok_or("the entries' class is not readable")?;
+        let entry_field = |n: &str| {
+            ec.fields
+                .iter()
+                .find(|x| !x.is_static && x.name == n)
+                .map(|x| (x.offset - BOXED_HEADER, x.ty))
+                .filter(|(o, _)| *o >= 0 && (*o as usize) < esize)
+                .ok_or_else(|| format!("the entries have no {n} field"))
+        };
+        let (hash_off, _) = entry_field("hashCode")?;
+        let (next_off, _) = entry_field("next")?;
+        let (key_off, key_ty) = entry_field("key")?;
+        let (value_off, value_ty) = entry_field("value")?;
+        let mut offs = [hash_off, next_off, key_off, value_off].map(|x| x as usize);
+        offs.sort();
+        let room = |at: i32| {
+            let at = at as usize;
+            offs.iter().find(|&&o| o > at).copied().unwrap_or(esize) - at
+        };
+        let key = self.shape(mem, key_ty, room(key_off));
+        let value = self.shape(mem, value_ty, room(value_off));
+        let len = |a: u64| {
+            read_u64(mem, a + ARRAY_LEN)
+                .map(|n| n as usize)
+                .filter(|&n| n <= MAX_ENTRIES)
+        };
+        let capacity = len(array).ok_or("the entries array's length is not readable")?;
+        let n_buckets = len(buckets)
+            .filter(|&n| n > 0)
+            .ok_or("the buckets' length is not readable")?;
+        if count < 0 || count as usize > capacity {
+            return Err(format!("the count {count} does not fit the array"));
+        }
+        Ok(Dict {
+            address: obj,
+            klass: k,
+            name: format!("Dictionary<{}, {}>", key.name, value.name),
+            entries_field: f.entries,
+            f,
+            buckets,
+            array,
+            n_buckets,
+            capacity,
+            count: count as usize,
+            free_count,
+            version,
+            comparer,
+            entry_size: esize,
+            hash_off: hash_off as usize,
+            next_off: next_off as usize,
+            key_off: key_off as usize,
+            value_off: value_off as usize,
+            key,
+            value,
+            value_ty,
+        })
+    }
+}
+
+/// What to change.
+pub enum Change<'a> {
+    Set { key: &'a [String], value: &'a str },
+    Add { key: &'a [String], value: &'a str },
+    Remove { key: &'a [String] },
+}
+
+impl Dict {
+    /// Reads the object's own fields again: storage, count, version.
+    fn load(&mut self, mem: &dyn Memory) -> Result<(), String> {
+        let f = &self.f;
+        let top = [
+            f.buckets,
+            f.entries,
+            f.count,
+            f.free_count,
+            f.version,
+            f.comparer,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        let o =
+            read(mem, self.address, top as usize + 8).ok_or("the Dictionary is not readable")?;
+        self.buckets = u64_at(&o, f.buckets);
+        self.array = u64_at(&o, f.entries);
+        let count = u32_at(&o, f.count) as i32;
+        self.free_count = u32_at(&o, f.free_count) as i32;
+        self.version = u32_at(&o, f.version) as i32;
+        self.comparer = u64_at(&o, f.comparer);
+        if self.array == 0 || self.buckets == 0 {
+            return Err("this Dictionary has no storage yet (the game has not added to it)".into());
+        }
+        let len = |a: u64| {
+            read_u64(mem, a + ARRAY_LEN)
+                .map(|n| n as usize)
+                .filter(|&n| n <= MAX_ENTRIES)
+        };
+        self.capacity = len(self.array).ok_or("the entries array's length is not readable")?;
+        self.n_buckets = len(self.buckets)
+            .filter(|&n| n > 0)
+            .ok_or("the buckets' length is not readable")?;
+        if count < 0 || count as usize > self.capacity {
+            return Err(format!("the count {count} does not fit the array"));
+        }
+        self.count = count as usize;
+        Ok(())
+    }
+
+    /// The entry with key `text`: parts separated by commas (enum names or numbers),
+    /// missing parts 0.
+    pub fn find_key(&self, mem: &dyn Memory, text: &str) -> Option<usize> {
+        let mut parts: Vec<String> = text.split(',').map(|p| p.trim().to_string()).collect();
+        if parts.len() > self.key.parts.len() {
+            return None;
+        }
+        parts.resize(self.key.parts.len(), "0".into());
+        let k = self.key.encode(&parts).ok()?;
+        self.find(&self.entries(mem).ok()?, &k)
+    }
+
+    fn entry_at(&self, i: usize) -> u64 {
+        self.array + ARRAY_DATA + (i * self.entry_size) as u64
+    }
+
+    /// The address of entry `i`'s value.
+    pub fn value_at(&self, i: usize) -> u64 {
+        self.entry_at(i) + self.value_off as u64
+    }
+
+    /// The live entries, in order (removed ones, when `free` is not 0, included).
+    pub fn entries(&self, mem: &dyn Memory) -> Result<Vec<Entry>, String> {
+        let b = read(mem, self.entry_at(0), self.count * self.entry_size)
+            .ok_or("the entries could not be read")?;
+        Ok(b.chunks_exact(self.entry_size)
+            .map(|e| Entry {
+                hash: u32_at(e, self.hash_off as u64) as i32,
+                next: u32_at(e, self.next_off as u64) as i32,
+                key: e[self.key_off..self.key_off + self.key.size].to_vec(),
+                value: e[self.value_off..self.value_off + self.value.size].to_vec(),
+            })
+            .collect())
+    }
+
+    /// The keys, to tell two copies of one dictionary apart.
+    pub fn key_set(&self, entries: &[Entry]) -> Vec<Vec<u8>> {
+        let mut k: Vec<Vec<u8>> = entries.iter().map(|e| self.key.identity(&e.key)).collect();
+        k.sort();
+        k
+    }
+
+    fn find(&self, entries: &[Entry], key: &[u8]) -> Option<usize> {
+        let id = self.key.identity(key);
+        entries.iter().position(|e| self.key.identity(&e.key) == id)
+    }
+
+    /// The hash code for a new key: every rule that fits all entries must agree on it.
+    fn hash_for(&self, entries: &[Entry], key: &[u8]) -> Result<i32, String> {
+        let rules = self.key.rules();
+        if rules.is_empty() {
+            return Err(format!(
+                "keys of type {} cannot be added: their hash code is not known",
+                self.key.name
+            ));
+        }
+        let fitting: Vec<_> = if entries.is_empty() {
+            if self.comparer != 0 || !rules.iter().any(|r| r.0 == Rule::Net) {
+                return Err(
+                    "the dictionary is empty, so the rule for its hash codes cannot be checked"
+                        .into(),
+                );
+            }
+            vec![(Rule::Net, false)]
+        } else {
+            rules
+                .into_iter()
+                .filter(|&r| {
+                    entries
+                        .iter()
+                        .all(|e| self.key.hash(r, &e.key) == Some(e.hash))
+                })
+                .collect()
+        };
+        let hashes: Vec<i32> = fitting
+            .iter()
+            .filter_map(|&r| self.key.hash(r, key))
+            .collect();
+        match hashes.first() {
+            None => Err("no known rule gives the hash codes of the entries there".into()),
+            Some(&h) if hashes.iter().all(|&x| x == h) => Ok(h),
+            Some(_) => Err(
+                "the entries there do not tell how this key's hash code is made (its parts \
+                 differ from every entry's)"
+                    .into(),
+            ),
+        }
+    }
+
+    /// Entries, buckets, count and version for `entries`, in this order.
+    fn rebuild(&self, entries: &[Entry]) -> Writes {
+        let mut buckets = vec![0i32; self.n_buckets];
+        let mut w = Writes::new();
+        for (i, e) in entries.iter().enumerate() {
+            let b = (e.hash as u32 as usize) % self.n_buckets;
+            let mut x = vec![0u8; self.entry_size];
+            x[self.hash_off..self.hash_off + 4].copy_from_slice(&e.hash.to_le_bytes());
+            x[self.next_off..self.next_off + 4].copy_from_slice(&(buckets[b] - 1).to_le_bytes());
+            x[self.key_off..self.key_off + e.key.len()].copy_from_slice(&e.key);
+            x[self.value_off..self.value_off + e.value.len()].copy_from_slice(&e.value);
+            buckets[b] = i as i32 + 1;
+            w.push((self.entry_at(i), x));
+        }
+        for i in entries.len()..self.count {
+            w.push((self.entry_at(i), vec![0u8; self.entry_size]));
+        }
+        w.push((
+            self.buckets + ARRAY_DATA,
+            buckets.iter().flat_map(|b| b.to_le_bytes()).collect(),
+        ));
+        w.push((
+            self.address + self.f.count,
+            (entries.len() as i32).to_le_bytes().to_vec(),
+        ));
+        w.push((
+            self.address + self.f.version,
+            self.version.wrapping_add(1).to_le_bytes().to_vec(),
+        ));
+        w
+    }
+
+    fn value_bytes(&self, s: &str) -> Result<Vec<u8>, String> {
+        let mut v = self.value.encode(&[s.to_string()])?;
+        v.resize(self.value.size, 0);
+        Ok(v)
+    }
+
+    /// The writes `change` makes to this dictionary, holding `entries`.
+    pub fn plan(&self, entries: &[Entry], change: &Change) -> Result<Writes, String> {
+        let structural = !matches!(change, Change::Set { .. });
+        if structural && self.free_count != 0 {
+            return Err(
+                "this dictionary has removed entries in it; adding or removing is not supported"
+                    .into(),
+            );
+        }
+        match *change {
+            Change::Set { key, value } => {
+                let k = self.key.encode(key)?;
+                let i = self
+                    .find(entries, &k)
+                    .ok_or("that key is not in the dictionary")?;
+                let v = self.value_bytes(value)?;
+                Ok(vec![(self.value_at(i), v)])
+            }
+            Change::Add { key, value } => {
+                let k = self.key.encode(key)?;
+                if self.find(entries, &k).is_some() {
+                    return Err("that key is already in the dictionary".into());
+                }
+                if entries.len() >= self.capacity {
+                    return Err(
+                        "the dictionary is full; the game would have to make it larger".into(),
+                    );
+                }
+                let hash = self.hash_for(entries, &k)?;
+                let mut all = entries.to_vec();
+                all.push(Entry {
+                    hash,
+                    next: -1,
+                    key: k,
+                    value: self.value_bytes(value)?,
+                });
+                Ok(self.rebuild(&all))
+            }
+            Change::Remove { key } => {
+                let k = self.key.encode(key)?;
+                let i = self
+                    .find(entries, &k)
+                    .ok_or("that key is not in the dictionary")?;
+                let mut all = entries.to_vec();
+                all.remove(i);
+                Ok(self.rebuild(&all))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn part(name: &str, offset: usize, kind: u8) -> Part {
+        Part {
+            name: name.into(),
+            offset,
+            kind,
+            ty: element(kind).unwrap(),
+            choices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn compressed_constants() {
+        assert_eq!(super::super::constant(0x05, &[7]), Some(7));
+        assert_eq!(super::super::constant(0x09, &[0x81, 0x02]), Some(0x102));
+        // zig-zag: 3 is -2, 4 is 2
+        assert_eq!(super::super::constant(0x08, &[3]), Some(-2));
+        assert_eq!(super::super::constant(0x08, &[4]), Some(2));
+        assert_eq!(
+            super::super::constant(0x09, &[0xf0, 1, 0, 0, 0x80]),
+            Some(0x8000_0001)
+        );
+    }
+
+    #[test]
+    fn hash_rules_fit_the_entries() {
+        // A struct key {byte type; byte difficulty}, hashed as type << 8 | difficulty.
+        let key = Shape {
+            name: "Info".into(),
+            parts: vec![part("type", 0, 0x05), part("difficulty", 1, 0x05)],
+            size: 4,
+        };
+        let e = |t: u8, h: i32| Entry {
+            hash: h,
+            next: -1,
+            key: vec![t, 0, 0, 0],
+            value: vec![1, 0, 0, 0],
+        };
+        let d = |entries: usize| Dict {
+            address: 0x1000,
+            klass: 0,
+            name: String::new(),
+            f: Fields {
+                buckets: 0x10,
+                entries: 0x18,
+                count: 0x20,
+                free_count: 0x28,
+                version: 0x2c,
+                comparer: 0x30,
+            },
+            buckets: 0x2000,
+            array: 0x3000,
+            entries_field: 0x18,
+            n_buckets: 7,
+            capacity: 7,
+            count: entries,
+            free_count: 0,
+            version: 5,
+            comparer: 0,
+            entry_size: 16,
+            hash_off: 0,
+            next_off: 4,
+            key_off: 8,
+            value_off: 12,
+            key: key.clone(),
+            value: Shape {
+                name: "uint".into(),
+                parts: vec![part("value", 0, 0x09)],
+                size: 4,
+            },
+            value_ty: 0,
+        };
+        let entries = vec![e(0, 0), e(2, 0x200), e(3, 0x300)];
+        let dict = d(3);
+        let k = |t: &str, diff: &str| vec![t.to_string(), diff.to_string()];
+        assert_eq!(
+            dict.hash_for(&entries, &key.encode(&k("1", "0")).unwrap()),
+            Ok(0x100)
+        );
+        // The difficulty's shift is not known: every entry has 0 there.
+        assert!(
+            dict.hash_for(&entries, &key.encode(&k("1", "1")).unwrap())
+                .is_err()
+        );
+
+        let w = dict
+            .plan(
+                &entries,
+                &Change::Add {
+                    key: &k("1", "0"),
+                    value: "9",
+                },
+            )
+            .unwrap();
+        // The new entry goes last, chained into bucket 0x100 % 7 = 4.
+        let (at, bytes) = &w[3];
+        assert_eq!(*at, 0x3020 + 3 * 16);
+        assert_eq!(bytes[0..4], 0x100i32.to_le_bytes());
+        assert_eq!(bytes[8], 1);
+        assert_eq!(bytes[12], 9);
+        let buckets = &w[4].1;
+        let b = |i: usize| i32::from_le_bytes(buckets[4 * i..4 * i + 4].try_into().unwrap());
+        // 0 % 7 = 0, 0x200 % 7 = 1, 0x300 % 7 = 5, 0x100 % 7 = 4 (1-based entry numbers)
+        assert_eq!((b(0), b(1), b(5), b(4)), (1, 2, 3, 4));
+        assert_eq!(w[5], (0x1020, 4i32.to_le_bytes().to_vec()));
+        assert_eq!(w[6], (0x102c, 6i32.to_le_bytes().to_vec()));
+
+        assert!(
+            dict.plan(
+                &entries,
+                &Change::Add {
+                    key: &k("2", "0"),
+                    value: "1"
+                }
+            )
+            .is_err(),
+            "already there"
+        );
+        let w = dict
+            .plan(&entries, &Change::Remove { key: &k("0", "0") })
+            .unwrap();
+        // Two left, moved up; the third slot cleared.
+        assert_eq!(w[0].1[8], 2);
+        assert_eq!(w[2], (0x3020 + 32, vec![0u8; 16]));
+        assert_eq!(w[4], (0x1020, 2i32.to_le_bytes().to_vec()));
+        let w = dict
+            .plan(
+                &entries,
+                &Change::Set {
+                    key: &k("3", "0"),
+                    value: "42",
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            w,
+            vec![(0x3020 + 2 * 16 + 12, 42u32.to_le_bytes().to_vec())]
+        );
+
+        // A full dictionary, or one with removed entries, is not rebuilt.
+        let mut full = d(3);
+        full.capacity = 3;
+        assert!(
+            full.plan(
+                &entries,
+                &Change::Add {
+                    key: &k("1", "0"),
+                    value: "1"
+                }
+            )
+            .is_err()
+        );
+        let mut freed = d(3);
+        freed.free_count = 1;
+        assert!(
+            freed
+                .plan(&entries, &Change::Remove { key: &k("0", "0") })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn net_hash_of_numbers() {
+        let p = part("value", 0, 0x08);
+        assert_eq!(net_hash(&p, &(-5i32).to_le_bytes()), Some(-5i32 as u32));
+        let p = part("value", 0, 0x0a);
+        assert_eq!(net_hash(&p, &0x1_0000_0002u64.to_le_bytes()), Some(3));
+        let p = part("value", 0, 0x06);
+        assert_eq!(net_hash(&p, &(-1i16).to_le_bytes()), Some(0xffff_ffff));
+    }
+}

@@ -77,6 +77,8 @@ pub fn is_pe(path: &str) -> bool {
 pub struct Modules {
     pub list: Vec<Module>,
     pub ptr_size: usize,
+    /// Resolves named locations (IL2CPP games, `unity` feature).
+    pub names: Option<std::sync::Arc<dyn crate::location::Names>>,
 }
 
 impl Modules {
@@ -137,6 +139,7 @@ impl Modules {
                 image: true,
             }],
             ptr_size,
+            names: None,
         }
     }
 }

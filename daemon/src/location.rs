@@ -1,5 +1,5 @@
-//! Watch-list locations: an absolute address, `module+offset` or `$variable+offset`,
-//! followed by pointer offsets.
+//! Watch-list locations: an absolute address, `module+offset`, `$variable+offset` or a
+//! named path into an IL2CPP game (`Class::field.field[0]`), followed by pointer offsets.
 
 use std::collections::BTreeMap;
 
@@ -19,6 +19,136 @@ pub enum Base {
         name: String,
         offset: u64,
     },
+    /// Fields by name from a static field, or from a variable holding the start of a path.
+    Named(NamePath),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Root {
+    /// `Class::field`.
+    Static { class: String, field: String },
+    /// `$name`: a variable whose location is a named path.
+    Var(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Step {
+    /// `.name`
+    Field(String),
+    /// `[...]`: an array or list index, or a dictionary key.
+    Index(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NamePath {
+    pub root: Root,
+    pub steps: Vec<Step>,
+}
+
+/// Resolves named paths: the IL2CPP data of the attached game.
+pub trait Names: Send + Sync + std::fmt::Debug {
+    /// The address the path leads to (a variable root already replaced).
+    fn resolve(&self, mem: &dyn Memory, modules: &Modules, path: &NamePath) -> Option<u64>;
+}
+
+impl NamePath {
+    fn steps_string(steps: &[Step]) -> String {
+        steps
+            .iter()
+            .map(|s| match s {
+                Step::Field(f) => format!(".{f}"),
+                Step::Index(i) => format!("[{i}]"),
+            })
+            .collect()
+    }
+
+    /// Parses the steps after the root: `.field` and `[index]`, any number.
+    pub fn parse_steps(mut t: &str) -> Result<Vec<Step>, String> {
+        let mut steps = Vec::new();
+        let ident = |c: char| c.is_ascii_alphanumeric() || "_<>`".contains(c);
+        while !t.is_empty() {
+            if let Some(r) = t.strip_prefix('.') {
+                let n = r.find(|c: char| !ident(c)).unwrap_or(r.len());
+                if n == 0 {
+                    return Err(format!("a field name is missing before {r:?}"));
+                }
+                steps.push(Step::Field(r[..n].into()));
+                t = &r[n..];
+            } else if let Some(r) = t.strip_prefix('[') {
+                let end = r.find(']').ok_or("a [ has no ]")?;
+                let i = r[..end].trim();
+                if i.is_empty() {
+                    return Err("[] needs an index or a key".into());
+                }
+                steps.push(Step::Index(i.into()));
+                t = &r[end + 1..];
+            } else {
+                return Err(format!("expected .field or [index] at {t:?}"));
+            }
+        }
+        Ok(steps)
+    }
+
+    /// `Class::field.steps` or `$var.steps`.
+    fn parse(b: &str) -> Result<Option<Self>, String> {
+        if let Some(v) = b.strip_prefix('$') {
+            let Some(at) = v.find(['.', '[']) else {
+                return Ok(None);
+            };
+            let name = &v[..at];
+            check_var_name(name)?;
+            return Ok(Some(Self {
+                root: Root::Var(name.into()),
+                steps: Self::parse_steps(&v[at..])?,
+            }));
+        }
+        let Some((class, rest)) = b.split_once("::") else {
+            return Ok(None);
+        };
+        let class = class.trim();
+        let n = rest.find(['.', '[']).unwrap_or(rest.len());
+        let field = rest[..n].trim();
+        if class.is_empty() || field.is_empty() {
+            return Err("a named location reads Class::staticField.field[index]".into());
+        }
+        Ok(Some(Self {
+            root: Root::Static {
+                class: class.into(),
+                field: field.into(),
+            },
+            steps: Self::parse_steps(&rest[n..])?,
+        }))
+    }
+
+    /// The path with a variable root replaced by the path the variable holds (a named path
+    /// with no offsets, not itself starting from a variable).
+    pub fn joined(&self, vars: &Vars) -> Option<NamePath> {
+        let Root::Var(name) = &self.root else {
+            return Some(self.clone());
+        };
+        match vars.get(name)? {
+            Location {
+                base: Base::Named(start),
+                offsets,
+            } if offsets.is_empty() && !matches!(start.root, Root::Var(_)) => {
+                let mut steps = start.steps.clone();
+                steps.extend(self.steps.iter().cloned());
+                Some(NamePath {
+                    root: start.root.clone(),
+                    steps,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn to_text(&self) -> String {
+        let root = match &self.root {
+            Root::Static { class, field } => format!("{class}::{field}"),
+            Root::Var(v) => format!("${v}"),
+        };
+        root + &Self::steps_string(&self.steps)
+    }
 }
 
 /// Most variables per address list.
@@ -63,7 +193,9 @@ impl Location {
     /// or `$var+0x10`. Offsets are hex with an optional sign and 0x.
     pub fn parse(base: &str, offsets: &[String]) -> Result<Self, String> {
         let b = base.trim();
-        let base = if let Some(v) = b.strip_prefix('$') {
+        let base = if let Some(p) = NamePath::parse(b)? {
+            Base::Named(p)
+        } else if let Some(v) = b.strip_prefix('$') {
             let (name, off) = match v.split_once('+') {
                 Some((n, o)) => (
                     n.trim(),
@@ -108,6 +240,7 @@ impl Location {
             Base::Module { name, offset } => format!("{name}+{}", fmt_addr(*offset)),
             Base::Var { name, offset: 0 } => format!("${name}"),
             Base::Var { name, offset } => format!("${name}+{}", fmt_addr(*offset)),
+            Base::Named(p) => p.to_text(),
         }
     }
 
@@ -131,6 +264,10 @@ impl Location {
                 // Variables cannot nest, so this resolves without vars.
                 v.resolve(mem, modules)?.checked_add(*offset)?
             }
+            Base::Named(p) => {
+                let path = p.joined(vars)?;
+                modules.names.as_ref()?.resolve(mem, modules, &path)?
+            }
         };
         for &off in &self.offsets {
             // A null pointer means the object does not exist (yet): no address.
@@ -144,6 +281,8 @@ impl Location {
     pub fn needs_module(&self) -> Option<&str> {
         match &self.base {
             Base::Module { name, .. } => Some(name),
+            // IL2CPP's classes; the module list carries the resolver.
+            Base::Named(_) => Some("GameAssembly.dll"),
             Base::Var { .. } | Base::Abs(_) => None,
         }
     }
@@ -151,14 +290,22 @@ impl Location {
     /// The module this location starts in; for a variable, the one the variable starts in.
     pub fn needs_module_in<'a>(&'a self, vars: &'a Vars) -> Option<&'a str> {
         match &self.base {
-            Base::Var { name, .. } => vars.get(name)?.needs_module(),
+            Base::Var { name, .. }
+            | Base::Named(NamePath {
+                root: Root::Var(name),
+                ..
+            }) => vars.get(name)?.needs_module(),
             _ => self.needs_module(),
         }
     }
 
     pub fn var(&self) -> Option<&str> {
         match &self.base {
-            Base::Var { name, .. } => Some(name),
+            Base::Var { name, .. }
+            | Base::Named(NamePath {
+                root: Root::Var(name),
+                ..
+            }) => Some(name),
             _ => None,
         }
     }

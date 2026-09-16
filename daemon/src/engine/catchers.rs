@@ -15,12 +15,76 @@ mod install;
 #[cfg(feature = "debugger")]
 pub use install::HookCode;
 
-/// What a catcher catches: `register` when the instruction at `code` runs.
+/// What a catcher catches: `register` when the instruction at `code` runs (and `when`
+/// holds, if given).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CatchDef {
     /// `0x...` or `module+offset`.
     pub code: String,
     pub register: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<CatchWhen>,
+}
+
+/// A catcher's condition: `what` holds `value` when the instruction runs.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CatchWhen {
+    /// A register (`rdx`), or a stack slot as the instruction sees it (`[rsp+0x28]`):
+    /// a return address there tells the callers of a shared helper apart.
+    pub what: String,
+    /// A number, or `module+offset` (a return address); resolved on install.
+    pub value: String,
+}
+
+/// What a condition compares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Compared {
+    /// A register's index (`regs::gpr_index`).
+    Reg(usize),
+    /// `[rsp+offset]`.
+    Stack(u32),
+}
+
+/// Stack slots further up than this are not a caller's return address.
+const MAX_STACK: u32 = 0x1000;
+
+pub(super) fn compared(what: &str) -> std::result::Result<Compared, String> {
+    let w: String = what
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase();
+    if let Some(inner) = w.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        let off = match inner.strip_prefix("rsp") {
+            Some("") => 0,
+            Some(rest) => {
+                let n = rest
+                    .strip_prefix('+')
+                    .ok_or_else(|| format!("{what:?}: only [rsp] or [rsp+offset]"))?;
+                match n.strip_prefix("0x") {
+                    Some(h) => u32::from_str_radix(h, 16),
+                    None => n.parse(),
+                }
+                .map_err(|_| format!("{what:?}: the offset is not a number"))?
+            }
+            None => return Err(format!("{what:?}: only [rsp] or [rsp+offset]")),
+        };
+        if off > MAX_STACK || off % 8 != 0 {
+            return Err(format!(
+                "{what:?}: the offset must be a multiple of 8, at most {MAX_STACK:#x}"
+            ));
+        }
+        return Ok(Compared::Stack(off));
+    }
+    match gpr_index(&w) {
+        Some(i) if w != "rsp" => Ok(Compared::Reg(i)),
+        Some(_) => {
+            Err("rsp moves while the hook runs; compare a stack slot ([rsp+0x8]) instead".into())
+        }
+        None => Err(format!(
+            "{what:?} is neither a 64-bit register (rax..r15) nor [rsp+offset]"
+        )),
+    }
 }
 
 /// The `catchers` feature's state. Attach and detach drop it, taking every hook out of
@@ -73,6 +137,20 @@ pub(super) fn check_def(def: &CatchDef) -> Result<Location> {
         return Err(Error::BadRequest(
             "the code address cannot be a variable".into(),
         ));
+    }
+    if let Some(w) = &def.when {
+        compared(&w.what).map_err(Error::BadRequest)?;
+        if def.register.eq_ignore_ascii_case("rsp") {
+            return Err(Error::BadRequest(
+                "a catcher with a condition cannot catch rsp".into(),
+            ));
+        }
+        let v = Location::parse(&w.value, &[]).map_err(Error::BadRequest)?;
+        if v.var().is_some() || !v.offsets.is_empty() {
+            return Err(Error::BadRequest(
+                "the value is a number or module+offset".into(),
+            ));
+        }
     }
     Ok(code)
 }

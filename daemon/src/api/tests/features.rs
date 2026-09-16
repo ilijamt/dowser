@@ -22,6 +22,21 @@ const ROUTES: &[(&[Feature], &str, &str)] = &[
     ),
     (&[Feature::Trace], "GET", "/api/trace"),
     (&[Feature::Catchers], "POST", "/api/vars/obj/install"),
+    (&[Feature::Unity], "GET", "/api/unity"),
+    (&[Feature::Unity], "GET", "/api/unity/classes"),
+    (&[Feature::Unity], "GET", "/api/unity/classes/0"),
+    (&[Feature::Unity], "GET", "/api/unity/dict"),
+    (&[Feature::Unity], "POST", "/api/unity/dict"),
+    (&[Feature::Unity], "GET", "/api/unity/browse"),
+    (&[Feature::Unity], "GET", "/api/unity/owners"),
+    (&[Feature::Unity], "POST", "/api/unity/browse"),
+    (&[Feature::Unity], "POST", "/api/unity/list"),
+    (&[Feature::Unity], "GET", "/api/unity/assets"),
+    (&[Feature::Unity], "GET", "/api/unity/assets/kinds"),
+    (&[Feature::Unity], "GET", "/api/unity/copies"),
+    (&[Feature::Unity], "GET", "/api/unity/presets"),
+    (&[Feature::Unity], "PUT", "/api/unity/presets/p"),
+    (&[Feature::Unity], "POST", "/api/unity/presets/p/apply"),
 ];
 
 /// Every feature this build has.
@@ -40,9 +55,11 @@ async fn check_routes(t: &T, disabled: &[Feature]) {
 #[tokio::test]
 async fn features_follow_the_build_and_the_data_folder() {
     let expect: &[&str] = if cfg!(feature = "debugger") {
-        &["memory", "pointers", "files", "trace", "catchers"]
+        &[
+            "memory", "pointers", "files", "trace", "catchers", "unity", "quantum",
+        ]
     } else {
-        &["memory", "pointers", "files"]
+        &["memory", "pointers", "files", "unity", "quantum"]
     };
     let dir = TempDir::new("features");
     let t = setup_data(FakeMemory::new(), Some(dir.to_path_buf()));

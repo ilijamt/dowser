@@ -16,8 +16,8 @@ export interface ProcessInfo {
 }
 
 /** Optional daemon features, as `GET /api/status` lists the enabled ones. */
-export type Feature = 'memory' | 'pointers' | 'files' | 'trace' | 'catchers'
-export const FEATURES: Feature[] = ['memory', 'pointers', 'files', 'trace', 'catchers']
+export type Feature = 'memory' | 'pointers' | 'files' | 'trace' | 'catchers' | 'unity' | 'quantum'
+export const FEATURES: Feature[] = ['memory', 'pointers', 'files', 'trace', 'catchers', 'unity', 'quantum']
 
 export interface Status {
   process: ProcessInfo | null
@@ -184,6 +184,16 @@ export interface MemoryView {
   pointerSize: number
 }
 
+/** A named set of Unity browser writes, applied together (a loadout, say). */
+export interface Preset {
+  name: string
+  edits: PresetEdit[]
+}
+export interface PresetEdit {
+  path: string
+  value: string
+}
+
 export interface VarItem {
   name: string
   base: string
@@ -191,7 +201,13 @@ export interface VarItem {
   /** Where it points now; null when it does not resolve. */
   address: string | null
   /** A pointer catcher: the register caught when the code at `code` runs. */
-  catch?: { code: string; register: string; installed: boolean; hook?: HookCode }
+  catch?: { code: string; register: string; when?: CatchWhen; installed: boolean; hook?: HookCode }
+}
+
+/** A catcher's condition: `what` (a register, or `[rsp+0x28]`) holds `value` (a number or module+offset). */
+export interface CatchWhen {
+  what: string
+  value: string
 }
 
 export interface CodeLine {
@@ -213,6 +229,179 @@ export interface HookCode {
 
 export type TraceKind = 'write' | 'access'
 
+/** A Unity IL2CPP game: its metadata version and how many classes it has set up. */
+export interface UnityInfo {
+  version: number
+  classes: number
+  loaded: number
+}
+
+export interface UnityClassItem {
+  index: number
+  namespace: string
+  name: string
+  /** The Il2CppClass; null while the game has not used the class. */
+  address: string | null
+}
+
+export interface UnityField {
+  name: string
+  type: string
+  /** dowser's type for an address list entry, when the field maps onto one. */
+  valueType: ValueType | null
+  /** Hex: from the object's start, or within the static storage. */
+  offset: string
+  static: boolean
+  /** A const: no storage. */
+  literal: boolean
+  /** A static field's address. */
+  address: string | null
+}
+
+export interface UnityMethod {
+  name: string
+  address: string | null
+  /** `module+offset` of the code. */
+  code: string | null
+  static: boolean
+  returns: string
+  params: number
+}
+
+export interface UnityClass {
+  index: number
+  namespace: string
+  name: string
+  address: string
+  parent: UnityClassItem | null
+  staticFields: string | null
+  fields: UnityField[]
+  methods: UnityMethod[]
+}
+
+/** One number of a dictionary's key or value; `choices` names an enum's values. */
+export interface DictPart {
+  name: string
+  type: ValueType
+  choices: { name: string; value: string }[]
+}
+
+/** A key or value type; no parts when it is not made of numbers (shown only). */
+export interface DictShape {
+  name: string
+  parts: DictPart[]
+}
+
+export interface DictEntry {
+  index: number
+  /** Each part as a number. */
+  key: string[]
+  text: string
+  value: string | null
+  valueText: string
+  /** From the dictionary's field to this entry's value, for an address list entry. */
+  offsets: string[]
+}
+
+export interface DictView {
+  address: string
+  name: string
+  count: number
+  capacity: number
+  /** Removed entries still in it; adding and removing need 0. */
+  free: number
+  key: DictShape
+  value: DictShape
+  entries: DictEntry[]
+}
+
+export type DictAction = 'set' | 'add' | 'remove'
+
+/** A field of the object or struct a named path leads to. */
+export interface BrowseField {
+  /** As a path step takes it. */
+  name: string
+  type: string
+  valueType: ValueType | null
+  offset: string
+  address: string
+  value: string | null
+  /** An enum's named values. */
+  choices: DictChoice[]
+  /** A reference: the class of what it points at, or "null". */
+  points: string | null
+  /** A reference to a game asset, named by an asset engine (Photon Quantum). */
+  asset: AssetRef | null
+  /** Holds an object or a struct, so the path can go on into it. */
+  open: boolean
+}
+
+export interface DictChoice {
+  name: string
+  value: string
+}
+
+export interface AssetRef {
+  /** The asset class the field takes; empty for any. */
+  kind: string
+  /** The path steps from the field to the number holding the id. */
+  steps: string
+  id: string | null
+  name: string | null
+  /** Its name in the game's own text (Unity's Localization package), when found. */
+  title?: string | null
+}
+
+export interface GameAsset {
+  id: string
+  name: string
+  path: string
+  class: string
+  /** Name and description in the game's own text, when found. */
+  title?: string
+  text?: string
+}
+
+export interface BrowseElement {
+  index: number
+  address: string
+  text: string
+  open: boolean
+}
+
+/** What a named path (`Class::field.field[0]`) leads to. */
+export interface BrowseView {
+  path: string
+  address: string
+  type: string
+  valueType: ValueType | null
+  kind: 'value' | 'null' | 'object' | 'struct' | 'array' | 'list' | 'dictionary'
+  value: string | null
+  choices: DictChoice[]
+  object: string | null
+  class: string | null
+  fields: BrowseField[]
+  length: number | null
+  /** A list's room before the game would have to grow it. */
+  capacity: number | null
+  elements: BrowseElement[]
+  /** The asset engine that names this game's assets, when one recognised it. */
+  engine: string | null
+}
+
+export type ListAction = 'add' | 'remove' | 'move'
+
+/** Something holding a pointer to an object: a static field, an object's field, an array element. */
+export interface UnityOwner {
+  kind: 'static' | 'field' | 'element'
+  class: string
+  object: string | null
+  /** The path step from the holder to the object. */
+  step: string
+  /** A static field's path (`Class::field`). */
+  path: string | null
+}
+
 export interface Reg {
   name: string
   value: string
@@ -231,7 +420,8 @@ export interface TraceItem {
   first: Reg[]
   latest: Reg[]
   /** Call stacks at the hits: return addresses found on the stack, innermost first. */
-  stacks: { count: number; frames: { address: string; static?: string }[] }[]
+  /** `at`: where the return address sat on the stack (`[rsp+0x28]`), for a catcher's condition. */
+  stacks: { count: number; frames: { address: string; static?: string; at: string }[] }[]
 }
 
 export interface TraceView {
@@ -417,6 +607,47 @@ export const api = {
   downloadSaved,
   uploadSaved: (kind: SavedKind, name: string, file: Blob) =>
     send('PUT', `/api/files/${kind}/${encodeURIComponent(name)}/content`, file, 'application/octet-stream', 0),
+  unity: () => request<UnityInfo>('GET', '/api/unity'),
+  unityClasses: (q: string, all: boolean, offset: number, limit: number) =>
+    request<{ total: number; items: UnityClassItem[] }>(
+      'GET',
+      `/api/unity/classes?q=${encodeURIComponent(q)}&all=${all}&offset=${offset}&limit=${limit}`,
+    ),
+  unityClass: (index: number) => request<UnityClass>('GET', `/api/unity/classes/${index}`),
+  unityDict: (at: string) => request<DictView>('GET', `/api/unity/dict?at=${encodeURIComponent(at)}`),
+  editUnityDict: (at: string, action: DictAction, key: string[], value: string | null, copies: boolean) =>
+    request<{ changed: number }>('POST', '/api/unity/dict', { at, action, key, value, copies }),
+  unityBrowse: (path: string) => request<BrowseView>('GET', `/api/unity/browse?path=${encodeURIComponent(path)}`),
+  setUnityPath: (path: string, value: string, copies: boolean) =>
+    request<{ changed: number }>('POST', '/api/unity/browse', { path, value, copies }),
+  editUnityList: (path: string, action: ListAction, index: number, to: number, copies: boolean) =>
+    request<{ changed: number }>('POST', '/api/unity/list', { path, action, index, to, copies }),
+  unityCopies: (path: string) =>
+    request<{ count: number }>('GET', `/api/unity/copies?path=${encodeURIComponent(path)}`),
+  unityAssetKinds: () =>
+    request<{ engine: string; total: number; labeled: boolean; kinds: { name: string; count: number }[] }>(
+      'GET',
+      '/api/unity/assets/kinds',
+    ),
+  unityAssets: (kind: string, q: string, limit = 200) =>
+    request<{ engine: string; total: number; items: GameAsset[] }>(
+      'GET',
+      `/api/unity/assets?kind=${encodeURIComponent(kind)}&q=${encodeURIComponent(q)}&limit=${limit}`,
+    ),
+  presets: () => request<Preset[]>('GET', '/api/unity/presets'),
+  setPreset: (name: string, edits: PresetEdit[]) =>
+    request<void>('PUT', `/api/unity/presets/${encodeURIComponent(name)}`, { edits }),
+  deletePreset: (name: string) => request<void>('DELETE', `/api/unity/presets/${encodeURIComponent(name)}`),
+  applyPreset: (name: string, copies: boolean) =>
+    request<{ path: string; changed?: number; error?: string }[]>(
+      'POST',
+      `/api/unity/presets/${encodeURIComponent(name)}/apply`,
+      { copies },
+      // Each edit with copies scans memory for them: a long preset takes minutes.
+      0,
+    ),
+  unityOwners: (address: string) =>
+    request<UnityOwner[]>('GET', `/api/unity/owners?address=${encodeURIComponent(address)}`),
   startTrace: (address: string, size: number, kind: TraceKind, seconds: number) =>
     request<void>('POST', '/api/trace', { address, size, kind, seconds }),
   trace: () => request<TraceView | null>('GET', '/api/trace'),
@@ -424,8 +655,10 @@ export const api = {
   vars: () => request<VarItem[]>('GET', '/api/vars'),
   setVar: (name: string, base: string, offsets: string[]) =>
     request<void>('PUT', `/api/vars/${encodeURIComponent(name)}`, { base, offsets }),
-  setCatch: (name: string, code: string, register: string) =>
-    request<void>('PUT', `/api/vars/${encodeURIComponent(name)}`, { catch: { code, register } }),
+  setCatch: (name: string, code: string, register: string, when?: CatchWhen | null) =>
+    request<void>('PUT', `/api/vars/${encodeURIComponent(name)}`, {
+      catch: when ? { code, register, when } : { code, register },
+    }),
   installCatch: (name: string) => request<void>('POST', `/api/vars/${encodeURIComponent(name)}/install`),
   uninstallCatch: (name: string) => request<void>('POST', `/api/vars/${encodeURIComponent(name)}/uninstall`),
   deleteVar: (name: string) => request<void>('DELETE', `/api/vars/${encodeURIComponent(name)}`),

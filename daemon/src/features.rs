@@ -15,15 +15,21 @@ pub enum Feature {
     Trace,
     /// Installing pointer catchers in the game's code.
     Catchers,
+    /// The classes of a Unity IL2CPP game.
+    Unity,
+    /// Asset names of Photon Quantum games (`engines/quantum.rs`), in the Unity browser.
+    Quantum,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 5] = [
+    pub const ALL: [Feature; 7] = [
         Feature::Memory,
         Feature::Pointers,
         Feature::Files,
         Feature::Trace,
         Feature::Catchers,
+        Feature::Unity,
+        Feature::Quantum,
     ];
 
     pub fn name(self) -> &'static str {
@@ -33,6 +39,8 @@ impl Feature {
             Feature::Files => "files",
             Feature::Trace => "trace",
             Feature::Catchers => "catchers",
+            Feature::Unity => "unity",
+            Feature::Quantum => "quantum",
         }
     }
 
@@ -89,9 +97,11 @@ mod tests {
     fn files_need_a_data_folder() {
         let all = Features::new(&[], true);
         let expect: &[&str] = if cfg!(feature = "debugger") {
-            &["memory", "pointers", "files", "trace", "catchers"]
+            &[
+                "memory", "pointers", "files", "trace", "catchers", "unity", "quantum",
+            ]
         } else {
-            &["memory", "pointers", "files"]
+            &["memory", "pointers", "files", "unity", "quantum"]
         };
         assert_eq!(all.names(), expect);
         assert!(!Features::new(&[], false).has(Feature::Files));

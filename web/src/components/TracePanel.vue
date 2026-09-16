@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import Button from 'openvue/button'
 import Checkbox from 'openvue/checkbox'
 import Message from 'openvue/message'
-import type { Reg, TraceItem } from '../api'
+import type { CatchWhen, Reg, TraceItem } from '../api'
 import { can, closeTool, findPointers, viewMemory } from '../actions'
 import { isUserPointer, sentence } from '../format'
 import { ask } from '../composables/ask'
@@ -15,8 +15,11 @@ import { useWatchStore } from '../stores/watch'
 const tr = useTraceStore()
 const w = useWatchStore()
 
-// A variable that keeps this register's value every time the instruction runs.
+// A variable that keeps this register's value every time the instruction runs, or only
+// when it was called from the caller picked in its call stacks.
 async function catchReg(it: TraceItem, reg: string) {
+  const from = onlyFrom.value[it.address]
+  const when: CatchWhen | null = from ? { what: from.at, value: from.static ?? from.address } : null
   const name = await ask({
     title: `Catch ${reg}`,
     label: 'Variable name',
@@ -24,13 +27,21 @@ async function catchReg(it: TraceItem, reg: string) {
     ok: 'Catch',
     // Catch installs at once, so the dialog is the confirmation that the game's code gets patched.
     hint:
-      `Patches the game's code at ${where(it)} to keep ${reg} each time the instruction runs, until you ` +
-      'uninstall or detach. Name: a letter or _, then letters, digits or _.',
+      `Patches the game's code at ${where(it)} to keep ${reg} each time the instruction runs` +
+      (when ? ` when called from ${when.value} (the return address at ${when.what})` : '') +
+      ', until you uninstall or detach. Name: a letter or _, then letters, digits or _.',
     pattern: '[A-Za-z_][A-Za-z0-9_]{0,31}',
   })
   if (!name) return
-  await w.setCatch(name, where(it), reg)
+  await w.setCatch(name, where(it), reg, when)
   await w.installCatch(name)
+}
+
+// The caller a catch is limited to, per instruction.
+type Frame = TraceItem['stacks'][number]['frames'][number]
+const onlyFrom = ref<Record<string, Frame | null>>({})
+function pickFrom(it: TraceItem, f: Frame) {
+  onlyFrom.value[it.address] = onlyFrom.value[it.address]?.address === f.address ? null : f
 }
 
 const readsOnly = ref(false)
@@ -139,7 +150,11 @@ const where = (it: TraceItem) => it.static ?? it.address
                               label="Catch"
                               size="small"
                               text
-                              :title="`Hook this instruction and keep ${r.name} in a variable, every session`"
+                              :title="
+                                onlyFrom[it.address]
+                                  ? `Hook this instruction and keep ${r.name} when called from ${onlyFrom[it.address]!.static ?? onlyFrom[it.address]!.address}`
+                                  : `Hook this instruction and keep ${r.name} in a variable, every session`
+                              "
                               @click="catchReg(it, r.name)"
                             />
                           </template>
@@ -156,7 +171,18 @@ const where = (it: TraceItem) => it.static ?? it.address
                     </p>
                     <ol v-for="(s, i) in it.stacks" :key="i" class="stack mono">
                       <li class="muted">{{ s.count.toLocaleString() }} {{ s.count === 1 ? 'hit' : 'hits' }}</li>
-                      <li v-for="f in s.frames" :key="f.address">{{ f.static ?? f.address }}</li>
+                      <li v-for="f in s.frames" :key="f.address">
+                        {{ f.static ?? f.address }}
+                        <Button
+                          v-if="can.catch && it.instruction && !tr.running"
+                          :label="onlyFrom[it.address]?.address === f.address ? 'Only from here: on' : 'Only from here'"
+                          size="small"
+                          text
+                          :aria-pressed="onlyFrom[it.address]?.address === f.address"
+                          :title="`Catch buttons above keep the register only when this caller's return address is at ${f.at}`"
+                          @click="pickFrom(it, f)"
+                        />
+                      </li>
                     </ol>
                   </template>
                 </td>

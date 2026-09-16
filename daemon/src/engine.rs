@@ -17,10 +17,12 @@ mod job;
 mod memory_view;
 mod pointer_files;
 mod pointer_tabs;
+pub mod presets;
 pub mod saved;
 mod tabs;
 #[cfg(feature = "debugger")]
 mod trace_job;
+pub mod unity;
 mod vars;
 mod watch;
 mod watch_files;
@@ -76,6 +78,9 @@ struct Target {
     paused: bool,
     /// Loaded on first use; see `Target::modules`.
     modules: Option<(Arc<Modules>, Instant)>,
+    /// IL2CPP classes, found on first use (Unity card or a named location); None with
+    /// the `unity` feature off.
+    unity: Option<Arc<unity::UnityCell>>,
 }
 
 impl Target {
@@ -90,9 +95,18 @@ impl Target {
                 ptr_size: 8,
                 ..Modules::default()
             });
-            self.modules = Some((Arc::new(m), Instant::now()));
+            self.cache_modules(m);
         }
         &self.modules.as_ref().expect("just loaded").0
+    }
+
+    /// Keeps `m` as the module list, with the Unity names so named paths resolve through it.
+    fn cache_modules(&mut self, mut m: Modules) {
+        m.names = self
+            .unity
+            .clone()
+            .map(|c| c as Arc<dyn crate::location::Names>);
+        self.modules = Some((Arc::new(m), Instant::now()));
     }
 }
 
@@ -186,6 +200,8 @@ struct State {
     watch: WatchList,
     /// `$name` bases for watch entries; saved and loaded with the watch list.
     vars: Vars,
+    /// Edit presets, kept like the variables.
+    presets: Vec<presets::Preset>,
     pointers: Pointers,
     /// Find what writes / accesses: the last one's results.
     #[cfg(feature = "debugger")]
@@ -201,6 +217,7 @@ impl Default for State {
             job: None,
             watch: WatchList::default(),
             vars: Vars::new(),
+            presets: Vec::new(),
             pointers: Pointers::default(),
             #[cfg(feature = "debugger")]
             trace: None,
@@ -219,6 +236,10 @@ pub struct Engine {
     state: Mutex<State>,
     /// `--data`: where saved lists go; unset, saving and loading are refused.
     data: std::sync::OnceLock<std::path::PathBuf>,
+    /// The `unity` feature: named locations and the Unity routes.
+    unity_on: std::sync::atomic::AtomicBool,
+    /// Asset engines whose feature is on (`engines`).
+    asset_engines: Mutex<Vec<&'static crate::engines::AssetEngine>>,
 }
 
 fn attach_first() -> Error {
@@ -453,11 +474,25 @@ impl Engine {
             mem_available,
             state: Mutex::default(),
             data: std::sync::OnceLock::new(),
+            unity_on: std::sync::atomic::AtomicBool::new(true),
+            asset_engines: Mutex::new(crate::engines::ALL.iter().collect()),
         })
     }
 
     pub fn set_data_dir(&self, dir: std::path::PathBuf) {
         let _ = self.data.set(dir);
+    }
+
+    /// Switches named locations and IL2CPP detection on or off (the `unity` feature);
+    /// takes effect at the next attach.
+    pub fn set_unity(&self, on: bool) {
+        self.unity_on
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The asset engines to try on an IL2CPP game, by their features.
+    pub fn set_asset_engines(&self, engines: Vec<&'static crate::engines::AssetEngine>) {
+        *self.asset_engines.lock().unwrap() = engines;
     }
 
     /// Free memory after the reserve; unlimited when unknown.
@@ -499,7 +534,7 @@ impl Engine {
             .as_mut()
             .filter(|t| Arc::ptr_eq(&t.mem, &mem))
         {
-            t.modules = Some((Arc::new(mods), Instant::now()));
+            t.cache_modules(mods);
         }
         Ok(items)
     }
@@ -529,6 +564,10 @@ impl Engine {
             mem,
             paused: false,
             modules: None,
+            unity: self
+                .unity_on
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .then(|| Arc::new(unity::UnityCell::new(pid))),
         }));
         Ok((pid, name))
     }

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::presets::{Preset, import_presets};
 use super::saved::{Kind, file_error};
 use super::vars::{Catches, SavedVar, import_vars};
 use super::{Engine, Error, Result, Watch};
@@ -35,8 +36,11 @@ struct Saved {
 #[serde(untagged)]
 enum File {
     WithVars {
+        #[serde(default)]
         vars: Vec<SavedVar>,
         entries: Vec<Saved>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        presets: Vec<Preset>,
     },
     Entries(Vec<Saved>),
 }
@@ -50,14 +54,21 @@ struct Entry {
 }
 
 /// Reads and checks a saved address list and its variables.
-fn parse_list(text: &[u8], name: &str) -> Result<(Vec<Entry>, Vars, Catches)> {
+type Parsed = (Vec<Entry>, Vars, Catches, Vec<Preset>);
+
+fn parse_list(text: &[u8], name: &str) -> Result<Parsed> {
     let file: File = serde_json::from_slice(text)
         .map_err(|e| Error::BadRequest(format!("{name:?} is not an address list: {e}")))?;
-    let (saved_vars, list) = match file {
-        File::WithVars { vars, entries } => (vars, entries),
-        File::Entries(entries) => (Vec::new(), entries),
+    let (saved_vars, list, presets) = match file {
+        File::WithVars {
+            vars,
+            entries,
+            presets,
+        } => (vars, entries, presets),
+        File::Entries(entries) => (Vec::new(), entries, Vec::new()),
     };
     let (vars, catches) = import_vars(saved_vars, name)?;
+    let presets = import_presets(presets, name)?;
     if list.len() > MAX_ENTRIES {
         return Err(Error::BadRequest(format!(
             "{name:?} holds more than {MAX_ENTRIES} entries"
@@ -90,7 +101,7 @@ fn parse_list(text: &[u8], name: &str) -> Result<(Vec<Entry>, Vars, Catches)> {
             group,
         });
     }
-    Ok((entries, vars, catches))
+    Ok((entries, vars, catches, presets))
 }
 
 /// Checks an uploaded address list.
@@ -103,7 +114,7 @@ impl Engine {
     pub fn save_watch(&self, name: &str) -> Result<()> {
         let st = self.lock();
         let (path, name) = self.saved_path(&st, Kind::Watch, name)?;
-        if st.watch.is_empty() && st.vars.is_empty() {
+        if st.watch.is_empty() && st.vars.is_empty() && st.presets.is_empty() {
             return Err(Error::BadRequest("the watch list is empty".into()));
         }
         let list: Vec<Saved> = st
@@ -119,12 +130,13 @@ impl Engine {
                 frozen: w.frozen.as_ref().map(|b| format_bytes(w.ty, b)),
             })
             .collect();
-        let file = if st.vars.is_empty() {
+        let file = if st.vars.is_empty() && st.presets.is_empty() {
             File::Entries(list)
         } else {
             File::WithVars {
                 vars: st.export_vars(),
                 entries: list,
+                presets: st.presets.clone(),
             }
         };
         drop(st);
@@ -144,7 +156,7 @@ impl Engine {
             (path, name, st.target()?.mem.clone())
         };
         let text = std::fs::read(&path).map_err(|e| file_error(name, "opening", e))?;
-        let (entries, vars, catches) = parse_list(&text, name)?;
+        let (entries, vars, catches, presets) = parse_list(&text, name)?;
         let mut st = self.lock();
         // Read outside the lock: the game may have been switched meanwhile.
         if !st
@@ -176,6 +188,7 @@ impl Engine {
         st.watch = watch;
         st.vars = vars;
         st.catchers.defs = catches;
+        st.presets = presets;
         Ok(n)
     }
 }

@@ -4,6 +4,7 @@ use super::{Catchers, check_def, slot_at, unset};
 use crate::disasm::{Line, listing};
 use crate::engine::{Engine, Error, Result};
 use crate::inject::{self, READ, SLOT, STUB};
+use crate::location::Location;
 use crate::memory::Memory;
 use crate::trace::tracee;
 
@@ -99,6 +100,20 @@ impl Engine {
             )));
         }
         let (mem, at, _) = st.resolve_expr(&code)?;
+        let cond = match &def.when {
+            Some(w) => Some(inject::Cond {
+                operand: match super::compared(&w.what).map_err(Error::BadRequest)? {
+                    super::Compared::Reg(i) => inject::Operand::Reg(
+                        inject::register(crate::regs::GPR_NAMES[i]).expect("checked"),
+                    ),
+                    super::Compared::Stack(o) => inject::Operand::Stack(o),
+                },
+                value: st
+                    .resolve_expr(&Location::parse(&w.value, &[]).map_err(Error::BadRequest)?)?
+                    .1,
+            }),
+            None => None,
+        };
         if let Some((other, _)) = st
             .catchers
             .hooks
@@ -115,7 +130,7 @@ impl Engine {
         let page = tracee(&*mem)
             .and_then(|t| t.alloc_near(at))
             .map_err(|e| fail("allocating memory in the game", e))?;
-        let hook = inject::build(&bytes[..n], at, page, reg).map_err(Error::BadRequest)?;
+        let hook = inject::build(&bytes[..n], at, page, reg, cond).map_err(Error::BadRequest)?;
         // The page is new, so no thread runs it yet: write it before the jump exists.
         mem.write_at(page + SLOT, &[0; 8])
             .and_then(|()| mem.write_at(page + STUB, &hook.stub))

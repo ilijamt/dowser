@@ -1888,7 +1888,7 @@ async fn find_what_writes() {
     assert_eq!(it["latest"][0], json!({"name": "rax", "value": "0x10040"}));
     assert_eq!(
         it["stacks"],
-        json!([{"count": 3, "frames": [{"address": "0x2105", "static": "Game.exe+0x1105"}]}])
+        json!([{"count": 3, "frames": [{"address": "0x2105", "static": "Game.exe+0x1105", "at": "[rsp+0x10]"}]}])
     );
 
     // Stop ends a long watch early.
@@ -2021,6 +2021,64 @@ async fn variables_move_every_entry_that_uses_them() {
 
 #[cfg(feature = "debugger")]
 #[tokio::test]
+async fn conditional_catcher() {
+    const PAGE: u64 = 0x40000;
+    let mut image = pe_image(0x1000, &[]);
+    image[0x200..0x206].copy_from_slice(&[0x89, 0x68, 0x44, 0x89, 0xd8, 0xc3]);
+    let t = setup_with(
+        FakeMemory::new()
+            .with_file(0x1000, image, "/games/Game.exe")
+            .with_spare_page(PAGE),
+    );
+    t.attach().await;
+    let put = |when: Value, register: &str| json!({"catch": {"code": "Game.exe+0x200", "register": register, "when": when}});
+    for (what, reg) in [
+        ("rsp", "rax"),
+        ("[rsp+3]", "rax"),
+        ("[rbp+8]", "rax"),
+        ("[rsp+0x2000]", "rax"),
+        ("rcx", "rsp"),
+    ] {
+        let (s, _) = t
+            .call(
+                "PUT",
+                "/api/vars/obj",
+                Some(put(json!({"what": what, "value": "0x1"}), reg)),
+            )
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{what} {reg}");
+    }
+    // Only when called from Game.exe+0x300: the return address at [rsp+8].
+    let when = json!({"what": "[rsp+0x8]", "value": "Game.exe+0x300"});
+    let (s, _) = t
+        .call("PUT", "/api/vars/obj", Some(put(when.clone(), "rax")))
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, v) = t.call("GET", "/api/vars", None).await;
+    assert_eq!(v[0]["catch"]["when"], when);
+    let (s, v) = t.call("POST", "/api/vars/obj/install", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    let (_, v) = t.call("GET", "/api/vars", None).await;
+    let stub: Vec<&str> = v[0]["catch"]["hook"]["stub"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        stub[..5],
+        [
+            "lea rsp,[rsp-80h]",
+            "pushfq",
+            "push rcx",
+            "mov rcx,1300h",
+            "cmp [rsp+98h],rcx"
+        ]
+    );
+}
+
+#[cfg(feature = "debugger")]
+#[tokio::test]
 async fn pointer_catcher_hooks_and_restores_the_code() {
     // Game.exe+0x200 holds `mov [rax+44h],ebp; mov eax,ebx; ret`; the object is on the heap.
     const HEAP: u64 = 0x20000;
@@ -2145,6 +2203,491 @@ async fn pointer_catcher_hooks_and_restores_the_code() {
         .unwrap();
     assert_eq!(read(0x1200, 6), code);
     assert!(!t.mem.is_paused());
+}
+
+#[tokio::test]
+async fn unity_classes() {
+    let (mem, _, _) = crate::il2cpp::fake::game();
+    let t = setup_with(mem);
+    t.attach().await;
+    let (s, v) = t.call("GET", "/api/unity", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v, json!({"version": 39, "classes": 3, "loaded": 2}));
+
+    let (_, v) = t.call("GET", "/api/unity/classes?q=PLAY", None).await;
+    assert_eq!(v["total"], 1);
+    assert_eq!(v["items"][0]["name"], "Player");
+    assert_eq!(v["items"][0]["namespace"], "Game");
+    // Not loaded: listed only with all.
+    let (_, v) = t.call("GET", "/api/unity/classes?q=unused", None).await;
+    assert_eq!(v["total"], 0);
+    let (_, v) = t
+        .call("GET", "/api/unity/classes?q=unused&all=true", None)
+        .await;
+    assert_eq!(v["items"][0]["address"], Value::Null);
+    let (s, _) = t.call("GET", "/api/unity/classes/1", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "not loaded yet");
+
+    let (s, c) = t.call("GET", "/api/unity/classes/0", None).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(c["parent"]["name"], "Int32");
+    assert_eq!(
+        c["fields"][0],
+        json!({"name": "hp", "type": "int", "valueType": "int32", "offset": "0x50",
+               "static": false, "literal": false, "address": null})
+    );
+    assert_eq!(c["fields"][1]["address"], "0x800808");
+    assert_eq!(c["methods"][0]["code"], "GameAssembly.dll+0x1800");
+    assert_eq!(c["methods"][0]["returns"], "int");
+}
+
+#[tokio::test]
+async fn unity_dictionary() {
+    use crate::il2cpp::fake_dict::{COPY, game};
+    let (mem, _) = game();
+    let t = setup_with(mem);
+    t.attach().await;
+    let at = "/api/unity/dict?at=0x801800";
+    let (s, v) = t.call("GET", at, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["name"], "Dictionary<Kind, uint>");
+    assert_eq!(
+        (v["count"].clone(), v["capacity"].clone()),
+        (json!(2), json!(7))
+    );
+    assert_eq!(
+        v["key"]["parts"][0]["choices"],
+        json!([{"name": "A", "value": "0"}, {"name": "B", "value": "5"},
+               {"name": "C", "value": "7"}])
+    );
+    assert_eq!(
+        v["entries"][1],
+        json!({"index": 1, "key": ["7"], "text": "C", "value": "3", "valueText": "3",
+               "offsets": ["0x18", "0x3c"]})
+    );
+    // The value of entry 1, through the address list's location rules.
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/watch",
+            Some(
+                json!({"base": "0x801800", "offsets": ["0x18", "0x3c"], "type": "uint32",
+                        "label": "C"}),
+            ),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (_, w) = t.call("GET", "/api/watch", None).await;
+    assert_eq!(w[0]["value"], "3");
+
+    let edit = |action: &str, key: &str, value: Option<&str>, copies: bool| {
+        json!({"at": "0x801800", "action": action, "key": [key], "value": value,
+               "copies": copies})
+    };
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/unity/dict",
+            Some(edit("set", "C", Some("4"), false)),
+        )
+        .await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"changed": 1})));
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/unity/dict",
+            Some(edit("add", "B", Some("1"), true)),
+        )
+        .await;
+    assert_eq!(
+        (s, v),
+        (StatusCode::OK, json!({"changed": 2})),
+        "the copy too"
+    );
+    let (_, v) = t.call("GET", at, None).await;
+    assert_eq!(v["count"], 3);
+    assert_eq!(v["entries"][2]["text"], "B");
+    assert_eq!(v["entries"][0]["value"], "10");
+    assert_eq!(v["entries"][1]["value"], "4");
+    // The copy holds B as well, and still C = 3 (set did not reach it).
+    let copy = t
+        .call(
+            "GET",
+            &format!("/api/memory?address=0x{:x}&length=4", COPY + 0x20),
+            None,
+        )
+        .await
+        .1;
+    assert_eq!(copy["data"], "03000000");
+    assert!(!t.mem.is_paused(), "resumed after the writes");
+
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/unity/dict",
+            Some(edit("add", "C", Some("1"), false)),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "already there");
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/unity/dict",
+            Some(edit("set", "Z", Some("1"), false)),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "no such name");
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/unity/dict",
+            Some(edit("remove", "A", None, false)),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, v) = t.call("GET", at, None).await;
+    assert_eq!(v["count"], 2);
+    assert_eq!(v["entries"][0]["text"], "C");
+    assert_eq!(v["entries"][1]["text"], "B");
+    let (s, _) = t.call("GET", "/api/unity/dict?at=0x800000", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "not a dictionary");
+}
+
+#[tokio::test]
+async fn named_locations() {
+    let (mem, _) = crate::il2cpp::fake_dict::game();
+    let t = setup_with(mem);
+    t.attach().await;
+    // The UI lists the modules right after attaching; named paths must still resolve.
+    let (s, _) = t.call("GET", "/api/modules", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = t
+        .call(
+            "PUT",
+            "/api/vars/h",
+            Some(json!({"base": "Holder::Instance"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    let (_, v) = t.call("GET", "/api/vars", None).await;
+    assert_eq!(v[0]["base"], "Holder::Instance");
+    assert_eq!(v[0]["address"], "0x801c00");
+    for (base, ty, want) in [
+        ("$h.bag[C]", "uint32", "3"),
+        ("Game.Holder::Instance.Pos.y", "int32", "4"),
+        ("$h.list[0].bag[A]", "uint32", "10"),
+    ] {
+        let (s, v) = t
+            .call(
+                "POST",
+                "/api/watch",
+                Some(json!({"base": base, "type": ty, "label": base})),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{base}: {v}");
+        let (_, w) = t.call("GET", "/api/watch", None).await;
+        let e = w.as_array().unwrap().last().unwrap();
+        assert_eq!(
+            (e["base"].as_str(), e["value"].as_str()),
+            (Some(base), Some(want))
+        );
+    }
+    // A missing link: no address, no value.
+    t.call(
+        "POST",
+        "/api/watch",
+        Some(json!({"base": "Holder::Instance.bag[B]", "type": "uint32", "label": "B"})),
+    )
+    .await;
+    let (_, w) = t.call("GET", "/api/watch", None).await;
+    assert_eq!(w[3]["address"], Value::Null);
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/watch",
+            Some(json!({"base": "$nope.bag[A]", "type": "uint32", "label": ""})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "an unknown variable");
+    let (s, _) = t
+        .call("PUT", "/api/vars/g", Some(json!({"base": "$h.bag"})))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "variables do not nest");
+
+    // The browser: what a path leads to.
+    let browse = |p: &str| format!("/api/unity/browse?path={}", urlencode(p));
+    let (s, v) = t.call("GET", &browse("$h"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["kind"].as_str(), v["class"].as_str()),
+        (Some("object"), Some("Game.Holder"))
+    );
+    assert_eq!(v["object"], "0x801900");
+    let names: Vec<&str> = v["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["bag", "arr", "Pos", "list", "vecs"]);
+    assert_eq!(v["fields"][0]["points"], "Dictionary`2");
+    let (_, v) = t.call("GET", &browse("Holder::Instance.Pos"), None).await;
+    assert_eq!(v["kind"], "struct");
+    assert_eq!(
+        (
+            v["fields"][1]["name"].as_str(),
+            v["fields"][1]["value"].as_str()
+        ),
+        (Some("y"), Some("4"))
+    );
+    let (_, v) = t.call("GET", &browse("Holder::Instance.arr"), None).await;
+    assert_eq!(
+        (v["kind"].as_str(), v["length"].as_u64()),
+        (Some("array"), Some(1))
+    );
+    assert_eq!(v["elements"][0]["text"], "Holder");
+    let (_, v) = t.call("GET", &browse("$h.list"), None).await;
+    assert_eq!(
+        (v["kind"].as_str(), v["length"].as_u64()),
+        (Some("list"), Some(1))
+    );
+    let (_, v) = t.call("GET", &browse("$h.bag"), None).await;
+    assert_eq!(
+        (v["kind"].as_str(), v["length"].as_u64()),
+        (Some("dictionary"), Some(2))
+    );
+    let (_, v) = t.call("GET", &browse("$h.bag[C]"), None).await;
+    assert_eq!(
+        (v["kind"].as_str(), v["value"].as_str()),
+        (Some("value"), Some("3"))
+    );
+    let (s, v) = t.call("GET", &browse("$h.nope"), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains(".nope"), "{v}");
+
+    // Find owners: what points at the holder object, and at its dictionary.
+    let (s, v) = t
+        .call("GET", "/api/unity/owners?address=0x801900", None)
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v[0]["kind"], "static");
+    assert_eq!(v[0]["path"], "Game.Holder::Instance");
+    assert!(
+        v.as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["kind"] == "element" && o["step"] == "[0]"),
+        "{v}"
+    );
+    let (_, v) = t
+        .call("GET", "/api/unity/owners?address=0x801000", None)
+        .await;
+    assert!(
+        v.as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["kind"] == "field" && o["step"] == ".bag" && o["object"] == "0x801900"),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn edit_presets() {
+    let (mem, _) = crate::il2cpp::fake_dict::game();
+    let dir = TempDir::new("presets");
+    let t = setup_data(mem, Some(dir.to_path_buf()));
+    t.attach().await;
+    let edits = json!({"edits": [
+        {"path": "Holder::Instance.Pos.y", "value": "40"},
+        {"path": "Holder::Instance.bag[C]", "value": "9"},
+        {"path": "Holder::Instance.nope", "value": "1"},
+    ]});
+    for bad in [
+        json!({"edits": [{"path": "0x801c00", "value": "1"}]}),
+        json!({"edits": [{"path": "Holder::Instance.Pos.y", "value": " "}]}),
+        json!({"edits": [
+            {"path": "Holder::Instance.Pos.y", "value": "1"},
+            {"path": "Holder::Instance.Pos.y", "value": "2"},
+        ]}),
+    ] {
+        let (s, _) = t.call("PUT", "/api/unity/presets/loadout", Some(bad)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+    let (s, v) = t
+        .call("PUT", "/api/unity/presets/loadout", Some(edits.clone()))
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    let (_, v) = t.call("GET", "/api/unity/presets", None).await;
+    assert_eq!(v, json!([{"name": "loadout", "edits": edits["edits"]}]));
+
+    // Each edit is written (with copies), a failing one does not stop the rest.
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/unity/presets/loadout/apply",
+            Some(json!({"copies": true})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v[0],
+        json!({"path": "Holder::Instance.Pos.y", "changed": 2})
+    );
+    assert_eq!(v[1]["changed"], 2, "the dictionary and its copy");
+    assert!(v[2]["error"].is_string(), "{v}");
+    let get = |p: &str| format!("/api/unity/browse?path={}", urlencode(p));
+    let (_, v) = t.call("GET", &get("Holder::Instance.Pos.y"), None).await;
+    assert_eq!(v["value"], "40");
+    let (_, v) = t.call("GET", &get("Holder::Instance.bag[C]"), None).await;
+    assert_eq!(v["value"], "9");
+
+    // Kept with a saved address list; attach clears them, loading brings them back.
+    let (s, v) = t
+        .call("POST", "/api/files/watch", Some(json!({"name": "presets"})))
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    t.attach().await;
+    let (_, v) = t.call("GET", "/api/unity/presets", None).await;
+    assert_eq!(v, json!([]));
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/files/watch/load",
+            Some(json!({"name": "presets"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, v) = t.call("GET", "/api/unity/presets", None).await;
+    assert_eq!(v[0]["edits"], edits["edits"]);
+
+    // A variable a preset uses cannot be removed.
+    t.call(
+        "PUT",
+        "/api/vars/h",
+        Some(json!({"base": "Holder::Instance"})),
+    )
+    .await;
+    t.call(
+        "PUT",
+        "/api/unity/presets/mine",
+        Some(json!({"edits": [{"path": "$h.Pos.x", "value": "1"}]})),
+    )
+    .await;
+    let (s, _) = t.call("DELETE", "/api/vars/h", None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = t.call("DELETE", "/api/unity/presets/%20mine", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "names are trimmed");
+    let (s, _) = t.call("DELETE", "/api/vars/h", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    let (s, _) = t.call("DELETE", "/api/unity/presets/loadout", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = t
+        .call("POST", "/api/unity/presets/loadout/apply", Some(json!({})))
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn unity_browser_edits() {
+    let (mem, _) = crate::il2cpp::fake_dict::game();
+    let t = setup_with(mem);
+    t.attach().await;
+    let get = |p: &str| format!("/api/unity/browse?path={}", urlencode(p));
+    let set = |path: &str, value: &str, copies: bool| json!({"path": path, "value": value, "copies": copies});
+
+    // A struct field, with copies in the holder and its copy, then in the holder only.
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/unity/browse",
+            Some(set("Holder::Instance.Pos.y", "40", true)),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["changed"], 2, "the copy has the same y: {v}");
+    let (_, v) = t
+        .call(
+            "POST",
+            "/api/unity/browse",
+            Some(set("Holder::Instance.Pos.x", "30", false)),
+        )
+        .await;
+    assert_eq!(v["changed"], 1);
+    let (_, v) = t.call("GET", &get("Holder::Instance.Pos.x"), None).await;
+    assert_eq!(v["value"], "30");
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/unity/browse",
+            Some(set("Holder::Instance.Pos", "1", false)),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "a struct is not a number");
+
+    // A list of structs: summaries, add a copy of an element, move, remove; with copies.
+    let (_, v) = t.call("GET", &get("Holder::Instance.vecs"), None).await;
+    assert_eq!(
+        (v["length"].as_u64(), v["capacity"].as_u64()),
+        (Some(2), Some(4))
+    );
+    assert_eq!(v["elements"][1]["text"], "x 5 · y 6");
+    // The list and its copy (their `_version`s differ), counted before an edit.
+    let (s, v) = t
+        .call("GET", "/api/unity/copies?path=Holder::Instance.vecs", None)
+        .await;
+    assert_eq!((s, v["count"].as_u64()), (StatusCode::OK, Some(2)), "{v}");
+    let list = |action: &str, index: u64, to: u64| json!({"path": "Holder::Instance.vecs", "action": action, "index": index, "to": to, "copies": true});
+    let (s, v) = t
+        .call("POST", "/api/unity/list", Some(list("add", 0, 0)))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["changed"], 2);
+    t.call("POST", "/api/unity/list", Some(list("move", 2, 0)))
+        .await;
+    let (_, v) = t.call("GET", &get("Holder::Instance.vecs"), None).await;
+    let texts: Vec<&str> = v["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["x 1 · y 2", "x 1 · y 2", "x 5 · y 6"]);
+    t.call("POST", "/api/unity/list", Some(list("remove", 0, 0)))
+        .await;
+    t.call("POST", "/api/unity/list", Some(list("add", 1, 0)))
+        .await;
+    t.call("POST", "/api/unity/list", Some(list("add", 1, 0)))
+        .await;
+    let (s, v) = t
+        .call("POST", "/api/unity/list", Some(list("add", 1, 0)))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("full"), "{v}");
+    let (s, _) = t
+        .call(
+            "POST",
+            "/api/unity/list",
+            Some(json!({"path": "Holder::Instance.arr", "action": "add", "index": 0})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "an array has a fixed length");
+
+    // No asset engine recognises the fake game.
+    let (s, v) = t
+        .call("GET", "/api/unity/assets?kind=WeaponData", None)
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("quantum"), "{v}");
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 mod features;

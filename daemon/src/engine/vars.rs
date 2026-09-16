@@ -173,6 +173,21 @@ impl Engine {
                 w.label
             )));
         }
+        let used = |p: &str| {
+            p.strip_prefix('$')
+                .and_then(|r| r.strip_prefix(name))
+                .is_some_and(|r| r.is_empty() || r.starts_with(['.', '[', '+']))
+        };
+        if let Some(p) = st
+            .presets
+            .iter()
+            .find(|p| p.edits.iter().any(|e| used(&e.path)))
+        {
+            return Err(Error::Conflict(format!(
+                "${name} is used by the preset {:?}; change that first",
+                p.name
+            )));
+        }
         if !st.vars.contains_key(name) {
             return Err(Error::NotFound(format!("no variable ${name}")));
         }
