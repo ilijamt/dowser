@@ -145,6 +145,38 @@ fn float_tolerance() {
 }
 
 #[test]
+fn fixed_point_scans() {
+    use crate::value::Fixed;
+    let env = Env::new();
+    let fx = |v: f64| Fixed((v * 65536.0).round() as i64);
+    let mem = mem_of(&[fx(100.0), fx(97.5), fx(99.6), fx(-1.55), fx(97.56)]);
+    let t = ValueType::Fixed;
+    let find = |op, v: &str, v2: &str| addrs(&env.first(&mem, req(t, op, v, v2, true)));
+    assert_eq!(find(Op::Eq, "100", ""), at(&[0, 2], 8)); // 99.6 is within 100 ± 0.5
+    assert_eq!(find(Op::Eq, "97.5", ""), at(&[1], 8));
+    assert_eq!(find(Op::Eq, "-1.5", ""), Vec::<u64>::new());
+    assert_eq!(find(Op::Lt, "0", ""), at(&[3], 8));
+    assert_eq!(find(Op::Gt, "99", ""), at(&[0, 2], 8));
+    assert_eq!(find(Op::Range, "98", "97"), at(&[1, 4], 8));
+    assert_eq!(find(Op::Ne, "97.5", ""), at(&[0, 2, 3, 4], 8));
+    let trunc = Request {
+        rounding: Rounding::Truncated,
+        ..req(t, Op::Eq, "97.5", "", true)
+    };
+    assert_eq!(addrs(&env.first(&mem, trunc)), at(&[1, 4], 8));
+
+    let mut r = env.first(&mem, req(t, Op::Any, "", "", true));
+    put(&mem, BASE, fx(97.5)); // -2.5
+    put(&mem, BASE + 8, fx(98.5)); // +1
+    let mut by = r.clone();
+    env.next(&mem, &mut by, req(t, Op::DecreasedBy, "2.5", "", true));
+    assert_eq!(addrs(&by), at(&[0], 8));
+    env.next(&mem, &mut r, req(t, Op::Changed, "", "", true));
+    assert_eq!(addrs(&r), at(&[0, 1], 8));
+    assert_eq!(format_bytes(t, &r.page(0, 1)[0].1), "97.5");
+}
+
+#[test]
 fn relative_ops_from_snapshot_and_from_list() {
     for from_list in [false, true] {
         let env = Env::new();

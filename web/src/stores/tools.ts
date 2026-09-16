@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { reactive } from 'vue'
+import { reactive, ref } from 'vue'
 
 export type Tool = 'memory' | 'pointers' | 'trace' | 'unity' | 'assets'
 
@@ -13,5 +13,7 @@ export const useToolsStore = defineStore('tools', () => {
     unity: false,
     assets: false,
   })
-  return { open }
+  // A path another card asked the Unity browser to open; the Unity card takes it.
+  const browse = ref<string | null>(null)
+  return { open, browse }
 })

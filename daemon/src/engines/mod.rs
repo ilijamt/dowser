@@ -63,6 +63,40 @@ pub struct Asset {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// The slot holding a pointer to the asset's object (null while not loaded), and its
+    /// `Il2CppType`: where a path `@name` starts.
+    #[serde(skip)]
+    pub slot: Option<(u64, u64)>,
+}
+
+/// The asset `key` names: its id (a decimal number), or a name only one asset has (any
+/// case).
+pub fn find(a: &dyn Assets, key: &str) -> Result<i64, String> {
+    if let Ok(id) = key.parse::<i64>() {
+        return a
+            .get(id)
+            .map(|_| id)
+            .ok_or_else(|| format!("no asset has the id {id}"));
+    }
+    let mut hits = a
+        .list("")
+        .into_iter()
+        .filter(|x| x.name.eq_ignore_ascii_case(key));
+    let first = hits
+        .next()
+        .ok_or_else(|| format!("no asset is named {key}"))?;
+    let more = hits.count();
+    if more > 0 {
+        return Err(format!(
+            "{} assets are named {key}; use the id (@{})",
+            more + 1,
+            first.id
+        ));
+    }
+    first
+        .id
+        .parse()
+        .map_err(|_| format!("the asset {key} has no number id"))
 }
 
 /// A field type that refers to an asset.
@@ -74,13 +108,47 @@ pub struct Reference {
     pub steps: &'static str,
 }
 
+/// A fixed-point number type: the integer at `steps` holds the value times 2^`bits`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Fixed {
+    pub steps: &'static str,
+    pub bits: u32,
+}
+
+/// `raw / 2^bits` as a decimal, at the type's precision.
+pub fn fixed_text(raw: i64, bits: u32) -> String {
+    // 2^-16 is about 0.0000153: five decimals tell neighbouring values apart.
+    let decimals = ((bits as f64) * std::f64::consts::LOG10_2).ceil() as usize;
+    let s = format!(
+        "{:.*}",
+        decimals,
+        raw as f64 / f64::from(1u32 << bits.min(31))
+    );
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.into() }
+}
+
 pub trait Assets: Send + Sync {
     fn engine(&self) -> &'static str;
     /// Whether a field of this type (its name as the browser shows it) refers to an asset.
     fn reference(&self, type_name: &str) -> Option<Reference>;
+    /// Whether a field of this type is one of the engine's fixed-point numbers.
+    fn fixed(&self, _type_name: &str) -> Option<Fixed> {
+        None
+    }
+    /// Whether a field of this type is one of the engine's booleans: the integer at the
+    /// returned steps, 0 for false.
+    fn boolean(&self, _type_name: &str) -> Option<&'static str> {
+        None
+    }
     fn get(&self, id: i64) -> Option<&Asset>;
     /// The assets of a kind (every one for an empty kind), by name.
     fn list(&self, kind: &str) -> Vec<&Asset>;
+    /// The slot holding asset `id`'s object pointer and its type, read again on every
+    /// use, so a path follows the asset when the game reloads it.
+    fn slot(&self, id: i64) -> Option<(u64, u64)> {
+        self.get(id)?.slot
+    }
 }
 
 /// An engine's assets with their names and descriptions from the game's string tables.
@@ -128,6 +196,14 @@ impl Assets for Labeled {
         self.inner.reference(type_name)
     }
 
+    fn fixed(&self, type_name: &str) -> Option<Fixed> {
+        self.inner.fixed(type_name)
+    }
+
+    fn boolean(&self, type_name: &str) -> Option<&'static str> {
+        self.inner.boolean(type_name)
+    }
+
     fn get(&self, id: i64) -> Option<&Asset> {
         self.by_id.get(&id).map(|&i| &self.assets[i])
     }
@@ -169,4 +245,23 @@ pub fn detect(engines: &[&'static AssetEngine], g: &Game) -> Result<Arc<dyn Asse
     } else {
         format!("no asset engine recognises this game ({})", why.join("; "))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixed_text;
+
+    #[test]
+    fn fixed_point_as_decimal() {
+        for (raw, want) in [
+            (65536, "1"),
+            (98304, "1.5"),
+            (-32768, "-0.5"),
+            (0, "0"),
+            (1, "0.00002"),
+            (100 * 65536 + 6554, "100.10001"),
+        ] {
+            assert_eq!(fixed_text(raw, 16), want, "{raw}");
+        }
+    }
 }

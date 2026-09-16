@@ -100,6 +100,15 @@ fn element(kind: u8) -> Option<ValueType> {
     })
 }
 
+/// A plain number's names: `false` and `true` for a bool.
+fn plain_choices(kind: u8) -> Vec<(String, i64)> {
+    if kind == 0x02 {
+        vec![("false".into(), 0), ("true".into(), 1)]
+    } else {
+        Vec::new()
+    }
+}
+
 fn is_int(kind: u8) -> bool {
     matches!(kind, 0x02..=0x0b)
 }
@@ -128,24 +137,82 @@ impl Part {
         }
     }
 
-    /// The number, or the enum name for it.
-    pub fn text(&self, b: &[u8]) -> String {
-        let n = format_bytes(self.ty, self.bytes(b));
-        if is_int(self.kind)
-            && let Some((name, _)) = self.choices.iter().find(|(_, v)| *v == self.int(b))
-        {
-            return name.clone();
-        }
-        n
+    /// The bits a value of this size holds.
+    fn mask(&self) -> u64 {
+        u64::MAX >> (64 - 8 * self.size() as u32)
     }
 
-    /// The bytes for `s`: a number, or one of the enum's names.
-    fn encode(&self, s: &str) -> Result<Vec<u8>, String> {
-        let s = s.trim();
-        if let Some((_, v)) = self.choices.iter().find(|(n, _)| n == s) {
-            return Ok(v.to_le_bytes()[..self.size()].to_vec());
+    /// The single-bit names of a flags enum (one whose non-zero values are all powers of
+    /// two, at least two of them), lowest bit first; empty for any other part.
+    fn flags(&self) -> Vec<(&str, u64)> {
+        if !is_int(self.kind) {
+            return Vec::new();
         }
-        parse_bytes(self.ty, s).map_err(|e| format!("{}: {e}", self.name))
+        let mut f: Vec<_> = self
+            .choices
+            .iter()
+            .filter(|(_, v)| *v != 0)
+            .map(|(n, v)| (n.as_str(), *v as u64))
+            .collect();
+        if f.len() < 2
+            || !f
+                .iter()
+                .all(|(_, v)| (*v as i64) > 0 && v.is_power_of_two())
+        {
+            return Vec::new();
+        }
+        f.sort_by_key(|(_, v)| *v);
+        f
+    }
+
+    /// The number, or the enum name for it; a flags enum's combination as its names
+    /// joined by ` | `, a bit without a name in hex (`Used | 0x40`).
+    pub fn text(&self, b: &[u8]) -> String {
+        let n = format_bytes(self.ty, self.bytes(b));
+        if !is_int(self.kind) {
+            return n;
+        }
+        if let Some((name, _)) = self.choices.iter().find(|(_, v)| *v == self.int(b)) {
+            return name.clone();
+        }
+        let mut rest = self.int(b) as u64 & self.mask();
+        let mut names = Vec::new();
+        for (name, bit) in self.flags() {
+            if rest & bit != 0 {
+                names.push(name.to_string());
+                rest &= !bit;
+            }
+        }
+        if names.is_empty() {
+            return n;
+        }
+        if rest != 0 {
+            names.push(format!("0x{rest:x}"));
+        }
+        names.join(" | ")
+    }
+
+    /// The bytes for `s`: a number, one of the enum's names, or for a flags enum names
+    /// and numbers joined by `|`.
+    fn encode(&self, s: &str) -> Result<Vec<u8>, String> {
+        let one = |s: &str| -> Result<Vec<u8>, String> {
+            if let Some((_, v)) = self.choices.iter().find(|(n, _)| n == s) {
+                return Ok(v.to_le_bytes()[..self.size()].to_vec());
+            }
+            parse_bytes(self.ty, s).map_err(|e| format!("{}: {e}", self.name))
+        };
+        let s = s.trim();
+        if !s.contains('|') || self.flags().is_empty() {
+            return one(s);
+        }
+        let mut v = 0u64;
+        for t in s.split('|') {
+            let mut w = [0u8; 8];
+            let b = one(t.trim())?;
+            w[..b.len()].copy_from_slice(&b);
+            v |= u64::from_le_bytes(w);
+        }
+        Ok(v.to_le_bytes()[..self.size()].to_vec())
     }
 }
 
@@ -289,7 +356,7 @@ impl Il2cpp {
                     offset: 0,
                     kind,
                     ty: t,
-                    choices: Vec::new(),
+                    choices: plain_choices(kind),
                 }],
                 size,
             };
@@ -325,7 +392,7 @@ impl Il2cpp {
                 return Shape::opaque(name, size);
             };
             let (k, choices) = if element(k).is_some() {
-                (k, Vec::new())
+                (k, plain_choices(k))
             } else {
                 let e = (k == 0x11)
                     .then(|| self.def_index(d))
@@ -659,8 +726,13 @@ impl Dict {
         w
     }
 
+    /// A value's text: parts separated by commas, missing parts 0, like a key's.
     fn value_bytes(&self, s: &str) -> Result<Vec<u8>, String> {
-        let mut v = self.value.encode(&[s.to_string()])?;
+        let mut parts: Vec<String> = s.split(',').map(|p| p.trim().to_string()).collect();
+        if parts.len() < self.value.parts.len() {
+            parts.resize(self.value.parts.len(), "0".into());
+        }
+        let mut v = self.value.encode(&parts)?;
         v.resize(self.value.size, 0);
         Ok(v)
     }
@@ -728,6 +800,33 @@ mod tests {
             ty: element(kind).unwrap(),
             choices: Vec::new(),
         }
+    }
+
+    #[test]
+    fn flags_enum_names_and_parses_combinations() {
+        let mut p = part("value", 0, 0x08);
+        p.choices = [("None", 0), ("Seen", 1), ("Used", 4), ("Dropped", 16)]
+            .map(|(n, v)| (n.to_string(), v))
+            .to_vec();
+        let t = |v: i32| p.text(&v.to_le_bytes());
+        assert_eq!(t(4), "Used");
+        assert_eq!(t(0), "None");
+        assert_eq!(t(20), "Used | Dropped");
+        assert_eq!(t(4 | 0x40), "Used | 0x40");
+        assert_eq!(t(0x40), "64");
+        let e = |s: &str| i32::from_le_bytes(p.encode(s).unwrap().try_into().unwrap());
+        assert_eq!(e("Used | Dropped"), 20);
+        assert_eq!(e("Used|0x40"), 0x44);
+        assert_eq!(e("20"), 20);
+        assert_eq!(e("Dropped"), 16);
+        assert!(p.encode("Used | Nope").is_err());
+
+        // Not every value a power of two: a plain enum, whose other numbers stay numbers.
+        p.choices = [("A", 1), ("B", 2), ("C", 3)]
+            .map(|(n, v)| (n.to_string(), v))
+            .to_vec();
+        assert_eq!(p.text(&7i32.to_le_bytes()), "7");
+        assert!(p.encode("A | B").is_err());
     }
 
     #[test]
@@ -878,6 +977,88 @@ mod tests {
                 .plan(&entries, &Change::Remove { key: &k("0", "0") })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn struct_values_take_comma_separated_parts() {
+        let value = Shape {
+            name: "Meta".into(),
+            parts: vec![
+                part("flags", 0, 0x05),
+                part("count", 1, 0x05),
+                part("ban", 4, 0x08),
+                part("id", 8, 0x07),
+            ],
+            size: 12,
+        };
+        let dict = Dict {
+            address: 0x1000,
+            klass: 0,
+            name: String::new(),
+            f: Fields {
+                buckets: 0x10,
+                entries: 0x18,
+                count: 0x20,
+                free_count: 0x28,
+                version: 0x2c,
+                comparer: 0x30,
+            },
+            buckets: 0x2000,
+            array: 0x3000,
+            entries_field: 0x18,
+            n_buckets: 7,
+            capacity: 7,
+            count: 1,
+            free_count: 0,
+            version: 5,
+            comparer: 0,
+            entry_size: 24,
+            hash_off: 0,
+            next_off: 4,
+            key_off: 8,
+            value_off: 12,
+            key: Shape {
+                name: "int".into(),
+                parts: vec![part("value", 0, 0x08)],
+                size: 4,
+            },
+            value,
+            value_ty: 0,
+        };
+        let entries = vec![Entry {
+            hash: 3,
+            next: -1,
+            key: 3i32.to_le_bytes().to_vec(),
+            value: vec![0; 12],
+        }];
+        let want = vec![21, 0, 0, 0, 0, 0, 0, 0, 87, 0, 0, 0];
+        assert_eq!(dict.value_bytes("21, 0, 0, 87").unwrap(), want);
+        // Missing trailing parts are 0, as for a key.
+        assert_eq!(dict.value_bytes("21").unwrap()[..2], [21, 0]);
+        assert!(dict.value_bytes("1,2,3,4,5").is_err());
+        let k = ["3".to_string()];
+        let w = dict
+            .plan(
+                &entries,
+                &Change::Set {
+                    key: &k,
+                    value: "21, 0, 0, 87",
+                },
+            )
+            .unwrap();
+        assert_eq!(w, vec![(0x3020 + 12, want.clone())]);
+        let k = ["4".to_string()];
+        let w = dict
+            .plan(
+                &entries,
+                &Change::Add {
+                    key: &k,
+                    value: "21, 0, 0, 87",
+                },
+            )
+            .unwrap();
+        assert_eq!(w[1].0, 0x3020 + 24);
+        assert_eq!(w[1].1[12..], want[..]);
     }
 
     #[test]

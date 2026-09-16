@@ -8,6 +8,7 @@ import { api, errorText, type UnityClass, type UnityClassItem, type UnityField, 
 import { addToList, can, closeTool, findWhat, viewMemory } from '../actions'
 import { toHex, watchSize } from '../format'
 import { ask } from '../composables/ask'
+import { everyCopy } from '../composables/copies'
 import { useDaemonStore } from '../stores/daemon'
 import { useScanStore } from '../stores/scan'
 import { useToolsStore } from '../stores/tools'
@@ -15,6 +16,7 @@ import { useWatchStore } from '../stores/watch'
 import HelpNote from './HelpNote.vue'
 import UnityBrowse from './UnityBrowse.vue'
 import UnityDict from './UnityDict.vue'
+import UnityInstances from './UnityInstances.vue'
 import UnityPresets from './UnityPresets.vue'
 
 // A Unity IL2CPP game's classes, read from the game's memory: search by name, then a
@@ -39,8 +41,11 @@ const clsError = ref('')
 const instance = ref('')
 // A dictionary field opened below the fields: where it is held, and its name.
 const dict = ref<{ at: string; title: string } | null>(null)
-// The named path the browser shows; null while it is closed.
+// The named path last opened in the browser (the card's body) from elsewhere; null: none.
 const browse = ref<string | null>(null)
+const browser = ref<InstanceType<typeof UnityBrowse> | null>(null)
+// The instance table of the shown class, while open.
+const instances = ref(false)
 
 async function load() {
   problem.value = ''
@@ -53,6 +58,9 @@ async function load() {
   }
   await search()
 }
+
+// Presets can change elsewhere (another browser tab, the API); they are not polled.
+const refresh = () => Promise.all([load(), w.loadPresets()])
 
 async function search(more = false) {
   if (!info.value) return
@@ -91,8 +99,20 @@ watch(
       instance.value = ''
       dict.value = null
       browse.value = null
+      instances.value = false
     }
     if (open && pid && !info.value) void load()
+  },
+  { immediate: true },
+)
+
+// Another card asked for a path (Browse on an asset).
+watch(
+  () => tools.browse,
+  (p) => {
+    if (p === null) return
+    tools.browse = null
+    openBrowse(p)
   },
   { immediate: true },
 )
@@ -104,6 +124,7 @@ async function open(index: number) {
     instance.value = ''
     methodQuery.value = ''
     dict.value = null
+    instances.value = false
   } catch (e) {
     clsError.value = errorText(e)
   }
@@ -146,8 +167,12 @@ const methods = computed(() => {
 
 // Bookmarks: variables holding a named path (Save as variable in the browser), saved with
 // the address list, so a place found once is one tap away after a restart or an update.
-const bookmarks = computed(() => w.vars.filter((v) => !v.catch && v.base.includes('::') && !v.offsets.length))
+const bookmarks = computed(() =>
+  w.vars.filter((v) => !v.catch && (v.base.includes('::') || v.base.startsWith('@')) && !v.offsets.length),
+)
 function openBrowse(p: string) {
+  // The same path again (a bookmark clicked twice) still goes back there.
+  if (browse.value === p) browser.value?.go(p)
   browse.value = p
   void Promise.resolve().then(() => document.getElementById('ub-title')?.scrollIntoView({ behavior: 'smooth' }))
 }
@@ -221,8 +246,14 @@ async function catchArg(m: UnityMethod) {
         loaded
       </span>
       <span class="push"></span>
-      <Button v-if="info && browse === null" label="Browse a path" size="small" text @click="browse = ''" />
-      <Button label="Refresh" size="small" text severity="secondary" :disabled="!daemon.proc" @click="load()" />
+      <label
+        v-if="info"
+        class="check small"
+        title="Writes from this card also go to the copies the game keeps of an object (one per frame, say), which would otherwise overwrite the change"
+      >
+        <Checkbox v-model="everyCopy" binary /> Every copy
+      </label>
+      <Button label="Refresh" size="small" text severity="secondary" :disabled="!daemon.proc" @click="refresh()" />
       <Button
         label="Close"
         size="small"
@@ -237,7 +268,7 @@ async function catchArg(m: UnityMethod) {
     <template v-if="info">
       <HelpNote lead="The game's C# classes, read from its memory: fields with offsets, statics, methods.">
         Classes appear once the game uses them; tick "not loaded yet" to see every name. Static fields have fixed
-        addresses for the session; instance fields need an object of the class (Find instances lists them). A method's
+        addresses for the session; instance fields need an object of the class (Instances lists them). A method's
         address can be hooked with a catcher, which keeps the object it runs on.
       </HelpNote>
       <nav v-if="bookmarks.length" class="marks" aria-label="Bookmarks">
@@ -255,7 +286,8 @@ async function catchArg(m: UnityMethod) {
         />
       </nav>
       <UnityPresets @browse="openBrowse" />
-      <UnityBrowse v-if="browse !== null" :start="browse" @close="browse = null" />
+      <UnityBrowse ref="browser" :start="browse ?? ''" />
+      <h3 class="section">Classes</h3>
       <div class="row">
         <div class="field grow">
           <label for="un-q">Class</label>
@@ -306,7 +338,23 @@ async function catchArg(m: UnityMethod) {
         <h3 id="un-class" class="mono">{{ full(cls) }}</h3>
         <span class="mono muted small">{{ cls.address }}</span>
         <span class="push"></span>
-        <Button label="Find instances" size="small" outlined :disabled="daemon.running" @click="findInstances()" />
+        <Button
+          label="Instances"
+          size="small"
+          outlined
+          :disabled="daemon.running"
+          :aria-expanded="instances"
+          title="A table of the class's objects, with fields of your choice"
+          @click="instances = !instances"
+        />
+        <Button
+          label="Find instances"
+          size="small"
+          text
+          :disabled="daemon.running"
+          title="A new search tab with the scan for the class pointer, to narrow down with next scans"
+          @click="findInstances()"
+        />
       </header>
       <p v-if="cls.parent" class="small">
         Inherits from
@@ -315,6 +363,15 @@ async function catchArg(m: UnityMethod) {
         </button>
         <span class="muted"> (its fields are listed there)</span>
       </p>
+      <UnityInstances
+        v-if="instances"
+        :index="cls.index"
+        :name="cls.name"
+        :fields="instanceFields"
+        :parent="cls.parent"
+        @browse="openBrowse"
+        @close="instances = false"
+      />
 
       <template v-if="staticFields.length">
         <h4>Static fields</h4>
@@ -402,7 +459,7 @@ async function catchArg(m: UnityMethod) {
         </div>
       </template>
 
-      <UnityDict v-if="dict" :at="dict.at" :title="dict.title" @close="dict = null" />
+      <UnityDict v-if="dict" :at="dict.at" :title="dict.title" closable @close="dict = null" />
 
       <details v-if="cls.methods.length" class="methods">
         <summary>
@@ -543,6 +600,14 @@ async function catchArg(m: UnityMethod) {
 h3 {
   margin: 0;
   font-size: var(--text-h3);
+}
+/* A section of the card, labelled like the browser's and the presets'. */
+h3.section {
+  margin-top: 0.5rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--p-content-border-color);
+  font-size: var(--text-meta);
+  font-weight: 600;
 }
 h4 {
   margin: 0.5rem 0 0;

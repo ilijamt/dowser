@@ -16,7 +16,8 @@ const daemon = useDaemonStore()
       <li><kbd>{{ MOD }}Z</kbd> brings back the address list entry or variable removed last</li>
       <li>Results: <kbd>Enter</kbd> or <kbd>F2</kbd> on Current edits it; <kbd>Enter</kbd> on a checkbox adds the result</li>
       <li>
-        Address list: <kbd>Enter</kbd> in Value writes it, <kbd>Alt+Enter</kbd> freezes or unfreezes the entry,
+        Address list: <kbd>Enter</kbd> or <kbd>F2</kbd> on Description or Value edits it, <kbd>Enter</kbd> writes
+        the value, <kbd>Alt+Enter</kbd> freezes or unfreezes the entry,
         <kbd>Alt+↑</kbd> <kbd>Alt+↓</kbd> move it
       </li>
       <li v-if="daemon.has('memory')">

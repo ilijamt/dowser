@@ -7,9 +7,9 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::Deserialize;
 
-use super::{ApiResult, App, Body, no_content};
+use super::{ApiResult, App, Body, accepted, no_content};
 use crate::engine::presets::PresetEdit;
-use crate::engine::unity::{BrowseEdit, DictEdit, ListEdit};
+use crate::engine::unity::{BrowseEdit, DictEdit, DictPage, ListEdit, MAX_INSTANCES};
 
 /// Most classes one page lists.
 const MAX_PAGE: usize = 500;
@@ -26,6 +26,7 @@ pub fn routes() -> Router<App> {
         .route("/unity/assets/kinds", get(asset_kinds))
         .route("/unity/owners", get(owners))
         .route("/unity/copies", get(copies))
+        .route("/unity/instances", get(instances))
         .route("/unity/presets", get(presets))
         .route(
             "/unity/presets/{name}",
@@ -33,7 +34,7 @@ pub fn routes() -> Router<App> {
         )
         .route(
             "/unity/presets/{name}/apply",
-            axum::routing::post(preset_apply),
+            get(preset_run).post(preset_apply),
         )
 }
 
@@ -69,16 +70,25 @@ async fn preset_delete(
 struct ApplyBody {
     #[serde(default)]
     copies: bool,
+    #[serde(default)]
+    inputs: std::collections::HashMap<String, String>,
 }
 
 async fn preset_apply(
     State(app): State<App>,
     UrlPath(name): UrlPath<String>,
     Body(b): Body<ApplyBody>,
+) -> ApiResult<StatusCode> {
+    app.run(move |e| e.apply_preset(&name, b.copies, &b.inputs))
+        .await
+        .map(accepted)
+}
+
+async fn preset_run(
+    State(app): State<App>,
+    UrlPath(name): UrlPath<String>,
 ) -> ApiResult<impl IntoResponse> {
-    Ok(Json(
-        app.run(move |e| e.apply_preset(&name, b.copies)).await?,
-    ))
+    Ok(Json(app.run(move |e| Ok(e.preset_run(&name))).await?))
 }
 
 async fn info(State(app): State<App>) -> ApiResult<impl IntoResponse> {
@@ -123,10 +133,21 @@ async fn class(
 #[derive(Deserialize)]
 struct DictQuery {
     at: String,
+    // Not a flattened `DictPage`: a query string flattened reads every value as text.
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+    #[serde(default)]
+    q: String,
 }
 
 async fn dict(State(app): State<App>, Query(q): Query<DictQuery>) -> ApiResult<impl IntoResponse> {
-    Ok(Json(app.run(move |e| e.unity_dict(&q.at)).await?))
+    let page = DictPage {
+        offset: q.offset,
+        limit: q.limit,
+        q: q.q,
+    };
+    Ok(Json(app.run(move |e| e.unity_dict(&q.at, &page)).await?))
 }
 
 async fn edit_dict(
@@ -153,6 +174,40 @@ async fn copies(
     Query(q): Query<BrowseQuery>,
 ) -> ApiResult<impl IntoResponse> {
     Ok(Json(app.run(move |e| e.unity_copies(&q.path)).await?))
+}
+
+#[derive(Deserialize)]
+struct InstancesQuery {
+    class: usize,
+    /// Field names, separated by commas.
+    #[serde(default)]
+    fields: String,
+    /// Also objects of the classes deriving from it.
+    #[serde(default)]
+    sub: bool,
+    #[serde(default = "max_instances")]
+    limit: usize,
+}
+
+fn max_instances() -> usize {
+    MAX_INSTANCES
+}
+
+async fn instances(
+    State(app): State<App>,
+    Query(q): Query<InstancesQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let fields: Vec<String> = q
+        .fields
+        .split(',')
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .map(String::from)
+        .collect();
+    Ok(Json(
+        app.run(move |e| e.unity_instances(q.class, &fields, q.sub, q.limit))
+            .await?,
+    ))
 }
 
 #[derive(Deserialize)]

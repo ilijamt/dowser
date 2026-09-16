@@ -34,9 +34,11 @@ const ROUTES: &[(&[Feature], &str, &str)] = &[
     (&[Feature::Unity], "GET", "/api/unity/assets"),
     (&[Feature::Unity], "GET", "/api/unity/assets/kinds"),
     (&[Feature::Unity], "GET", "/api/unity/copies"),
+    (&[Feature::Unity], "GET", "/api/unity/instances?class=0"),
     (&[Feature::Unity], "GET", "/api/unity/presets"),
     (&[Feature::Unity], "PUT", "/api/unity/presets/p"),
     (&[Feature::Unity], "POST", "/api/unity/presets/p/apply"),
+    (&[Feature::Unity], "GET", "/api/unity/presets/p/apply"),
 ];
 
 /// Every feature this build has.

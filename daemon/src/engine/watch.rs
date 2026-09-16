@@ -193,6 +193,12 @@ impl Engine {
                 .collect();
             (r, entries)
         };
+        if entries
+            .iter()
+            .any(|(_, l)| super::unity::uses_asset(l, &r.vars))
+        {
+            self.ready_assets();
+        }
         entries
             .into_iter()
             .map(|(mut item, loc)| {

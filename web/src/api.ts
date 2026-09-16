@@ -3,7 +3,7 @@ import { sentence } from './format'
 
 export type ValueType =
   | 'int8' | 'uint8' | 'int16' | 'uint16' | 'int32' | 'uint32' | 'int64' | 'uint64' | 'float32' | 'float64'
-  | 'bytes' | 'utf8' | 'utf16' | 'all'
+  | 'fixed' | 'bytes' | 'utf8' | 'utf16' | 'all'
 
 export type Op =
   | 'eq' | 'ne' | 'gt' | 'lt' | 'range' | 'any'
@@ -36,7 +36,7 @@ export interface Status {
   error: string | null
   durationMs: number
   /** The running job, if any; one runs at a time. */
-  job: 'scan' | 'pointers' | 'trace' | null
+  job: 'scan' | 'pointers' | 'trace' | 'preset' | null
   /** A running pointer scan's step: reading memory into the map, or walking paths. */
   phase: 'map' | 'paths' | 'rescan' | null
   /** The pointer tab the pointer job runs in; absent without the pointers feature. */
@@ -185,10 +185,21 @@ export interface MemoryView {
 export interface Preset {
   name: string
   edits: PresetEdit[]
+  /** The `{name}` placeholders its edits use, in first-use order (from the daemon). */
+  inputs?: string[]
 }
 export interface PresetEdit {
   path: string
   value: string
+}
+/** What applying a preset did, edit by edit. */
+export interface PresetRun {
+  name: string
+  running: boolean
+  /** Stopped before every edit was done; those done stay written. */
+  stopped: boolean
+  total: number
+  items: { path: string; changed?: number; previous?: string; error?: string }[]
 }
 
 export interface VarItem {
@@ -294,6 +305,8 @@ export interface DictEntry {
   /** Each part as a number. */
   key: string[]
   text: string
+  /** The asset a key that is an asset id names (its title, else its name). */
+  asset?: string
   value: string | null
   valueText: string
   /** From the dictionary's field to this entry's value, for an address list entry. */
@@ -309,7 +322,11 @@ export interface DictView {
   free: number
   key: DictShape
   value: DictShape
+  /** Entries matching the filter. */
+  total: number
   entries: DictEntry[]
+  /** The key enum's names no entry has (other key parts 0), matching the filter. */
+  missing: { name: string; value: string }[]
 }
 
 export type DictAction = 'set' | 'add' | 'remove'
@@ -329,6 +346,10 @@ export interface BrowseField {
   points: string | null
   /** A reference to a game asset, named by an asset engine (Photon Quantum). */
   asset: AssetRef | null
+  /** An engine's fixed-point number: `value` is the decimal; writes go to `steps`, the value times 2^bits. */
+  fixed: { steps: string; bits: number } | null
+  /** An engine's boolean (a struct around an integer): `value` is false or true; writes go to `steps`, 0 or 1. */
+  boolean: string | null
   /** Holds an object or a struct, so the path can go on into it. */
   open: boolean
 }
@@ -347,6 +368,8 @@ export interface AssetRef {
   name: string | null
   /** Its name in the game's own text (Unity's Localization package), when found. */
   title?: string | null
+  /** The asset's class, when loaded: a field taking any asset offers this kind first. */
+  class?: string | null
 }
 
 export interface GameAsset {
@@ -397,6 +420,17 @@ export interface UnityOwner {
   step: string
   /** A static field's path (`Class::field`). */
   path: string | null
+}
+
+/** An object found by `GET /api/unity/instances`. */
+export interface UnityInstance {
+  address: string
+  /** Its own class (`Namespace.Name`): the one asked for or one deriving from it. */
+  class: string
+  /** The engine asset whose object this is. */
+  asset: { id: string; name: string; title: string | null } | null
+  /** Each asked field it has, as the browser shows it. */
+  values: Record<string, string>
 }
 
 export interface Reg {
@@ -611,12 +645,14 @@ export const api = {
       `/api/unity/classes?q=${encodeURIComponent(q)}&all=${all}&offset=${offset}&limit=${limit}`,
     ),
   unityClass: (index: number) => request<UnityClass>('GET', `/api/unity/classes/${index}`),
-  unityDict: (at: string) => request<DictView>('GET', `/api/unity/dict?at=${encodeURIComponent(at)}`),
+  unityDict: (at: string, offset: number, limit: number, q: string) =>
+    request<DictView>('GET', `/api/unity/dict?at=${encodeURIComponent(at)}&offset=${offset}&limit=${limit}&q=${encodeURIComponent(q)}`),
   editUnityDict: (at: string, action: DictAction, key: string[], value: string | null, copies: boolean) =>
     request<{ changed: number }>('POST', '/api/unity/dict', { at, action, key, value, copies }),
   unityBrowse: (path: string) => request<BrowseView>('GET', `/api/unity/browse?path=${encodeURIComponent(path)}`),
+  /** `previous`: what the value replaced, as typed, for Undo. */
   setUnityPath: (path: string, value: string, copies: boolean) =>
-    request<{ changed: number }>('POST', '/api/unity/browse', { path, value, copies }),
+    request<{ changed: number; previous?: string }>('POST', '/api/unity/browse', { path, value, copies }),
   editUnityList: (path: string, action: ListAction, index: number, to: number, copies: boolean) =>
     request<{ changed: number }>('POST', '/api/unity/list', { path, action, index, to, copies }),
   unityCopies: (path: string) =>
@@ -635,13 +671,16 @@ export const api = {
   setPreset: (name: string, edits: PresetEdit[]) =>
     request<void>('PUT', `/api/unity/presets/${encodeURIComponent(name)}`, { edits }),
   deletePreset: (name: string) => request<void>('DELETE', `/api/unity/presets/${encodeURIComponent(name)}`),
-  applyPreset: (name: string, copies: boolean) =>
-    request<{ path: string; changed?: number; error?: string }[]>(
-      'POST',
-      `/api/unity/presets/${encodeURIComponent(name)}/apply`,
-      { copies },
-      // Each edit with copies scans memory for them: a long preset takes minutes.
-      0,
+  /** Starts applying a preset as a background job (status `job: "preset"`). */
+  applyPreset: (name: string, copies: boolean, inputs: Record<string, string> = {}) =>
+    request<void>('POST', `/api/unity/presets/${encodeURIComponent(name)}/apply`, { copies, inputs }),
+  /** The last apply of preset `name`, so far; null when the last one was another preset. */
+  presetRun: (name: string) =>
+    request<PresetRun | null>('GET', `/api/unity/presets/${encodeURIComponent(name)}/apply`),
+  unityInstances: (index: number, fields: string[], sub: boolean) =>
+    request<{ total: number; items: UnityInstance[]; columns: string[] }>(
+      'GET',
+      `/api/unity/instances?class=${index}&fields=${encodeURIComponent(fields.join(','))}&sub=${sub}`,
     ),
   unityOwners: (address: string) =>
     request<UnityOwner[]>('GET', `/api/unity/owners?address=${encodeURIComponent(address)}`),

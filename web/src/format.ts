@@ -3,10 +3,12 @@ import type { Op, ValueType } from './api'
 /** Bytes of each number type, in the order the memory viewer's inspector lists them. */
 export const TYPE_SIZE: Partial<Record<ValueType, number>> = {
   int8: 1, uint8: 1, int16: 2, uint16: 2, int32: 4, uint32: 4, int64: 8, uint64: 8, float32: 4, float64: 8,
+  fixed: 8,
 }
 export const NUMBER_TYPES = Object.keys(TYPE_SIZE) as ValueType[]
 
-export const isFloat = (t: ValueType | null | undefined) => t === 'float32' || t === 'float64'
+/** Typed as decimals: Float, Double and fixed-point (Q48.16, as Photon Quantum's FP). */
+export const isFloat = (t: ValueType | null | undefined) => t === 'float32' || t === 'float64' || t === 'fixed'
 export const isInt = (t: ValueType | null | undefined): boolean => !!t && t in TYPE_SIZE && !isFloat(t)
 
 /** Bytes a watchpoint covers for a value type; null for types it cannot watch whole. */
@@ -48,7 +50,7 @@ export function showValue(v: string | null, type: ValueType | null | undefined, 
   if (v === null || v === undefined) return '—'
   // The daemon spells floats out in full (a denormal is 40 zeros and digits); show very small and
   // very large ones with an exponent, as the memory inspector does. The daemon reads both back.
-  if (type === 'float32' || type === 'float64') {
+  if (isFloat(type)) {
     const n = Number(v)
     return Number.isFinite(n) && n !== 0 && (Math.abs(n) < 1e-6 || Math.abs(n) >= 1e21) ? String(n) : v
   }
@@ -77,6 +79,7 @@ export const TYPE_LABELS: Record<ValueType, string> = {
   int64: '8 Bytes',
   float32: 'Float',
   float64: 'Double',
+  fixed: 'Fixed (8 Bytes)',
   int8: 'Byte (signed)',
   uint16: '2 Bytes (unsigned)',
   uint32: '4 Bytes (unsigned)',
@@ -87,7 +90,7 @@ export const TYPE_LABELS: Record<ValueType, string> = {
   all: 'All',
 }
 export const MAIN_TYPES: ValueType[] = ['uint8', 'int16', 'int32', 'int64', 'float32', 'float64', 'all']
-export const VARIANT_TYPES: ValueType[] = ['int8', 'uint16', 'uint32', 'uint64']
+export const VARIANT_TYPES: ValueType[] = ['int8', 'uint16', 'uint32', 'uint64', 'fixed']
 export const TEXT_TYPES: ValueType[] = ['bytes', 'utf8', 'utf16']
 
 export interface TypeOption {
@@ -106,7 +109,7 @@ export function typeOptions({ all = false, text = false, grouped = false } = {})
   const opts = (ts: ValueType[]) => ts.map((t) => ({ value: t, label: TYPE_LABELS[t] }))
   const groups = [
     { label: 'Common', items: opts(MAIN_TYPES.filter((t) => all || t !== 'all')) },
-    { label: 'Unsigned / signed variants', items: opts(VARIANT_TYPES) },
+    { label: 'Other types', items: opts(VARIANT_TYPES) },
     ...(text ? [{ label: 'Byte arrays and text', items: opts(TEXT_TYPES) }] : []),
   ]
   return grouped ? groups : groups.flatMap((g) => g.items)
@@ -119,6 +122,25 @@ export const isRelative = (op: Op) => RELATIVE_OPS.includes(op)
 export function pointerExpr(base: string, offsets: string[]): string {
   const add = (o: string) => (o.startsWith('-') ? o : `+${o}`)
   return offsets.reduce((e, o) => `[${e}]${add(o)}`, base)
+}
+
+/** A path's steps (`.field`, `[i]`) after its root, split outside brackets. */
+const pathSteps = (p: string) => p.match(/\.[^.[]+|\[[^\]]*\]/g) ?? []
+
+/**
+ * A location short enough for a table cell: a chain of 3 or more offsets as its base and the
+ * count, a long named path as its last two steps. The full form (`pointerExpr`) goes in the
+ * tooltip.
+ */
+export function shortExpr(base: string, offsets: string[], max = 32): string {
+  const chain = offsets.length >= 3
+  const full = chain ? `${base} › ${offsets.length} offsets` : pointerExpr(base, offsets)
+  if (full.length <= max) return full
+  // A named path keeps its last two steps, also as a chain's base.
+  const root = /^(\$[A-Za-z_]\w*|[^:]*::[^.[]+)/.exec(base)?.[0]
+  const steps = root ? pathSteps(base.slice(root.length)) : []
+  const short = steps.length > 2 ? `…${steps.slice(-2).join('').replace(/^\./, '')}` : base
+  return chain ? `${short} › ${offsets.length} offsets` : pointerExpr(short, offsets)
 }
 
 export const toHex = (a: bigint) => '0x' + a.toString(16)
@@ -178,8 +200,22 @@ export function decodeLE(bytes: (number | null)[], i: number, t: ValueType): str
     case 'uint64': return String(d.getBigUint64(0, true))
     case 'float32': return f32(d.getFloat32(0, true))
     case 'float64': return String(d.getFloat64(0, true))
+    case 'fixed': return fixedText(d.getBigInt64(0, true))
     default: return null
   }
+}
+
+/** A Q48.16 raw value as the daemon writes it: the shortest decimal that reads back to it. */
+export function fixedText(raw: bigint): string {
+  const a = raw < 0n ? -raw : raw
+  for (let d = 0n; d <= 16n; d++) {
+    const scale = 10n ** d
+    const n = (a * scale + 32768n) >> 16n
+    if (((n << 16n) + scale / 2n) / scale !== a) continue
+    const s = d === 0n ? `${n}` : `${n / scale}.${(n % scale).toString().padStart(Number(d), '0')}`
+    return raw < 0n ? `-${s}` : s
+  }
+  return String(raw)
 }
 
 /** A pointer of `size` bytes (4 or 8) at index `i`; null when unreadable. */

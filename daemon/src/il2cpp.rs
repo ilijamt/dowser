@@ -14,7 +14,7 @@ mod owners;
 mod path;
 pub use dict::{Change, Dict, Entry, Part, Shape};
 pub use owners::{Owner, StaticRange};
-pub use path::{FieldRef, Held, ListParts, Slot};
+pub use path::{Elements, FieldRef, Held, ListParts, Member, PathExt, Slot, parse_index};
 
 pub const MAGIC: u32 = 0xFAB1_1BAF;
 
@@ -151,6 +151,8 @@ struct Cache {
     fields: std::sync::Mutex<std::collections::HashMap<(u64, String), FieldRef>>,
     /// Dictionary layouts by class (the per-object fields are read each time).
     dicts: std::sync::Mutex<std::collections::HashMap<u64, Dict>>,
+    /// Path steps an engine adds (`PathExt`).
+    ext: std::sync::OnceLock<std::sync::Arc<dyn PathExt>>,
 }
 
 /// One class's name, from its type definition (also for a class not loaded yet).
@@ -946,6 +948,11 @@ pub mod fake_dict {
     pub const SLOT: u64 = HEAP + 0x1800;
     pub const DICT: u64 = HEAP + 0x1000;
     pub const COPY: u64 = HEAP + 0x1400;
+    /// The holder object, its copy, an object of the subclass Boss, and a decoy.
+    pub const HOLDER: u64 = HEAP + 0x1900;
+    pub const HOLDER_COPY: u64 = HEAP + 0x4200;
+    pub const BOSS: u64 = HEAP + 0x4800;
+    pub const DECOY: u64 = HEAP + 0x4900;
 
     fn put(b: &mut [u8], at: u64, v: u64) {
         b[at as usize..at as usize + 8].copy_from_slice(&v.to_le_bytes());
@@ -965,6 +972,7 @@ pub mod fake_dict {
             ("System.Collections.Generic", "List`1"),
             ("Game", "Holder[]"),
             ("Game", "Vec[]"),
+            ("Game", "Boss"),
         ];
         // Kind: value__ (field 100), A = 0, B = 5, C = 7.
         let meta = metadata_with(
@@ -1000,9 +1008,12 @@ pub mod fake_dict {
             HEAP + 0x2a00,
             HEAP + 0x2c00,
         );
-        for (i, k) in [dict, entry, kind, enm, holder, vec, list_k, holders, vecs]
-            .into_iter()
-            .enumerate()
+        let boss = HEAP + 0x2e00;
+        for (i, k) in [
+            dict, entry, kind, enm, holder, vec, list_k, holders, vecs, boss,
+        ]
+        .into_iter()
+        .enumerate()
         {
             put(&mut h, 8 * i as u64, k);
             let (ns, n) = names[i];
@@ -1026,6 +1037,9 @@ pub mod fake_dict {
         put32(&mut h, rel(holder) + V39.static_size, 8);
         put32(&mut h, rel(holder) + V39.instance_size, 0x38);
         put32(&mut h, rel(list_k) + V39.instance_size, 0x20);
+        // Boss derives from Holder, with no fields of its own.
+        put(&mut h, rel(boss) + V39.parent, holder);
+        put32(&mut h, rel(boss) + V39.instance_size, 0x38);
 
         // Types: int, uint, byte, a reference, Kind, and Kind's constants.
         let ty = |i: u64| HEAP + 0xc00 + 16 * i;
@@ -1145,6 +1159,13 @@ pub mod fake_dict {
         put(&mut h, rel(list_obj), list_k);
         put(&mut h, rel(list_obj) + 0x10, arr_obj);
         put32(&mut h, rel(list_obj) + 0x18, 1);
+        // A Boss with Pos = {7, 8}; and a word holding Holder's class that is not an
+        // object (its bag would point at unmapped memory).
+        put(&mut h, rel(BOSS), boss);
+        put32(&mut h, rel(BOSS) + 0x20, 7);
+        put32(&mut h, rel(BOSS) + 0x24, 8);
+        put(&mut h, rel(DECOY), holder);
+        put(&mut h, rel(DECOY) + 0x10, 0x1234);
         // vecs: a List<Vec> of {1, 2}, {5, 6}, room for 4; and a copy of the holder (as
         // a game keeps one per frame) with its own copy of the list, whose `_version`
         // differs (copies do not share a list's edit count).
@@ -1279,6 +1300,65 @@ pub mod fake_dict {
         assert_eq!(walk("Holder::Instance.nope"), None);
         assert_eq!(walk("Nope::Instance"), None);
     }
+
+    #[test]
+    fn walks_from_objects_and_assets() {
+        use crate::location::{Base, Location};
+        let (mem, ga) = game();
+        let il = Il2cpp::detect(&mem, &mem.regions().unwrap(), &ga).unwrap();
+        // Asset 5's object is held where Holder::Instance is: the slot an engine gives.
+        let held = il
+            .walk(&mem, &path("Holder::Instance"), |_| Some(4))
+            .unwrap();
+        let asset = |k: &str| (k == "5").then_some(held);
+        let walk = |p: &str| {
+            il.walk_with(&mem, &path(p), |_| Some(4), &asset)
+                .map(|s| s.addr)
+        };
+        fn path(p: &str) -> crate::location::NamePath {
+            let Base::Named(p) = Location::parse(p, &[]).unwrap().base else {
+                panic!("{p} is not a named path")
+            };
+            p
+        }
+        assert_eq!(walk("@0x801900"), Some(HOLDER));
+        assert_eq!(walk("@0x801900.Pos.y"), Some(HOLDER + 0x24));
+        assert_eq!(walk("@0x804800.Pos.x"), Some(BOSS + 0x20), "a subclass");
+        assert_eq!(walk("@0x801b00[0].Pos.x"), Some(HOLDER + 0x20), "a list");
+        assert_eq!(walk("@0x801904"), None, "not an object");
+        assert_eq!(walk("@0x1234.Pos"), None, "unmapped");
+        assert_eq!(walk("@5.Pos.x"), Some(HOLDER + 0x20));
+        assert_eq!(walk("@6.Pos.x"), None);
+        // The game reloads the asset: its slot points at another object.
+        mem.write_at(held.addr, &HOLDER_COPY.to_le_bytes()).unwrap();
+        assert_eq!(walk("@5.Pos.x"), Some(HOLDER_COPY + 0x20));
+    }
+
+    #[test]
+    fn tells_objects_from_other_words() {
+        let (mem, ga) = game();
+        let il = Il2cpp::detect(&mem, &mem.regions().unwrap(), &ga).unwrap();
+        let (holder, boss) = (
+            il.class_ptr(&mem, 4).unwrap(),
+            il.class_ptr(&mem, 9).unwrap(),
+        );
+        assert!(il.is_instance(&mem, HOLDER, holder));
+        assert!(il.is_instance(&mem, HOLDER_COPY, holder));
+        assert!(il.is_instance(&mem, BOSS, boss));
+        assert!(
+            !il.is_instance(&mem, DECOY, holder),
+            "a field points nowhere"
+        );
+        assert!(
+            !il.is_instance(&mem, HEAP + 8 * 4, holder),
+            "the class table"
+        );
+        assert!(
+            !il.is_instance(&mem, holder + V39.this, holder),
+            "the class itself"
+        );
+        assert!(!il.is_instance(&mem, BOSS, holder), "another class");
+    }
 }
 
 #[cfg(test)]
@@ -1352,6 +1432,9 @@ mod tests {
 }
 
 #[cfg(test)]
+pub mod fake_quantum;
+
+#[cfg(test)]
 pub mod fake_loc {
     //! A game using Unity's Localization package: string tables sharing one key table.
     use super::fake::*;
@@ -1375,33 +1458,34 @@ pub mod fake_loc {
             .position(|(ns, name)| *name == n || format!("{ns}.{name}") == n)
     }
 
-    struct Heap {
-        h: Vec<u8>,
-        next: u64,
+    /// A bump allocator over a fake heap at `HEAP`.
+    pub struct Heap {
+        pub h: Vec<u8>,
+        pub next: u64,
     }
 
     impl Heap {
-        fn alloc(&mut self, len: u64) -> u64 {
+        pub fn alloc(&mut self, len: u64) -> u64 {
             let at = self.next;
             self.next += len.next_multiple_of(16);
             assert!(self.next - HEAP <= self.h.len() as u64);
             at
         }
-        fn put(&mut self, at: u64, v: u64) {
+        pub fn put(&mut self, at: u64, v: u64) {
             let i = (at - HEAP) as usize;
             self.h[i..i + 8].copy_from_slice(&v.to_le_bytes());
         }
-        fn put32(&mut self, at: u64, v: u32) {
+        pub fn put32(&mut self, at: u64, v: u32) {
             let i = (at - HEAP) as usize;
             self.h[i..i + 4].copy_from_slice(&v.to_le_bytes());
         }
-        fn cstr(&mut self, s: &str) -> u64 {
+        pub fn cstr(&mut self, s: &str) -> u64 {
             let at = self.alloc(s.len() as u64 + 1);
             let i = (at - HEAP) as usize;
             self.h[i..i + s.len()].copy_from_slice(s.as_bytes());
             at
         }
-        fn string(&mut self, k: u64, s: &str) -> u64 {
+        pub fn string(&mut self, k: u64, s: &str) -> u64 {
             let u: Vec<u16> = s.encode_utf16().collect();
             let at = self.alloc(0x14 + 2 * u.len() as u64);
             self.put(at, k);

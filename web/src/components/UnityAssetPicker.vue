@@ -1,14 +1,28 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import Button from 'openvue/button'
+import Checkbox from 'openvue/checkbox'
 import Dialog from 'openvue/dialog'
 import InputText from 'openvue/inputtext'
 import Message from 'openvue/message'
 import { api, errorText, type GameAsset } from '../api'
 
 // Picks a game asset of one kind (a weapon, an item, ...) by name, from the asset engine
-// that recognised the game. Lists only what the field can take.
-const props = defineProps<{ kind: string; field: string; current: string | null; currentName?: string | null }>()
+// that recognised the game. Lists only what the field can take. A click selects; Write
+// changes the game, saying how many copies it reaches.
+const props = defineProps<{
+  kind: string
+  field: string
+  current: string | null
+  currentName?: string | null
+  /** Objects the write reaches (Every copy), when known. */
+  copies?: number | null
+  /** The button's word: Write (the default) changes the game; another (Use) only picks. */
+  verb?: string
+  /** For a field taking any asset (a bare id): the class of the asset it holds now,
+   * whose kind is offered first. */
+  like?: string | null
+}>()
 const open = defineModel<boolean>('open', { required: true })
 const emit = defineEmits<{ pick: [asset: GameAsset] }>()
 
@@ -18,11 +32,17 @@ const total = ref(0)
 const engine = ref('')
 const error = ref('')
 const loading = ref(false)
+// The asset clicked, which Write puts in the field.
+const chosen = ref<GameAsset | null>(null)
+// A field taking any asset lists those like the current one, until widened.
+const narrow = ref(true)
+const guess = computed(() => (!props.kind && props.like ? props.like : ''))
+const kind = computed(() => props.kind || (narrow.value ? guess.value : ''))
 
 async function load() {
   loading.value = true
   try {
-    const r = await api.unityAssets(props.kind, q.value.trim())
+    const r = await api.unityAssets(kind.value, q.value.trim())
     items.value = r.items
     total.value = r.total
     engine.value = r.engine
@@ -44,13 +64,22 @@ watch(
   (o) => {
     if (!o) return
     q.value = ''
+    chosen.value = null
+    narrow.value = true
     void load()
   },
   { immediate: true },
 )
+watch(narrow, () => void load())
 
-const what = computed(() => (props.kind ? props.kind.replace(/Data$/, '').toLowerCase() : 'asset'))
-const header = computed(() => `Choose a ${what.value}`)
+/** A kind as words: `ClassicWeaponData` is "classic weapon". */
+const words = (k: string) =>
+  k
+    .replace(/Data$/, '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+const what = computed(() => (kind.value ? words(kind.value) : 'asset'))
+const header = computed(() => `Choose ${/^[aeiou]/.test(what.value) ? 'an' : 'a'} ${what.value}`)
 // The folder an asset sits in tells similar ones apart (Gifts, Hexes, Trinkets, ...); not
 // shown when it only repeats the name (Weapons/Boomerang/_BoomerangWeapon).
 function folder(a: GameAsset) {
@@ -64,7 +93,7 @@ const shown = computed(() => {
   if (i >= 0) return [items.value[i], ...items.value.slice(0, i), ...items.value.slice(i + 1)]
   // Past the first page: shown from what the field holds, unless a search left it out.
   if (props.current && props.currentName && !q.value.trim())
-    return [{ id: props.current, name: props.currentName, path: '', class: '' }, ...items.value]
+    return [{ id: props.current, name: props.currentName, path: '', class: props.like ?? '' }, ...items.value]
   return items.value
 })
 
@@ -80,8 +109,17 @@ function arrow(ev: KeyboardEvent) {
   else items[j].focus()
 }
 
-function pick(a: GameAsset) {
-  emit('pick', a)
+const label = (a: GameAsset) => a.title ?? a.name
+const writeLabel = computed(() => {
+  const a = chosen.value
+  const verb = props.verb ?? 'Write'
+  if (!a) return verb
+  const n = verb === 'Write' && props.copies && props.copies > 1 ? ` to ${props.copies} copies` : ''
+  return `${verb} ${label(a)}${n}`
+})
+function write() {
+  if (!chosen.value || chosen.value.id === props.current) return
+  emit('pick', chosen.value)
   open.value = false
 }
 </script>
@@ -95,6 +133,9 @@ function pick(a: GameAsset) {
       </p>
       <label for="ap-q" class="muted small">Name or folder</label>
       <InputText id="ap-q" v-model="q" autofocus autocomplete="off" spellcheck="false" placeholder="Search" @keydown.down="arrow" />
+      <label v-if="guess" class="check small">
+        <Checkbox v-model="narrow" binary /> Only {{ words(guess) }} assets, like the current one
+      </label>
       <p class="muted small" role="status">
         {{ total.toLocaleString() }} {{ total === 1 ? 'asset' : 'assets' }}<template v-if="engine"> · {{ engine }}</template
         ><template v-if="loading"> …</template>
@@ -105,9 +146,11 @@ function pick(a: GameAsset) {
           <button
             type="button"
             class="item"
-            :class="{ on: a.id === current }"
+            :class="{ on: a.id === current, chosen: a.id === chosen?.id }"
             :aria-current="a.id === current ? 'true' : undefined"
-            @click="pick(a)"
+            :aria-pressed="a.id === chosen?.id"
+            @click="chosen = a"
+            @dblclick="write()"
           >
             <span class="what">
               <template v-if="a.title">
@@ -116,13 +159,19 @@ function pick(a: GameAsset) {
               <span v-else class="mono">{{ a.name }}</span>
               <span v-if="a.text" class="muted small desc">{{ a.text }}</span>
             </span>
-            <span class="muted small">{{ a.id === current ? 'current' : folder(a) }}</span>
+            <span class="meta muted small">
+              <span>{{ a.id === current ? 'current' : folder(a) }}</span>
+              <!-- The class and id tell apart assets with the same title (a set and a weapon). -->
+              <span class="mono">{{ a.class || 'not loaded' }}</span>
+              <span class="mono id">{{ a.id }}</span>
+            </span>
           </button>
         </li>
       </ul>
       <p v-if="items.length < total" class="muted small">The first {{ items.length }}; type to narrow it down.</p>
       <div class="buttons">
         <Button type="button" label="Cancel" severity="secondary" text @click="open = false" />
+        <Button type="button" :label="writeLabel" :disabled="!chosen || chosen.id === current" @click="write()" />
       </div>
     </div>
   </Dialog>
@@ -174,12 +223,34 @@ function pick(a: GameAsset) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.meta {
+  display: grid;
+  justify-items: end;
+  text-align: right;
+  flex-shrink: 0;
+  max-width: 45%;
+  overflow-wrap: anywhere;
+}
+.id {
+  opacity: 0.8;
+}
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
 .item.on {
   font-weight: 600;
 }
+.item.chosen {
+  background: var(--p-highlight-background);
+  color: var(--p-highlight-color);
+}
 .buttons {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
+  gap: 0.5rem;
 }
 @media (pointer: coarse) {
   .item {

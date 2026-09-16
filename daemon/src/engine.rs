@@ -202,6 +202,8 @@ struct State {
     vars: Vars,
     /// Edit presets, kept like the variables.
     presets: Vec<presets::Preset>,
+    /// The last preset applied: its outcome so far.
+    preset_run: Option<presets::PresetRun>,
     pointers: Pointers,
     /// Find what writes / accesses: the last one's results.
     #[cfg(feature = "debugger")]
@@ -218,6 +220,7 @@ impl Default for State {
             watch: WatchList::default(),
             vars: Vars::new(),
             presets: Vec::new(),
+            preset_run: None,
             pointers: Pointers::default(),
             #[cfg(feature = "debugger")]
             trace: None,
@@ -271,6 +274,14 @@ impl State {
     /// Refuses while a job runs.
     fn idle(&self) -> Result<()> {
         self.job.map_or(Ok(()), |j| Err(j.busy()))
+    }
+
+    /// Like `idle`, but `own` (the job asking, if any) does not count.
+    fn idle_but(&self, own: Option<Job>) -> Result<()> {
+        match self.job {
+            Some(j) if Some(j) != own => Err(j.busy()),
+            _ => Ok(()),
+        }
     }
 
     /// Search tab `id` (the first when None), unless its scan is running.
@@ -401,7 +412,7 @@ pub struct Status {
     pub saved: Vec<String>,
     pub error: Option<String>,
     pub duration_ms: u64,
-    /// The running job: `scan`, `pointers` or `trace`.
+    /// The running job: `scan`, `pointers`, `trace` or `preset`.
     pub job: Option<&'static str>,
     /// The running pointer job's step: `map` (reading memory), `paths` or `rescan`.
     pub phase: Option<&'static str>,
@@ -567,7 +578,15 @@ impl Engine {
             unity: self
                 .unity_on
                 .load(std::sync::atomic::Ordering::Relaxed)
-                .then(|| Arc::new(unity::UnityCell::new(pid))),
+                .then(|| {
+                    let quantum = self
+                        .asset_engines
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|e| e.feature == Feature::Quantum);
+                    Arc::new(unity::UnityCell::new(pid, quantum))
+                }),
         }));
         Ok((pid, name))
     }

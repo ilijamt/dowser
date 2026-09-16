@@ -1,12 +1,15 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import Button from 'openvue/button'
 import Checkbox from 'openvue/checkbox'
+import InputNumber from 'openvue/inputnumber'
 import Message from 'openvue/message'
-import type { CatchWhen, Reg, TraceItem } from '../api'
+import SelectButton from 'openvue/selectbutton'
+import type { CatchWhen, Reg, TraceItem, TraceKind } from '../api'
 import { can, closeTool, findPointers, viewMemory } from '../actions'
 import { isUserPointer, sentence } from '../format'
 import { ask } from '../composables/ask'
+import { usePending } from '../composables/pending'
 import ErrorNote from './ErrorNote.vue'
 import HelpNote from './HelpNote.vue'
 import { useTraceStore } from '../stores/trace'
@@ -14,6 +17,24 @@ import { useWatchStore } from '../stores/watch'
 
 const tr = useTraceStore()
 const w = useWatchStore()
+const { busy, run } = usePending()
+
+// Watch again: same address and size, as writes or accesses (follows the last watch's kind).
+const KINDS: { label: string; value: TraceKind }[] = [
+  { label: 'Writes', value: 'write' },
+  { label: 'Accesses', value: 'access' },
+]
+const againKind = ref<TraceKind>('write')
+watch(
+  () => tr.view?.kind,
+  (k) => {
+    if (k) againKind.value = k
+  },
+  { immediate: true },
+)
+const watchAgain = () => run('again', () => tr.again(againKind.value))
+
+const fromName = (f: Frame) => f.static ?? f.address
 
 // A variable that keeps this register's value every time the instruction runs, or only
 // when it was called from the caller picked in its call stacks.
@@ -77,10 +98,35 @@ const where = (it: TraceItem) => it.static ?? it.address
         @click="closeTool('trace')"
       />
     </header>
+    <div v-if="!tr.running" class="again">
+      <label for="trace-seconds">Watch for</label>
+      <InputNumber
+        v-model="tr.seconds"
+        input-id="trace-seconds"
+        :min="1"
+        :max="60"
+        suffix=" s"
+        size="small"
+        class="w-secs"
+        @keydown.enter="tr.view && watchAgain()"
+      />
+      <template v-if="tr.view">
+        <SelectButton
+          v-model="againKind"
+          :options="KINDS"
+          option-label="label"
+          option-value="value"
+          :allow-empty="false"
+          size="small"
+          aria-label="What to watch"
+        />
+        <Button label="Watch again" size="small" :disabled="busy('again')" @click="watchAgain" />
+      </template>
+    </div>
     <ErrorNote at="trace" />
 
-    <HelpNote v-if="!tr.view" lead="Start it from an address list entry's menu or a byte in the memory viewer.">
-      dowser watches the address with a hardware breakpoint for a few seconds and lists the instructions that touched
+    <HelpNote v-if="!tr.view" keep lead="Start it from an address list entry's menu or a byte in the memory viewer.">
+      dowser watches the address with a hardware breakpoint for the seconds set above (1 to 60) and lists the instructions that touched
       it. The game keeps running; do whatever changes the value meanwhile.
     </HelpNote>
     <template v-else>
@@ -172,10 +218,11 @@ const where = (it: TraceItem) => it.static ?? it.address
                     <ol v-for="(s, i) in it.stacks" :key="i" class="stack mono">
                       <li class="muted">{{ s.count.toLocaleString() }} {{ s.count === 1 ? 'hit' : 'hits' }}</li>
                       <li v-for="f in s.frames" :key="f.address">
-                        {{ f.static ?? f.address }}
+                        {{ fromName(f) }}
                         <Button
                           v-if="can.catch && it.instruction && !tr.running"
                           :label="onlyFrom[it.address]?.address === f.address ? 'Only from here: on' : 'Only from here'"
+                          :aria-label="`Only from here: ${fromName(f)}`"
                           size="small"
                           text
                           :aria-pressed="onlyFrom[it.address]?.address === f.address"
@@ -203,6 +250,15 @@ const where = (it: TraceItem) => it.static ?? it.address
 }
 .push {
   flex: 1;
+}
+.again {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.w-secs :deep(input) {
+  width: 4.5rem;
 }
 .check {
   display: inline-flex;

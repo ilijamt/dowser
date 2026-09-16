@@ -1,5 +1,6 @@
 //! Watch-list locations: an absolute address, `module+offset`, `$variable+offset` or a
-//! named path into an IL2CPP game (`Class::field.field[0]`), followed by pointer offsets.
+//! named path into an IL2CPP game (`Class::field.field[0]`, `@asset.field`,
+//! `@0x7f12.field`), followed by pointer offsets.
 
 use std::collections::BTreeMap;
 
@@ -29,6 +30,10 @@ pub enum Root {
     Static { class: String, field: String },
     /// `$name`: a variable whose location is a named path.
     Var(String),
+    /// `@0x7f12...`: the object at that address.
+    Object(u64),
+    /// `@id` or `@name`: an asset of the game's asset engine (`engines`), its object.
+    Asset(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -89,8 +94,24 @@ impl NamePath {
         Ok(steps)
     }
 
-    /// `Class::field.steps` or `$var.steps`.
+    /// `Class::field.steps`, `$var.steps`, `@asset.steps` or `@0x...steps`.
     fn parse(b: &str) -> Result<Option<Self>, String> {
+        if let Some(v) = b.strip_prefix('@') {
+            let at = v.find(['.', '[']).unwrap_or(v.len());
+            let key = v[..at].trim();
+            if key.is_empty() {
+                return Err("@ needs an asset id or name, or an object's address (@0x...)".into());
+            }
+            let root = if has_0x(key) {
+                Root::Object(parse_hex(key).map_err(|_| format!("{key:?} is not a hex address"))?)
+            } else {
+                Root::Asset(key.into())
+            };
+            return Ok(Some(Self {
+                root,
+                steps: Self::parse_steps(&v[at..])?,
+            }));
+        }
         if let Some(v) = b.strip_prefix('$') {
             let Some(at) = v.find(['.', '[']) else {
                 return Ok(None);
@@ -146,6 +167,8 @@ impl NamePath {
         let root = match &self.root {
             Root::Static { class, field } => format!("{class}::{field}"),
             Root::Var(v) => format!("${v}"),
+            Root::Object(a) => format!("@{}", fmt_addr(*a)),
+            Root::Asset(k) => format!("@{k}"),
         };
         root + &Self::steps_string(&self.steps)
     }
@@ -351,6 +374,37 @@ mod tests {
         assert!(Location::parse("+0x10", &[]).is_err());
         assert!(Location::parse("0xzz", &[]).is_err());
         assert!(Location::parse("Game.dll", &s(&["1.5"])).is_err());
+    }
+
+    #[test]
+    fn asset_and_object_roots() {
+        for (text, root) in [
+            ("@0x7F00.hp", Root::Object(0x7f00)),
+            ("@-42.extra[2]", Root::Asset("-42".into())),
+            ("@Sword.stats.power", Root::Asset("Sword".into())),
+            ("@Sword", Root::Asset("Sword".into())),
+        ] {
+            let l = Location::parse(text, &[]).unwrap();
+            let Base::Named(p) = &l.base else {
+                panic!("{text} is not a named path")
+            };
+            assert_eq!(p.root, root, "{text}");
+            assert_eq!(Location::parse(&l.base_string(), &[]).unwrap(), l, "{text}");
+        }
+        assert_eq!(
+            Location::parse("@0x7F00.hp", &[]).unwrap().base_string(),
+            "@0x7f00.hp"
+        );
+        assert!(Location::parse("@", &[]).is_err());
+        assert!(Location::parse("@.x", &[]).is_err());
+        assert!(Location::parse("@0xzz", &[]).is_err());
+        // A variable holding an @ path continues it.
+        let mut vars = Vars::new();
+        vars.insert("s".into(), Location::parse("@Sword.stats", &[]).unwrap());
+        let Base::Named(p) = Location::parse("$s.power", &[]).unwrap().base else {
+            panic!()
+        };
+        assert_eq!(p.joined(&vars).unwrap().to_text(), "@Sword.stats.power");
     }
 
     #[test]

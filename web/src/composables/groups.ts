@@ -81,7 +81,8 @@ export function useGroupedDrag<T extends Grouped>(items: () => T[], arrange: (ne
 
   function arm(e: MouseEvent) {
     const t = e.target as HTMLElement
-    ;(e.currentTarget as HTMLElement).draggable = !t.closest('input, textarea, select, button, a, [role="switch"]')
+    // `data-drag`: text that edits on click (a description), which a drag may still start from.
+    ;(e.currentTarget as HTMLElement).draggable = !t.closest('input, textarea, select, button:not([data-drag]), a, [role="switch"]')
   }
 
   function start(e: DragEvent, d: Drag) {

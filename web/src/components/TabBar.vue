@@ -111,6 +111,7 @@ async function rename() {
       </Tabs>
       <Button
         label="New tab"
+        data-new-tab
         :aria-label="`New tab for a ${kind}`"
         size="small"
         text

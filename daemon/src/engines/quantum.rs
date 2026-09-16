@@ -6,7 +6,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{Asset, Assets, Game, Reference, dotnet_string};
+use super::{Asset, Assets, Fixed, Game, Reference, dotnet_string};
+
+mod collections;
+pub mod components;
 use crate::il2cpp::read_ptr;
 
 /// Classes holding `_byGuid: Dictionary<AssetGuid, AssetResource>`.
@@ -59,10 +62,10 @@ pub fn detect(g: &Game) -> Result<Arc<dyn Assets>, String> {
         .field_of(mem, first, "Path")
         .ok_or("AssetResource.Path")?
         .offset as u64;
-    let asset_at = il
+    let asset = il
         .field_of(mem, first, "Asset")
-        .ok_or("AssetResource.Asset")?
-        .offset as u64;
+        .ok_or("AssetResource.Asset")?;
+    let (asset_at, asset_ty) = (asset.offset as u64, asset.ty);
     let mut chains: HashMap<u64, Vec<String>> = HashMap::new();
     let mut assets = Vec::new();
     for e in entries.iter().take(MAX_ASSETS) {
@@ -109,6 +112,8 @@ pub fn detect(g: &Game) -> Result<Arc<dyn Assets>, String> {
             kinds,
             title: None,
             text: None,
+            // The resource stays; its `Asset` is set again when the game reloads it.
+            slot: Some((res + asset_at, asset_ty)),
         });
     }
     Ok(Arc::new(Quantum::new(assets)))
@@ -131,6 +136,19 @@ impl Assets for Quantum {
         "Photon Quantum"
     }
 
+    // Photon.Deterministic.FP: a long with 16 fraction bits (FP._1 is 65536).
+    fn fixed(&self, type_name: &str) -> Option<Fixed> {
+        (type_name == "FP").then_some(Fixed {
+            steps: ".RawValue",
+            bits: 16,
+        })
+    }
+
+    // QBoolean: an int `Value`, kept deterministic across platforms.
+    fn boolean(&self, type_name: &str) -> Option<&'static str> {
+        (type_name == "QBoolean").then_some(".Value")
+    }
+
     fn reference(&self, type_name: &str) -> Option<Reference> {
         if type_name == "AssetGuid" {
             return Some(Reference {
@@ -139,9 +157,12 @@ impl Assets for Quantum {
             });
         }
         let kind = type_name.strip_prefix("AssetRef")?;
-        (!kind.is_empty() && !kind.contains('<')).then(|| Reference {
-            kind: kind.to_string(),
-            steps: ".Id.Value",
+        // `AssetRefWeaponData`, not Unity's `AssetReferenceGameObject` (Addressables).
+        (kind.starts_with(|c: char| c.is_ascii_uppercase()) && !kind.contains('<')).then(|| {
+            Reference {
+                kind: kind.to_string(),
+                steps: ".Id.Value",
+            }
         })
     }
 
@@ -170,6 +191,7 @@ mod tests {
             kinds: kinds.iter().map(|k| k.to_string()).collect(),
             title: None,
             text: None,
+            slot: Some(((0x1000 + id) as u64, 0)),
         }
     }
 
@@ -193,9 +215,27 @@ mod tests {
             })
         );
         assert_eq!(q.reference("AssetRef<X>"), None);
+        assert_eq!(q.reference("AssetReferenceGameObject"), None);
         assert_eq!(q.reference("int"), None);
         let names = |k: &str| q.list(k).iter().map(|a| a.name.clone()).collect::<Vec<_>>();
         assert_eq!(names("WeaponData"), ["Sword"]);
         assert_eq!(names(""), ["Midas", "Sword", "Unloaded"]);
+    }
+
+    #[test]
+    fn finds_assets_by_id_or_unique_name() {
+        use crate::engines::find;
+        let q = Quantum::new(vec![
+            asset(7, "Sword", &[]),
+            asset(-3, "Midas", &[]),
+            asset(4, "Twin", &[]),
+            asset(5, "twin", &[]),
+        ]);
+        assert_eq!(find(&q, "-3"), Ok(-3));
+        assert_eq!(find(&q, "SWORD"), Ok(7));
+        assert_eq!(q.slot(7), Some((0x1007, 0)));
+        assert!(find(&q, "Twin").unwrap_err().contains("2 assets"));
+        assert!(find(&q, "Nope").is_err());
+        assert!(find(&q, "8").is_err());
     }
 }

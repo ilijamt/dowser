@@ -15,7 +15,9 @@ use crate::modules::Modules;
 use crate::scan::{self, Ctx, Progress};
 
 mod browse;
+mod instances;
 pub use browse::{BrowseEdit, ListAction, ListEdit};
+pub use instances::MAX_INSTANCES;
 
 /// Found once per attach: detection reads `GameAssembly.dll`'s data and every class name.
 pub struct Unity {
@@ -30,7 +32,7 @@ pub struct Unity {
 }
 
 impl Unity {
-    fn new(pid: i32, il: Il2cpp, mem: &dyn Memory) -> Self {
+    fn new(pid: i32, il: Il2cpp, mem: &dyn Memory, quantum: bool) -> Self {
         let names: Vec<ClassName> = (0..il.count)
             .map(|i| {
                 il.name(mem, i).unwrap_or(ClassName {
@@ -47,6 +49,9 @@ impl Unity {
                 .entry(n.name.clone())
                 .and_modify(|e| *e = None)
                 .or_insert(Some(i));
+        }
+        if quantum && let Some(c) = crate::engines::quantum::components::detect(&names) {
+            il.set_ext(Arc::new(c));
         }
         Self {
             pid,
@@ -81,6 +86,8 @@ enum CellState {
 /// named location.
 pub struct UnityCell {
     pid: i32,
+    /// Photon Quantum's component steps in named paths (feature `quantum`).
+    quantum: bool,
     state: Mutex<CellState>,
 }
 
@@ -91,9 +98,10 @@ impl std::fmt::Debug for UnityCell {
 }
 
 impl UnityCell {
-    pub(super) fn new(pid: i32) -> Self {
+    pub(super) fn new(pid: i32, quantum: bool) -> Self {
         Self {
             pid,
+            quantum,
             state: Mutex::new(CellState::Empty),
         }
     }
@@ -113,7 +121,7 @@ impl UnityCell {
                 .regions()
                 .map_err(|e| format!("reading the memory map: {e}"))?;
             let il = Il2cpp::detect(mem, &regions, ga)?;
-            Ok::<_, String>(Arc::new(Unity::new(self.pid, il, mem)))
+            Ok::<_, String>(Arc::new(Unity::new(self.pid, il, mem, self.quantum)))
         })();
         *st = match &found {
             Ok(u) => CellState::Found(u.clone()),
@@ -126,8 +134,39 @@ impl UnityCell {
 impl Names for UnityCell {
     fn resolve(&self, mem: &dyn Memory, modules: &Modules, path: &NamePath) -> Option<u64> {
         let u = self.get(mem, modules).ok()?;
-        u.il.walk(mem, path, |c| u.class_index(c)).map(|s| s.addr)
+        u.il.walk_with(mem, path, |c| u.class_index(c), &|key| u.asset_slot(key))
+            .map(|s| s.addr)
     }
+}
+
+impl Unity {
+    /// The asset engine, once detected; never waits for a detection in progress.
+    fn detected_assets(&self) -> Option<Arc<dyn crate::engines::Assets>> {
+        self.assets
+            .try_lock()
+            .ok()?
+            .as_ref()?
+            .as_ref()
+            .ok()
+            .cloned()
+    }
+
+    /// Where a path `@key` starts: the slot holding the asset's object.
+    fn asset_slot(&self, key: &str) -> Option<crate::il2cpp::Slot> {
+        let a = self.detected_assets()?;
+        let (addr, ty) = a.slot(crate::engines::find(&*a, key).ok()?)?;
+        Some(crate::il2cpp::Slot {
+            addr,
+            ty,
+            ..Default::default()
+        })
+    }
+}
+
+/// Whether a location starts at an engine asset (`@name`), also through a variable.
+pub(super) fn uses_asset(loc: &Location, vars: &crate::location::Vars) -> bool {
+    matches!(&loc.base, crate::location::Base::Named(p)
+        if p.joined(vars).is_some_and(|p| matches!(p.root, crate::location::Root::Asset(_))))
 }
 
 #[derive(Serialize)]
@@ -348,6 +387,10 @@ pub struct DictEntry {
     /// Each part as a number.
     pub key: Vec<String>,
     pub text: String,
+    /// The asset a key that is an asset id names (its title, else its name), from the
+    /// asset engine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
     /// One number, when the value is one.
     pub value: Option<String>,
     pub value_text: String,
@@ -366,7 +409,22 @@ pub struct DictView {
     pub free: i32,
     pub key: ShapeView,
     pub value: ShapeView,
+    /// The entries that match the filter.
+    pub total: usize,
+    /// One page of them (all without a limit), each with its index among all entries.
     pub entries: Vec<DictEntry>,
+    /// The names of the key's enum (its first part with names) that no entry has, the
+    /// other parts 0, that match the filter.
+    pub missing: Vec<Choice>,
+}
+
+/// Which entries `GET /api/unity/dict` lists.
+#[derive(Default)]
+pub struct DictPage {
+    pub offset: usize,
+    pub limit: Option<usize>,
+    /// Kept when the key, its asset's name or the value contains it, case ignored.
+    pub q: String,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -383,6 +441,7 @@ pub struct DictEdit {
     pub action: DictAction,
     pub key: Vec<String>,
     #[serde(default)]
+    /// A struct value's parts separated by commas, missing parts 0.
     pub value: Option<String>,
     /// Also every other copy of the dictionary in memory.
     #[serde(default)]
@@ -422,18 +481,68 @@ impl Engine {
     fn dict_at(&self, at: &str) -> Result<(Arc<dyn Memory>, Arc<Unity>, Dict)> {
         let (_, u, _) = self.unity()?;
         let loc = Location::parse(at, &[]).map_err(Error::BadRequest)?;
-        let (mem, slot, _) = self.lock().resolve_expr(&loc)?;
-        let obj = crate::il2cpp::read_ptr(&*mem, slot)
+        let (mem, slot, obj) = if matches!(loc.base, crate::location::Base::Named(_)) {
+            // A path may start at the dictionary itself (`@0x...`).
+            self.path_target(at)?
+        } else {
+            let (mem, slot, _) = self.lock().resolve_expr(&loc)?;
+            let obj = crate::il2cpp::read_ptr(&*mem, slot);
+            (mem, slot, obj)
+        };
+        let obj = obj
             .filter(|&p| p != 0)
             .ok_or_else(|| Error::BadRequest(format!("no object at {}", fmt_addr(slot))))?;
         let d = u.il.dict(&*mem, obj).map_err(Error::BadRequest)?;
         Ok((mem, u, d))
     }
 
-    pub fn unity_dict(&self, at: &str) -> Result<DictView> {
-        let (mem, _, d) = self.dict_at(at)?;
+    pub fn unity_dict(&self, at: &str, page: &DictPage) -> Result<DictView> {
+        let (mem, u, d) = self.dict_at(at)?;
         let entries = d.entries(&*mem).map_err(Error::BadRequest)?;
         let one = d.value.parts.len() == 1;
+        // A key of one number whose type the asset engine takes for an asset id.
+        let assets = (d.key.parts.len() == 1)
+            .then(|| self.assets(&*mem, &u).ok())
+            .flatten()
+            .filter(|a| a.reference(&d.key.name).is_some());
+        let asset = |key: &[u8]| {
+            let a = assets.as_ref()?;
+            let id: i64 = d.key.numbers(key).first()?.parse().ok()?;
+            a.get(id)
+                .map(|x| x.title.clone().unwrap_or_else(|| x.name.clone()))
+        };
+        let q = page.q.trim().to_lowercase();
+        let has = |s: &str| s.to_lowercase().contains(&q);
+        // Asset names are looked up for the filter only when there is one, else per page.
+        let matching: Vec<usize> = (0..entries.len())
+            .filter(|&i| {
+                let e = &entries[i];
+                q.is_empty()
+                    || has(&d.key.text(&e.key))
+                    || has(&d.value.text(&e.value))
+                    || asset(&e.key).is_some_and(|a| has(&a))
+            })
+            .collect();
+        let limit = page.limit.unwrap_or(usize::MAX);
+        let named = d.key.parts.iter().position(|p| !p.choices.is_empty());
+        let missing = named.map_or_else(Vec::new, |i| {
+            let have: std::collections::HashSet<String> = entries
+                .iter()
+                .map(|e| d.key.numbers(&e.key))
+                .filter(|k| k.iter().enumerate().all(|(j, x)| j == i || x == "0"))
+                .map(|mut k| k.swap_remove(i))
+                .collect();
+            d.key.parts[i]
+                .choices
+                .iter()
+                .map(|(n, v)| (n, v.to_string()))
+                .filter(|(n, v)| !have.contains(v) && (q.is_empty() || has(n) || has(v)))
+                .map(|(n, v)| Choice {
+                    name: n.clone(),
+                    value: v,
+                })
+                .collect()
+        });
         Ok(DictView {
             address: fmt_addr(d.address),
             name: d.name.clone(),
@@ -442,21 +551,28 @@ impl Engine {
             free: d.free_count,
             key: shape_view(&d.key),
             value: shape_view(&d.value),
-            entries: entries
+            total: matching.len(),
+            entries: matching
                 .iter()
-                .enumerate()
-                .map(|(i, e)| DictEntry {
-                    index: i,
-                    key: d.key.numbers(&e.key),
-                    text: d.key.text(&e.key),
-                    value: one.then(|| d.value.numbers(&e.value).remove(0)),
-                    value_text: d.value.text(&e.value),
-                    offsets: vec![
-                        format!("0x{:x}", d.entries_field),
-                        format!("0x{:x}", d.value_at(i) - d.array),
-                    ],
+                .skip(page.offset)
+                .take(limit)
+                .map(|&i| {
+                    let e = &entries[i];
+                    DictEntry {
+                        index: i,
+                        key: d.key.numbers(&e.key),
+                        text: d.key.text(&e.key),
+                        asset: asset(&e.key),
+                        value: one.then(|| d.value.numbers(&e.value).remove(0)),
+                        value_text: d.value.text(&e.value),
+                        offsets: vec![
+                            format!("0x{:x}", d.entries_field),
+                            format!("0x{:x}", d.value_at(i) - d.array),
+                        ],
+                    }
                 })
                 .collect(),
+            missing,
         })
     }
 

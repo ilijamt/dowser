@@ -79,7 +79,10 @@ export const useDaemonStore = defineStore('daemon', () => {
     return poll.start()
   }
 
-  const reload = session.withReload(() => poll.start())
+  /** Refreshes status now and restarts polling, so a job just started is polled at the
+   * job rate at once rather than after the rest of the idle interval. */
+  const pollNow = () => poll.start()
+  const reload = session.withReload(pollNow)
   /** Runs an action, then refreshes status at once; a failure is shown at `at`. */
   function act(fn: () => Promise<unknown>, at: ErrorPlace = '') {
     session.error = ''
@@ -100,6 +103,6 @@ export const useDaemonStore = defineStore('daemon', () => {
 
   return {
     status, tab, proc, job, running, scanning, progress, features,
-    has, onStatus, refresh, start, stop, act, attach, detach, setPaused, kill, stopJob,
+    has, onStatus, refresh, pollNow, start, stop, act, attach, detach, setPaused, kill, stopJob,
   }
 })
