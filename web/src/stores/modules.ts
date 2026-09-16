@@ -4,6 +4,13 @@ import { api, type Module } from '../api'
 import { toHex } from '../format'
 import { useDaemonStore } from './daemon'
 
+export interface Engine {
+  name: string
+  runtime?: string
+  /** dowser has tools for it (the Unity group). */
+  tools: boolean
+}
+
 // The attached process's mapped modules, fetched once per process (refresh picks up a DLL loaded later).
 export const useModulesStore = defineStore('modules', () => {
   const daemon = useDaemonStore()
@@ -52,6 +59,22 @@ export const useModulesStore = defineStore('modules', () => {
     { immediate: true },
   )
 
+  /** The game's engine, told by the libraries it maps; `tools` when dowser has tools for it
+   * (IL2CPP under Wine: `GameAssembly.dll`). Null when nothing is recognised. */
+  const engine = computed<Engine | null>(() => {
+    const names = new Set(list.value.map((m) => m.name.toLowerCase()))
+    const has = (...n: string[]) => n.some((x) => names.has(x))
+    if (has('gameassembly.dll')) return { name: 'Unity', runtime: 'IL2CPP', tools: true }
+    if (has('gameassembly.so')) return { name: 'Unity', runtime: 'IL2CPP', tools: false }
+    if (has('unityplayer.dll', 'unityplayer.so')) {
+      const mono = has('mono-2.0-bdwgc.dll', 'mono.dll', 'libmonobdwgc-2.0.so', 'libmono.so')
+      return { name: 'Unity', runtime: mono ? 'Mono' : undefined, tools: false }
+    }
+    // Unreal names its executable <Project>-Win64-Shipping.exe (or -Linux-Shipping).
+    if ([...names].some((n) => /-(win64|linux)-shipping(\.exe)?$/.test(n))) return { name: 'Unreal Engine', tools: false }
+    return null
+  })
+
   /** `module+offset` for an address inside a mapped module, else null. */
   function staticName(a: bigint): string | null {
     for (const m of list.value) {
@@ -64,5 +87,5 @@ export const useModulesStore = defineStore('modules', () => {
   /** Where the address list should point: module+offset survives a restart. */
   const baseOf = (a: bigint) => staticName(a) ?? toHex(a)
 
-  return { list, peModules, refresh, ensure, staticName, baseOf }
+  return { list, peModules, engine, refresh, ensure, staticName, baseOf }
 })

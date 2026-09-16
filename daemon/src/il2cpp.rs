@@ -1,0 +1,1558 @@
+//! Unity IL2CPP games: their classes, read from the runtime's own structures (see
+//! `docs/dev/unity-il2cpp.md`). IL2CPP maps `global-metadata.dat` into the process and keeps one
+//! `Il2CppClass*` per type definition in a table it fills as classes are first used;
+//! class, field and method names are `char*` into the mapped metadata.
+//!
+//! Layouts are per metadata version and 64-bit only; each was measured on a real game.
+
+use crate::maps::Region;
+use crate::memory::Memory;
+use crate::modules::Module;
+
+mod dict;
+mod owners;
+mod path;
+pub use dict::{Change, Dict, Entry, Part, Shape};
+pub use owners::{Owner, StaticRange};
+pub use path::{FieldRef, Held, ListParts, Slot};
+
+pub const MAGIC: u32 = 0xFAB1_1BAF;
+
+/// The runtime layout of one metadata version (64-bit).
+#[derive(Debug)]
+struct Layout {
+    version: u32,
+    /// Header section indexes; v38+ headers are (offset, size, count) triples after the
+    /// magic and version.
+    strings_section: usize,
+    typedefs_section: usize,
+    /// Field default values (field, type, data index) and the data they point into.
+    defaults_section: usize,
+    default_data_section: usize,
+    /// A type definition's first field definition (u32).
+    typedef_field_start: u64,
+    // Il2CppClass
+    name: u64,
+    namespace: u64,
+    parent: u64,
+    /// The class's own `Il2CppType`, inline.
+    byval_arg: u64,
+    /// An array class's element class.
+    element_class: u64,
+    /// An array class's element size (u32).
+    element_size: u64,
+    /// An object's size (u32), and the size of the static storage (u32).
+    instance_size: u64,
+    static_size: u64,
+    /// The class's pointer to itself (`klass`), used to recognise a class.
+    this: u64,
+    fields: u64,
+    methods: u64,
+    static_fields: u64,
+    method_count: u64,
+    field_count: u64,
+    class_len: usize,
+    // MethodInfo
+    m_klass: u64,
+    m_name: u64,
+    m_return: u64,
+    m_flags: u64,
+    m_argc: u64,
+    method_len: usize,
+}
+
+/// Unity 6 (6000.x).
+const V39: Layout = Layout {
+    version: 39,
+    strings_section: 2,
+    typedefs_section: 19,
+    defaults_section: 7,
+    default_data_section: 8,
+    typedef_field_start: 26,
+    name: 0x10,
+    namespace: 0x18,
+    parent: 0x58,
+    byval_arg: 0x20,
+    element_class: 0x40,
+    element_size: 0x104,
+    instance_size: 0xf8,
+    static_size: 0x10c,
+    this: 0x78,
+    fields: 0x80,
+    methods: 0x98,
+    static_fields: 0xb8,
+    method_count: 0x120,
+    field_count: 0x124,
+    class_len: 0x128,
+    m_klass: 0x20,
+    m_name: 0x18,
+    m_return: 0x28,
+    m_flags: 0x4c,
+    m_argc: 0x52,
+    method_len: 0x58,
+};
+
+const LAYOUTS: [&Layout; 1] = [&V39];
+
+/// `FieldInfo`: name, type, parent, offset (i32), token. Unchanged for years.
+const FIELD_LEN: usize = 32;
+const FIELD_ATTRIBUTE_STATIC: u16 = 0x10;
+const FIELD_ATTRIBUTE_LITERAL: u16 = 0x40;
+const METHOD_ATTRIBUTE_STATIC: u16 = 0x10;
+/// A thread-static field's offset.
+const THREAD_STATIC: i32 = -1;
+/// More than any real class has; a bad count must not read megabytes.
+const MAX_MEMBERS: usize = 8192;
+
+fn u16_at(b: &[u8], o: u64) -> u16 {
+    u16::from_le_bytes(b[o as usize..o as usize + 2].try_into().unwrap())
+}
+fn u32_at(b: &[u8], o: u64) -> u32 {
+    u32::from_le_bytes(b[o as usize..o as usize + 4].try_into().unwrap())
+}
+fn u64_at(b: &[u8], o: u64) -> u64 {
+    u64::from_le_bytes(b[o as usize..o as usize + 8].try_into().unwrap())
+}
+
+fn read(mem: &dyn Memory, at: u64, len: usize) -> Option<Vec<u8>> {
+    let mut b = vec![0u8; len];
+    (mem.read_at(at, &mut b) == len).then_some(b)
+}
+
+fn read_u64(mem: &dyn Memory, at: u64) -> Option<u64> {
+    read(mem, at, 8).map(|b| u64_at(&b, 0))
+}
+
+/// A 64-bit pointer (IL2CPP support is 64-bit only).
+pub fn read_ptr(mem: &dyn Memory, at: u64) -> Option<u64> {
+    read_u64(mem, at)
+}
+
+/// What dowser knows about an IL2CPP process.
+#[derive(Clone, Debug)]
+pub struct Il2cpp {
+    pub version: u32,
+    layout: &'static Layout,
+    /// The mapped metadata file.
+    meta: (u64, u64),
+    strings: u64,
+    typedefs: u64,
+    typedef_len: u64,
+    /// Type definitions, and so table entries.
+    pub count: usize,
+    /// `Il2CppClass*[count]`, null for a class not used yet.
+    pub table: u64,
+    cache: std::sync::Arc<Cache>,
+}
+
+/// Lookups that hold for the process's life: classes do not change once set up.
+#[derive(Debug, Default)]
+struct Cache {
+    fields: std::sync::Mutex<std::collections::HashMap<(u64, String), FieldRef>>,
+    /// Dictionary layouts by class (the per-object fields are read each time).
+    dicts: std::sync::Mutex<std::collections::HashMap<u64, Dict>>,
+}
+
+/// One class's name, from its type definition (also for a class not loaded yet).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClassName {
+    pub namespace: String,
+    pub name: String,
+}
+
+impl ClassName {
+    pub fn full(&self) -> String {
+        if self.namespace.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}.{}", self.namespace, self.name)
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Field {
+    pub name: String,
+    pub type_name: String,
+    /// dowser's value type for the field, when it maps onto one (`uint64` for references).
+    pub value_type: Option<&'static str>,
+    /// Its `Il2CppType`.
+    pub ty: u64,
+    pub offset: i32,
+    pub is_static: bool,
+    /// A `const`: no storage.
+    pub literal: bool,
+    /// A static field's address, once the class has its static storage.
+    pub address: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Method {
+    pub name: String,
+    /// The compiled code; 0 for an abstract or not yet compiled generic method.
+    pub address: u64,
+    pub is_static: bool,
+    pub returns: String,
+    pub params: u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct Class {
+    /// In the class table; None for a class made from a generic (`List<int>`).
+    pub index: Option<usize>,
+    pub address: u64,
+    pub name: ClassName,
+    pub parent: Option<(usize, String)>,
+    pub static_fields: u64,
+    pub fields: Vec<Field>,
+    pub methods: Vec<Method>,
+}
+
+/// `ELEMENT_TYPE_*`: a primitive's C# name and dowser type.
+fn primitive(kind: u8) -> Option<(&'static str, Option<&'static str>)> {
+    Some(match kind {
+        0x01 => ("void", None),
+        0x02 => ("bool", Some("uint8")),
+        0x03 => ("char", Some("uint16")),
+        0x04 => ("sbyte", Some("int8")),
+        0x05 => ("byte", Some("uint8")),
+        0x06 => ("short", Some("int16")),
+        0x07 => ("ushort", Some("uint16")),
+        0x08 => ("int", Some("int32")),
+        0x09 => ("uint", Some("uint32")),
+        0x0a => ("long", Some("int64")),
+        0x0b => ("ulong", Some("uint64")),
+        0x0c => ("float", Some("float32")),
+        0x0d => ("double", Some("float64")),
+        0x0e => ("string", Some("uint64")),
+        0x16 => ("TypedReference", None),
+        0x18 => ("IntPtr", Some("uint64")),
+        0x19 => ("UIntPtr", Some("uint64")),
+        0x1c => ("object", Some("uint64")),
+        _ => return None,
+    })
+}
+
+/// The metadata file's mapping, if the process has one.
+fn metadata_region(regions: &[Region]) -> Option<(u64, u64)> {
+    let r = regions.iter().find(|r| {
+        r.offset == 0
+            && r.path
+                .rsplit('/')
+                .next()
+                .is_some_and(|n| n.eq_ignore_ascii_case("global-metadata.dat"))
+    })?;
+    // The whole file is one read-only mapping, possibly split; take every piece of it.
+    let end = regions
+        .iter()
+        .filter(|x| x.path == r.path)
+        .map(|x| x.end)
+        .max()?;
+    Some((r.start, end))
+}
+
+/// The writable sections of a PE image, from its header.
+fn writable_sections(mem: &dyn Memory, image: u64) -> Vec<(u64, u64)> {
+    let Some(h) = read(mem, image, 4096) else {
+        return Vec::new();
+    };
+    let pe = u32_at(&h, 0x3c) as u64;
+    if pe + 24 > 4096 || &h[pe as usize..pe as usize + 4] != b"PE\0\0" {
+        return Vec::new();
+    }
+    let count = u16_at(&h, pe + 6) as u64;
+    let opt = u16_at(&h, pe + 20) as u64;
+    let first = pe + 24 + opt;
+    (0..count)
+        .map(|i| first + 40 * i)
+        .take_while(|&s| s + 40 <= 4096)
+        .filter(|&s| u32_at(&h, s + 36) & 0x8000_0000 != 0)
+        .map(|s| {
+            let size = u32_at(&h, s + 8) as u64;
+            let rva = u32_at(&h, s + 12) as u64;
+            (image + rva, image + rva + size)
+        })
+        .collect()
+}
+
+impl Il2cpp {
+    /// Recognises an IL2CPP process: its metadata mapping, a supported version, and the
+    /// class table, found through a pointer in `GameAssembly.dll`'s data.
+    pub fn detect(
+        mem: &dyn Memory,
+        regions: &[Region],
+        game_assembly: &Module,
+    ) -> Result<Self, String> {
+        let meta = metadata_region(regions).ok_or(
+            "no global-metadata.dat is mapped (not loaded yet, or the game moved or encrypted it)",
+        )?;
+        let head = read(mem, meta.0, 8).ok_or("the metadata could not be read")?;
+        if u32_at(&head, 0) != MAGIC {
+            return Err(
+                "global-metadata.dat does not start with IL2CPP's magic; it may be encrypted"
+                    .into(),
+            );
+        }
+        let version = u32_at(&head, 4);
+        let layout = LAYOUTS
+            .iter()
+            .find(|l| l.version == version)
+            .ok_or(format!(
+                "IL2CPP metadata version {version} is not supported yet"
+            ))?;
+        let section = |i: usize| -> Option<(u64, u64, u64)> {
+            let b = read(mem, meta.0 + 8 + 12 * i as u64, 12)?;
+            Some((
+                u32_at(&b, 0) as u64,
+                u32_at(&b, 4) as u64,
+                u32_at(&b, 8) as u64,
+            ))
+        };
+        let (strings, _, _) =
+            section(layout.strings_section).ok_or("the metadata header could not be read")?;
+        let (typedefs, size, count) =
+            section(layout.typedefs_section).ok_or("the metadata header could not be read")?;
+        if count == 0 || size % count != 0 {
+            return Err("the metadata's type definitions do not add up".into());
+        }
+        let mut me = Self {
+            version,
+            layout,
+            meta,
+            strings: meta.0 + strings,
+            typedefs: meta.0 + typedefs,
+            typedef_len: size / count,
+            count: count as usize,
+            table: 0,
+            cache: Default::default(),
+        };
+        me.table = me
+            .find_table(mem, game_assembly)
+            .ok_or("the class table was not found in GameAssembly.dll's data")?;
+        Ok(me)
+    }
+
+    fn in_meta(&self, p: u64) -> bool {
+        (self.meta.0..self.meta.1).contains(&p)
+    }
+
+    /// Whether `k` points at an `Il2CppClass`: its names point into the metadata and its
+    /// `klass` field points back at it.
+    fn is_class(&self, mem: &dyn Memory, k: u64) -> bool {
+        self.is_class_in(mem, k, 1)
+    }
+
+    /// An array class's name (`Foo[]`) is made at run time, outside the metadata; its
+    /// element class is checked instead (`depth` bounds arrays of arrays).
+    fn is_class_in(&self, mem: &dyn Memory, k: u64, depth: u8) -> bool {
+        let l = self.layout;
+        k != 0
+            && k.is_multiple_of(8)
+            && read(mem, k, l.this.max(l.element_class) as usize + 8).is_some_and(|b| {
+                if u64_at(&b, l.this) != k {
+                    return false;
+                }
+                if self.in_meta(u64_at(&b, l.name)) {
+                    return self.in_meta(u64_at(&b, l.namespace));
+                }
+                let ek = u64_at(&b, l.element_class);
+                depth > 0
+                    && ek != k
+                    && self.is_class_in(mem, ek, depth - 1)
+                    && self.cstr(mem, u64_at(&b, l.name)).ends_with("[]")
+            })
+    }
+
+    /// A pointer in the image's writable sections to an array of `count` entries whose
+    /// non-null ones are classes.
+    fn find_table(&self, mem: &dyn Memory, ga: &Module) -> Option<u64> {
+        const PROBE: usize = 64;
+        let mut tried = std::collections::HashSet::new();
+        for (start, end) in writable_sections(mem, ga.start) {
+            let mut a = start;
+            while a < end {
+                let len = ((end - a) as usize).min(1 << 20);
+                let mut buf = vec![0u8; len];
+                let n = mem.read_at(a, &mut buf) / 8 * 8;
+                for w in buf[..n].as_chunks::<8>().0 {
+                    let v = u64::from_le_bytes(*w);
+                    if v == 0 || v % 8 != 0 || (ga.start..ga.end).contains(&v) || self.in_meta(v) {
+                        continue;
+                    }
+                    if !tried.insert(v) {
+                        continue;
+                    }
+                    let Some(head) = read(mem, v, PROBE * 8) else {
+                        continue;
+                    };
+                    let entries: Vec<u64> = head
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|w| u64::from_le_bytes(*w))
+                        .collect();
+                    let set: Vec<u64> = entries.iter().copied().filter(|&e| e != 0).collect();
+                    // A class is recognised by two names in the metadata and a pointer
+                    // to itself, so two of them do not happen by chance.
+                    if set.len() >= 2
+                        && set.iter().all(|&k| self.is_class(mem, k))
+                        && self.whole_table(mem, v)
+                    {
+                        return Some(v);
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+                a += n as u64;
+            }
+        }
+        None
+    }
+
+    /// Whether all `count` entries at `v` hold classes or nulls, checked at 64 places
+    /// spread over the table: a shorter array of classes runs into other data.
+    fn whole_table(&self, mem: &dyn Memory, v: u64) -> bool {
+        let step = (self.count / 64).max(1);
+        (0..self.count)
+            .step_by(step)
+            .chain([self.count - 1])
+            .all(|i| {
+                read_u64(mem, v + i as u64 * 8).is_some_and(|k| k == 0 || self.is_class(mem, k))
+            })
+    }
+
+    fn cstr(&self, mem: &dyn Memory, at: u64) -> String {
+        let mut b = [0u8; 256];
+        let n = mem.read_at(at, &mut b);
+        let s = &b[..n];
+        let s = &s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())];
+        String::from_utf8_lossy(s).into_owned()
+    }
+
+    /// Every class pointer of the table (0 while not loaded).
+    pub fn entries(&self, mem: &dyn Memory) -> Vec<u64> {
+        let mut b = vec![0u8; self.count * 8];
+        let n = mem.read_at(self.table, &mut b) / 8 * 8;
+        b[..n]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|w| u64::from_le_bytes(*w))
+            .collect()
+    }
+
+    /// Type definition `index`'s name, from the metadata.
+    pub fn name(&self, mem: &dyn Memory, index: usize) -> Option<ClassName> {
+        if index >= self.count {
+            return None;
+        }
+        let d = read(mem, self.typedefs + index as u64 * self.typedef_len, 8)?;
+        Some(ClassName {
+            name: self.cstr(mem, self.strings + u32_at(&d, 0) as u64),
+            namespace: self.cstr(mem, self.strings + u32_at(&d, 4) as u64),
+        })
+    }
+
+    /// The index of the type definition at `def` (a pointer into the metadata).
+    fn def_index(&self, def: u64) -> Option<usize> {
+        let off = def.checked_sub(self.typedefs)?;
+        (off % self.typedef_len == 0 && off / self.typedef_len < self.count as u64)
+            .then(|| (off / self.typedef_len) as usize)
+    }
+
+    fn index_of(&self, mem: &dyn Memory, k: u64) -> Option<usize> {
+        self.entries(mem).iter().position(|&e| e == k)
+    }
+
+    /// A type's C# name, and dowser's value type for a field of that type.
+    pub fn type_of(&self, mem: &dyn Memory, ty: u64) -> (String, Option<&'static str>) {
+        self.type_name(mem, ty, 0)
+    }
+
+    /// The same, `depth` levels into a generic's arguments.
+    fn type_name(&self, mem: &dyn Memory, ty: u64, depth: u32) -> (String, Option<&'static str>) {
+        let unknown = ("?".to_string(), None);
+        if depth > 6 {
+            return unknown;
+        }
+        let Some(b) = read(mem, ty, 12) else {
+            return unknown;
+        };
+        let data = u64_at(&b, 0);
+        let kind = (u32_at(&b, 8) >> 16) as u8;
+        if let Some((n, t)) = primitive(kind) {
+            return (n.into(), t);
+        }
+        let named = |def: u64| {
+            self.def_index(def)
+                .and_then(|i| self.name(mem, i))
+                .map_or("?".into(), |n| n.name)
+        };
+        match kind {
+            // ptr
+            0x0f => (
+                format!("{}*", self.type_name(mem, data, depth + 1).0),
+                Some("uint64"),
+            ),
+            // valuetype: an enum reads as its underlying integer, but which one is not
+            // known here, so no dowser type
+            0x11 => (named(data), None),
+            // class
+            0x12 => (named(data), Some("uint64")),
+            // var, mvar: a generic parameter
+            0x13 | 0x1e => ("T".into(), None),
+            // array, szarray
+            0x14 => (
+                format!(
+                    "{}[,]",
+                    self.type_name(mem, read_u64(mem, data).unwrap_or(0), depth + 1)
+                        .0
+                ),
+                Some("uint64"),
+            ),
+            0x1d => (
+                format!("{}[]", self.type_name(mem, data, depth + 1).0),
+                Some("uint64"),
+            ),
+            // genericinst: Il2CppGenericClass {type, class_inst, ..}
+            0x15 => {
+                let Some(g) = read(mem, data, 16) else {
+                    return unknown;
+                };
+                let (base, value) = self.type_name(mem, u64_at(&g, 0), depth + 1);
+                let base = base.split('`').next().unwrap_or(&base).to_string();
+                let inst = u64_at(&g, 8);
+                let args = read(mem, inst, 16)
+                    .map(|i| {
+                        let argc = (u32_at(&i, 0) as u64).min(8);
+                        let argv = u64_at(&i, 8);
+                        (0..argc)
+                            .map(|j| {
+                                read_u64(mem, argv + 8 * j)
+                                    .map_or("?".into(), |t| self.type_name(mem, t, depth + 1).0)
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_else(|| "?".into());
+                (format!("{base}<{args}>"), value)
+            }
+            _ => unknown,
+        }
+    }
+
+    /// Class `index`, or None while it is not loaded.
+    pub fn class(&self, mem: &dyn Memory, index: usize) -> Option<Class> {
+        let k = *self.entries(mem).get(index)?;
+        let mut c = self.class_at(mem, k)?;
+        c.index = Some(index);
+        Some(c)
+    }
+
+    /// The class at `k`, also one made from a generic.
+    pub fn class_at(&self, mem: &dyn Memory, k: u64) -> Option<Class> {
+        let l = self.layout;
+        if !self.is_class(mem, k) {
+            return None;
+        }
+        let b = read(mem, k, l.class_len)?;
+        let name = ClassName {
+            name: self.cstr(mem, u64_at(&b, l.name)),
+            namespace: self.cstr(mem, u64_at(&b, l.namespace)),
+        };
+        let parent = u64_at(&b, l.parent);
+        let parent = (parent != 0)
+            .then(|| {
+                let n = read_u64(mem, parent + l.name).map(|p| self.cstr(mem, p))?;
+                Some((self.index_of(mem, parent)?, n))
+            })
+            .flatten();
+        let statics = u64_at(&b, l.static_fields);
+
+        let mut fields = Vec::new();
+        let fp = u64_at(&b, l.fields);
+        let fc = (u16_at(&b, l.field_count) as usize).min(MAX_MEMBERS);
+        if fp != 0
+            && let Some(fb) = read(mem, fp, fc * FIELD_LEN)
+        {
+            for f in fb.as_chunks::<FIELD_LEN>().0 {
+                // Each field names its class; past the end something else starts.
+                if u64_at(f, 16) != k {
+                    break;
+                }
+                let ty = u64_at(f, 8);
+                let attrs = read(mem, ty + 8, 4).map_or(0, |a| u32_at(&a, 0) as u16);
+                let (type_name, value_type) = self.type_name(mem, ty, 0);
+                let offset = u32_at(f, 24) as i32;
+                let is_static = attrs & FIELD_ATTRIBUTE_STATIC != 0;
+                let literal = attrs & FIELD_ATTRIBUTE_LITERAL != 0;
+                fields.push(Field {
+                    name: self.cstr(mem, u64_at(f, 0)),
+                    type_name,
+                    value_type,
+                    ty,
+                    offset,
+                    is_static,
+                    literal,
+                    address: (is_static && !literal && statics != 0 && offset != THREAD_STATIC)
+                        .then(|| statics.wrapping_add(offset as u64)),
+                });
+            }
+        }
+
+        let mut methods = Vec::new();
+        let mp = u64_at(&b, l.methods);
+        let mc = (u16_at(&b, l.method_count) as usize).min(MAX_MEMBERS);
+        if mp != 0
+            && let Some(list) = read(mem, mp, mc * 8)
+        {
+            for w in list.as_chunks::<8>().0 {
+                let m = u64::from_le_bytes(*w);
+                let Some(mb) = read(mem, m, l.method_len) else {
+                    continue;
+                };
+                if u64_at(&mb, l.m_klass) != k {
+                    continue;
+                }
+                methods.push(Method {
+                    name: self.cstr(mem, u64_at(&mb, l.m_name)),
+                    address: u64_at(&mb, 0),
+                    is_static: u16_at(&mb, l.m_flags) & METHOD_ATTRIBUTE_STATIC != 0,
+                    returns: self.type_name(mem, u64_at(&mb, l.m_return), 0).0,
+                    params: mb[l.m_argc as usize],
+                });
+            }
+        }
+        Some(Class {
+            index: None,
+            address: k,
+            name,
+            parent,
+            static_fields: statics,
+            fields,
+            methods,
+        })
+    }
+
+    /// An `Il2CppType`'s element type and data.
+    fn type_kind(&self, mem: &dyn Memory, ty: u64) -> Option<(u8, u64)> {
+        let b = read(mem, ty, 12)?;
+        Some(((u32_at(&b, 8) >> 16) as u8, u64_at(&b, 0)))
+    }
+
+    /// A metadata header section: its address and size.
+    fn section(&self, mem: &dyn Memory, i: usize) -> Option<(u64, u64)> {
+        let b = read(mem, self.meta.0 + 8 + 12 * i as u64, 12)?;
+        Some((self.meta.0 + u32_at(&b, 0) as u64, u32_at(&b, 4) as u64))
+    }
+
+    /// An enum's underlying element type and its named values, in declaration order; None
+    /// when `c` is not an enum.
+    fn enum_values(&self, mem: &dyn Memory, c: &Class) -> Option<(u8, Vec<(String, i64)>)> {
+        let parent = read_u64(mem, c.address + self.layout.parent)?;
+        let pn = read_u64(mem, parent + self.layout.name).map(|p| self.cstr(mem, p))?;
+        if pn != "Enum" {
+            return None;
+        }
+        let first = c.fields.iter().find(|f| !f.is_static)?;
+        let (kind, _) = self.type_kind(mem, first.ty)?;
+        let index = c.index?;
+        let d = read(
+            mem,
+            self.typedefs + index as u64 * self.typedef_len + self.layout.typedef_field_start,
+            4,
+        )?;
+        let start = u32_at(&d, 0) as u64;
+        let (defaults, size) = self.section(mem, self.layout.defaults_section)?;
+        let (data, _) = self.section(mem, self.layout.default_data_section)?;
+        let table = read(mem, defaults, size as usize)?;
+        let lookup: std::collections::HashMap<u32, u32> = table
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|e| (u32_at(e, 0), u32_at(e, 8)))
+            .collect();
+        let values = c
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.literal)
+            .filter_map(|(i, f)| {
+                let at = *lookup.get(&((start + i as u64) as u32))?;
+                let blob =
+                    read(mem, data + at as u64, 9).or_else(|| read(mem, data + at as u64, 1))?;
+                Some((f.name.clone(), constant(kind, &blob)?))
+            })
+            .collect();
+        Some((kind, values))
+    }
+}
+
+/// IL2CPP's compressed unsigned integer: 1, 2 or 4 bytes by the first byte's top bits,
+/// or 0xf0 then 4 raw bytes; 0xfe and 0xff stand for u32::MAX - 1 and u32::MAX.
+fn compressed(b: &[u8]) -> Option<u32> {
+    let x = *b.first()? as u32;
+    Some(match x {
+        _ if x & 0x80 == 0 => x,
+        _ if x & 0xc0 == 0x80 => ((x & 0x3f) << 8) | *b.get(1)? as u32,
+        _ if x & 0xe0 == 0xc0 => {
+            ((x & 0x1f) << 24)
+                | (*b.get(1)? as u32) << 16
+                | (*b.get(2)? as u32) << 8
+                | *b.get(3)? as u32
+        }
+        0xf0 => u32::from_le_bytes(b.get(1..5)?.try_into().ok()?),
+        0xfe => u32::MAX - 1,
+        0xff => u32::MAX,
+        _ => return None,
+    })
+}
+
+/// A constant of element type `kind` from its metadata blob.
+fn constant(kind: u8, b: &[u8]) -> Option<i64> {
+    let raw = |n: usize| -> Option<u64> {
+        let mut w = [0u8; 8];
+        w[..n].copy_from_slice(b.get(..n)?);
+        Some(u64::from_le_bytes(w))
+    };
+    Some(match kind {
+        0x02 | 0x05 => raw(1)? as i64,
+        0x04 => raw(1)? as u8 as i8 as i64,
+        0x03 | 0x07 => raw(2)? as i64,
+        0x06 => raw(2)? as u16 as i16 as i64,
+        0x09 => compressed(b)? as i64,
+        // Zig-zag: the low bit is the sign.
+        0x08 => {
+            let u = compressed(b)?;
+            if u == u32::MAX {
+                i32::MIN as i64
+            } else if u & 1 != 0 {
+                -((u >> 1) as i64) - 1
+            } else {
+                (u >> 1) as i64
+            }
+        }
+        0x0a | 0x0b => raw(8)? as i64,
+        _ => return None,
+    })
+}
+
+/// Builds the structures `Il2cpp` reads, for tests: a metadata file, a class table and
+/// classes, laid out as version 39 has them.
+#[cfg(test)]
+pub mod fake {
+    use super::*;
+    use crate::memory::FakeMemory;
+
+    pub const META: u64 = 0x10_0000;
+    pub const GA: u64 = 0x40_0000;
+    pub const HEAP: u64 = 0x80_0000;
+    pub const TYPEDEF_LEN: u64 = 82;
+
+    /// Names: (namespace, name) per type definition.
+    pub fn metadata(names: &[(&str, &str)]) -> Vec<u8> {
+        metadata_with(names, &[], &[])
+    }
+
+    /// Also each listed type definition's first field (`fieldStart`) and field default
+    /// values (field definition index, data).
+    pub fn metadata_with(
+        names: &[(&str, &str)],
+        field_starts: &[(usize, u32)],
+        defaults: &[(u32, &[u8])],
+    ) -> Vec<u8> {
+        let header = 8 + 12 * 31;
+        let mut strings = vec![0u8];
+        let mut defs = Vec::new();
+        for (ns, n) in names {
+            let mut d = vec![0u8; TYPEDEF_LEN as usize];
+            d[0..4].copy_from_slice(&(strings.len() as u32).to_le_bytes());
+            strings.extend_from_slice(n.as_bytes());
+            strings.push(0);
+            d[4..8].copy_from_slice(&(strings.len() as u32).to_le_bytes());
+            strings.extend_from_slice(ns.as_bytes());
+            strings.push(0);
+            defs.extend(d);
+        }
+        let mut b = vec![0u8; header];
+        b[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+        b[4..8].copy_from_slice(&39u32.to_le_bytes());
+        let mut put = |i: usize, off: usize, size: usize, count: usize| {
+            let at = 8 + 12 * i;
+            b[at..at + 4].copy_from_slice(&(off as u32).to_le_bytes());
+            b[at + 4..at + 8].copy_from_slice(&(size as u32).to_le_bytes());
+            b[at + 8..at + 12].copy_from_slice(&(count as u32).to_le_bytes());
+        };
+        for &(i, start) in field_starts {
+            let at = i * TYPEDEF_LEN as usize + V39.typedef_field_start as usize;
+            defs[at..at + 4].copy_from_slice(&start.to_le_bytes());
+        }
+        let mut table = Vec::new();
+        let mut data = Vec::new();
+        for (field, blob) in defaults {
+            table.extend(field.to_le_bytes());
+            table.extend(0u32.to_le_bytes());
+            table.extend((data.len() as u32).to_le_bytes());
+            data.extend_from_slice(blob);
+        }
+        // Room after the data, as in a real file.
+        data.extend([0u8; 16]);
+        let defs_at = header + strings.len();
+        let table_at = defs_at + defs.len();
+        let data_at = table_at + table.len();
+        put(2, header, strings.len(), names.len());
+        put(19, defs_at, defs.len(), names.len());
+        put(7, table_at, table.len(), defaults.len());
+        put(8, data_at, data.len(), data.len());
+        b.extend(strings);
+        b.extend(defs);
+        b.extend(table);
+        b.extend(data);
+        b
+    }
+
+    /// A PE header page with one writable `.data` section at `rva`.
+    pub fn pe(rva: u32, size: u32) -> Vec<u8> {
+        let mut h = vec![0u8; 4096];
+        h[0..2].copy_from_slice(b"MZ");
+        h[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        h[0x80..0x84].copy_from_slice(b"PE\0\0");
+        h[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        h[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        h[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        let s = 0x80 + 24 + 0xf0;
+        h[s..s + 5].copy_from_slice(b".data");
+        h[s + 8..s + 12].copy_from_slice(&size.to_le_bytes());
+        h[s + 12..s + 16].copy_from_slice(&rva.to_le_bytes());
+        h[s + 36..s + 40].copy_from_slice(&0xc000_0040u32.to_le_bytes());
+        h
+    }
+
+    fn put(b: &mut [u8], at: u64, v: u64) {
+        b[at as usize..at as usize + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// Two classes: Game.Player (loaded, a field, a static field, a method) and
+    /// Game.Unused (not loaded), plus a decoy array of non-classes in the data section.
+    pub fn game() -> (FakeMemory, Vec<Region>, Module) {
+        let names = [("Game", "Player"), ("Game", "Unused"), ("", "Int32")];
+        let meta = metadata(&names);
+        let header = 8 + 12 * 31;
+        // Strings start right after the header; offsets of the names in it.
+        let s = |t: &str| {
+            let strings = &meta[header..];
+            let pos = strings
+                .windows(t.len() + 1)
+                .position(|w| &w[..t.len()] == t.as_bytes() && w[t.len()] == 0)
+                .unwrap();
+            META + header as u64 + pos as u64
+        };
+        let typedefs = META
+            + u32::from_le_bytes(meta[8 + 12 * 19..8 + 12 * 19 + 4].try_into().unwrap()) as u64;
+
+        let mut heap = vec![0u8; 0x4000];
+        let table = HEAP;
+        // Past the 64 entries probed at the table.
+        let player = HEAP + 0x200;
+        let int32 = HEAP + 0x300;
+        let fields = HEAP + 0x500;
+        let methods = HEAP + 0x600;
+        let method = HEAP + 0x700;
+        let statics = HEAP + 0x800;
+        let ty_int = HEAP + 0x900;
+        let ty_player = HEAP + 0x910;
+        let decoy = HEAP + 0x1000;
+        let rel = |a: u64| a - HEAP;
+        put(&mut heap, rel(table), player);
+        put(&mut heap, rel(table) + 16, int32);
+        for (k, n, ns) in [(player, "Player", "Game"), (int32, "Int32", "")] {
+            put(&mut heap, rel(k) + V39.name, s(n));
+            put(&mut heap, rel(k) + V39.namespace, s(ns));
+            put(&mut heap, rel(k) + V39.this, k);
+        }
+        put(&mut heap, rel(player) + V39.parent, int32);
+        put(&mut heap, rel(player) + V39.fields, fields);
+        put(&mut heap, rel(player) + V39.methods, methods);
+        put(&mut heap, rel(player) + V39.static_fields, statics);
+        heap[rel(player) as usize + V39.field_count as usize] = 3;
+        heap[rel(player) as usize + V39.method_count as usize] = 1;
+        // int, attrs 0; Player (class), attrs static
+        put(&mut heap, rel(ty_int) + 8, 0x08 << 16);
+        put(&mut heap, rel(ty_player), typedefs);
+        put(
+            &mut heap,
+            rel(ty_player) + 8,
+            (0x12 << 16) | FIELD_ATTRIBUTE_STATIC as u64,
+        );
+        // Field names live outside the metadata too.
+        heap[0x2000..0x2003].copy_from_slice(b"hp\0");
+        heap[0x2010..0x2019].copy_from_slice(b"Instance\0");
+        let mut field = |i: u64, name: u64, ty: u64, off: u32| {
+            let f = rel(fields) + i * FIELD_LEN as u64;
+            put(&mut heap, f, name);
+            put(&mut heap, f + 8, ty);
+            put(&mut heap, f + 16, player);
+            heap[f as usize + 24..f as usize + 28].copy_from_slice(&off.to_le_bytes());
+        };
+        field(0, HEAP + 0x2000, ty_int, 0x50);
+        field(1, HEAP + 0x2010, ty_player, 0x8);
+        // A third slot that belongs to another class: the list ends before it.
+        put(&mut heap, rel(methods), method);
+        put(&mut heap, rel(method), 0x40_1800);
+        put(&mut heap, rel(method) + V39.m_name, s("Int32"));
+        put(&mut heap, rel(method) + V39.m_klass, player);
+        put(&mut heap, rel(method) + V39.m_return, ty_int);
+        heap[rel(method) as usize + V39.m_flags as usize] = METHOD_ATTRIBUTE_STATIC as u8;
+        heap[rel(method) as usize + V39.m_argc as usize] = 2;
+        // Decoy: an array of small numbers.
+        for i in 0..8 {
+            put(&mut heap, rel(decoy) + 8 * i, 0x1000 + i);
+        }
+
+        let mut data = vec![0u8; 0x1000];
+        put(&mut data, 0x10, decoy);
+        put(&mut data, 0x18, table);
+        let mut image = pe(0x1000, 0x1000);
+        image.extend(data);
+        let mem = FakeMemory::new()
+            .with_file(
+                META,
+                meta,
+                "/g/Game_Data/il2cpp_data/Metadata/global-metadata.dat",
+            )
+            .with_file(GA, image, "/g/GameAssembly.dll")
+            .with_region(HEAP, heap);
+        let regions = mem.regions().unwrap();
+        let ga = Module {
+            name: "GameAssembly.dll".into(),
+            path: "/g/GameAssembly.dll".into(),
+            start: GA,
+            end: GA + 0x2000,
+            image: true,
+        };
+        (mem, regions, ga)
+    }
+}
+
+#[cfg(test)]
+pub mod fake_dict {
+    //! A game with one `Dictionary<Kind, uint>`, keyed by an enum, and a copy of it.
+    use super::fake::*;
+    use super::*;
+    use crate::memory::FakeMemory;
+
+    /// The field holding the dictionary, and the copy.
+    pub const SLOT: u64 = HEAP + 0x1800;
+    pub const DICT: u64 = HEAP + 0x1000;
+    pub const COPY: u64 = HEAP + 0x1400;
+
+    fn put(b: &mut [u8], at: u64, v: u64) {
+        b[at as usize..at as usize + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    fn put32(b: &mut [u8], at: u64, v: u32) {
+        b[at as usize..at as usize + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn game() -> (FakeMemory, Module) {
+        let names = [
+            ("System.Collections.Generic", "Dictionary`2"),
+            ("", "Entry"),
+            ("Game", "Kind"),
+            ("System", "Enum"),
+            ("Game", "Holder"),
+            ("Game", "Vec"),
+            ("System.Collections.Generic", "List`1"),
+            ("Game", "Holder[]"),
+            ("Game", "Vec[]"),
+        ];
+        // Kind: value__ (field 100), A = 0, B = 5, C = 7.
+        let meta = metadata_with(
+            &names,
+            &[(2, 100)],
+            &[(101, &[0]), (102, &[5]), (103, &[7])],
+        );
+        let header = 8 + 12 * 31;
+        let s = |t: &str| {
+            let strings = &meta[header..];
+            let pos = strings
+                .windows(t.len() + 1)
+                .position(|w| &w[..t.len()] == t.as_bytes() && w[t.len()] == 0)
+                .unwrap();
+            META + header as u64 + pos as u64
+        };
+        let typedefs = META
+            + u32::from_le_bytes(meta[8 + 12 * 19..8 + 12 * 19 + 4].try_into().unwrap()) as u64;
+
+        let mut h = vec![0u8; 0x5000];
+        let rel = |a: u64| a - HEAP;
+        let (dict, entry, kind, enm, arr) = (
+            HEAP + 0x200,
+            HEAP + 0x400,
+            HEAP + 0x600,
+            HEAP + 0x800,
+            HEAP + 0xa00,
+        );
+        let (holder, vec, list_k, holders, vecs) = (
+            HEAP + 0x2400,
+            HEAP + 0x2600,
+            HEAP + 0x2800,
+            HEAP + 0x2a00,
+            HEAP + 0x2c00,
+        );
+        for (i, k) in [dict, entry, kind, enm, holder, vec, list_k, holders, vecs]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut h, 8 * i as u64, k);
+            let (ns, n) = names[i];
+            put(&mut h, rel(k) + V39.name, s(n));
+            put(&mut h, rel(k) + V39.namespace, s(ns));
+            put(&mut h, rel(k) + V39.this, k);
+        }
+        put(&mut h, rel(kind) + V39.parent, enm);
+        put(&mut h, rel(arr) + V39.element_class, entry);
+        put32(&mut h, rel(arr) + V39.element_size, 16);
+        put(&mut h, rel(holders) + V39.element_class, holder);
+        // IL2CPP makes an array class's name at run time, on the heap.
+        h[0x3f00..0x3f09].copy_from_slice(b"Holder[]\0");
+        put(&mut h, rel(holders) + V39.name, HEAP + 0x3f00);
+        put32(&mut h, rel(holders) + V39.element_size, 8);
+        put(&mut h, rel(vecs) + V39.element_class, vec);
+        put32(&mut h, rel(vecs) + V39.element_size, 8);
+        // Holder's own type, which an element of Holder[] has.
+        put32(&mut h, rel(holder) + V39.byval_arg + 8, 0x12 << 16);
+        put(&mut h, rel(holder) + V39.static_fields, HEAP + 0x1c00);
+        put32(&mut h, rel(holder) + V39.static_size, 8);
+        put32(&mut h, rel(holder) + V39.instance_size, 0x38);
+        put32(&mut h, rel(list_k) + V39.instance_size, 0x20);
+
+        // Types: int, uint, byte, a reference, Kind, and Kind's constants.
+        let ty = |i: u64| HEAP + 0xc00 + 16 * i;
+        let tys: [(u64, u32); 8] = [
+            (0, 0x08 << 16),
+            (0, 0x09 << 16),
+            (0, 0x05 << 16),
+            (0, 0x12 << 16),
+            (typedefs + 2 * TYPEDEF_LEN, 0x11 << 16),
+            (
+                typedefs + 2 * TYPEDEF_LEN,
+                (0x11 << 16) | (FIELD_ATTRIBUTE_STATIC | FIELD_ATTRIBUTE_LITERAL) as u32,
+            ),
+            (0, (0x12 << 16) | FIELD_ATTRIBUTE_STATIC as u32),
+            (typedefs + 5 * TYPEDEF_LEN, 0x11 << 16),
+        ];
+        for (i, (data, bits)) in tys.into_iter().enumerate() {
+            put(&mut h, rel(ty(i as u64)), data);
+            put32(&mut h, rel(ty(i as u64)) + 8, bits);
+        }
+        let (t_int, t_uint, t_byte, t_ref, t_kind, t_const, t_static, t_vec) =
+            (ty(0), ty(1), ty(2), ty(3), ty(4), ty(5), ty(6), ty(7));
+        // Vec's own type, which an element of Vec[] has.
+        put(&mut h, rel(vec) + V39.byval_arg, typedefs + 5 * TYPEDEF_LEN);
+        put32(&mut h, rel(vec) + V39.byval_arg + 8, 0x11 << 16);
+
+        // Field names, then each class's fields.
+        let mut text = 0x3000u64;
+        let mut name = |h: &mut Vec<u8>, n: &str| {
+            let at = text;
+            h[at as usize..at as usize + n.len()].copy_from_slice(n.as_bytes());
+            text += n.len() as u64 + 1;
+            HEAP + at
+        };
+        let mut list = 0x2000u64;
+        let mut fields = |h: &mut Vec<u8>, k: u64, fs: &[(&str, u64, u32)]| {
+            put(h, rel(k) + V39.fields, HEAP + list);
+            h[(rel(k) + V39.field_count) as usize] = fs.len() as u8;
+            for (n, t, off) in fs {
+                let nm = name(h, n);
+                put(h, list, nm);
+                put(h, list + 8, *t);
+                put(h, list + 16, k);
+                put32(h, list + 24, *off);
+                list += FIELD_LEN as u64;
+            }
+        };
+        fields(
+            &mut h,
+            dict,
+            &[
+                ("_buckets", t_ref, 0x10),
+                ("_entries", t_ref, 0x18),
+                ("_count", t_int, 0x20),
+                ("_freeList", t_int, 0x24),
+                ("_freeCount", t_int, 0x28),
+                ("_version", t_int, 0x2c),
+                ("_comparer", t_ref, 0x30),
+            ],
+        );
+        fields(
+            &mut h,
+            entry,
+            &[
+                ("hashCode", t_int, 0x10),
+                ("next", t_int, 0x14),
+                ("key", t_kind, 0x18),
+                ("value", t_uint, 0x1c),
+            ],
+        );
+        fields(
+            &mut h,
+            kind,
+            &[
+                ("value__", t_byte, 0x10),
+                ("A", t_const, 0),
+                ("B", t_const, 0),
+                ("C", t_const, 0),
+            ],
+        );
+
+        fields(
+            &mut h,
+            holder,
+            &[
+                ("Instance", t_static, 0),
+                ("bag", t_ref, 0x10),
+                ("arr", t_ref, 0x18),
+                ("<Pos>k__BackingField", t_vec, 0x20),
+                ("list", t_ref, 0x28),
+                ("vecs", t_ref, 0x30),
+            ],
+        );
+        fields(&mut h, vec, &[("x", t_int, 0x10), ("y", t_int, 0x14)]);
+        fields(
+            &mut h,
+            list_k,
+            &[
+                ("_items", t_ref, 0x10),
+                ("_size", t_int, 0x18),
+                ("_version", t_int, 0x1c),
+            ],
+        );
+        // The holder: static Instance, bag = the dictionary, arr = [itself],
+        // Pos = {3, 4}, list = [itself].
+        let (obj, arr_obj, list_obj) = (HEAP + 0x1900, HEAP + 0x1a00, HEAP + 0x1b00);
+        put(&mut h, 0x1c00, obj);
+        put(&mut h, rel(obj), holder);
+        put(&mut h, rel(obj) + 0x10, DICT);
+        put(&mut h, rel(obj) + 0x18, arr_obj);
+        put32(&mut h, rel(obj) + 0x20, 3);
+        put32(&mut h, rel(obj) + 0x24, 4);
+        put(&mut h, rel(obj) + 0x28, list_obj);
+        put(&mut h, rel(arr_obj), holders);
+        put(&mut h, rel(arr_obj) + 0x18, 1);
+        put(&mut h, rel(arr_obj) + 0x20, obj);
+        put(&mut h, rel(list_obj), list_k);
+        put(&mut h, rel(list_obj) + 0x10, arr_obj);
+        put32(&mut h, rel(list_obj) + 0x18, 1);
+        // vecs: a List<Vec> of {1, 2}, {5, 6}, room for 4; and a copy of the holder (as
+        // a game keeps one per frame) with its own copy of the list, whose `_version`
+        // differs (copies do not share a list's edit count).
+        let copy = HEAP + 0x4200;
+        for (o, l, a) in [
+            (obj, HEAP + 0x4000, HEAP + 0x4100),
+            (copy, HEAP + 0x4300, HEAP + 0x4400),
+        ] {
+            if o == copy {
+                let b = h[rel(obj) as usize..rel(obj) as usize + 0x38].to_vec();
+                h[rel(copy) as usize..rel(copy) as usize + 0x38].copy_from_slice(&b);
+            }
+            put(&mut h, rel(o) + 0x30, l);
+            put(&mut h, rel(l), list_k);
+            put(&mut h, rel(l) + 0x10, a);
+            put32(&mut h, rel(l) + 0x18, 2);
+            put32(&mut h, rel(l) + 0x1c, if o == copy { 9 } else { 1 });
+            put(&mut h, rel(a), vecs);
+            put(&mut h, rel(a) + 0x18, 4);
+            for (i, (x, y)) in [(1u32, 2u32), (5, 6)].into_iter().enumerate() {
+                put32(&mut h, rel(a) + 0x20 + 8 * i as u64, x);
+                put32(&mut h, rel(a) + 0x24 + 8 * i as u64, y);
+            }
+        }
+
+        // Two copies: A = 10 and C = 3; 7 slots, 7 buckets; both keys hash to bucket 0.
+        for (obj, entries, buckets) in [
+            (DICT, HEAP + 0x1100, HEAP + 0x1200),
+            (COPY, HEAP + 0x1500, HEAP + 0x1600),
+        ] {
+            put(&mut h, rel(obj), dict);
+            put(&mut h, rel(obj) + 0x10, buckets);
+            put(&mut h, rel(obj) + 0x18, entries);
+            put32(&mut h, rel(obj) + 0x20, 2);
+            put32(&mut h, rel(obj) + 0x24, u32::MAX);
+            put32(&mut h, rel(obj) + 0x2c, 9);
+            put(&mut h, rel(entries), arr);
+            put(&mut h, rel(entries) + 0x18, 7);
+            put(&mut h, rel(buckets) + 0x18, 7);
+            let e = rel(entries) + 0x20;
+            for (i, (key, value, next)) in [(0u8, 10u32, -1i32), (7, 3, 0)].into_iter().enumerate()
+            {
+                let at = e + 16 * i as u64;
+                put32(&mut h, at, key as u32);
+                put32(&mut h, at + 4, next as u32);
+                h[at as usize + 8] = key;
+                put32(&mut h, at + 12, value);
+            }
+            put32(&mut h, rel(buckets) + 0x20, 2);
+        }
+        put(&mut h, rel(SLOT), DICT);
+
+        let mut data = vec![0u8; 0x1000];
+        put(&mut data, 0x18, HEAP);
+        let mut image = pe(0x1000, 0x1000);
+        image.extend(data);
+        let mem = FakeMemory::new()
+            .with_file(
+                META,
+                meta,
+                "/g/Game_Data/il2cpp_data/Metadata/global-metadata.dat",
+            )
+            .with_file(GA, image, "/g/GameAssembly.dll")
+            .with_region(HEAP, h);
+        let ga = Module {
+            name: "GameAssembly.dll".into(),
+            path: "/g/GameAssembly.dll".into(),
+            start: GA,
+            end: GA + 0x2000,
+            image: true,
+        };
+        (mem, ga)
+    }
+
+    #[test]
+    fn reads_a_dictionary_keyed_by_an_enum() {
+        let (mem, ga) = game();
+        let il = Il2cpp::detect(&mem, &mem.regions().unwrap(), &ga).unwrap();
+        let d = il.dict(&mem, DICT).unwrap();
+        assert_eq!(d.name, "Dictionary<Kind, uint>");
+        assert_eq!((d.count, d.capacity, d.entry_size), (2, 7, 16));
+        let k = &d.key.parts[0];
+        assert_eq!(
+            k.choices,
+            vec![("A".into(), 0), ("B".into(), 5), ("C".into(), 7)]
+        );
+        let e = d.entries(&mem).unwrap();
+        assert_eq!(d.key.text(&e[1].key), "C");
+        assert_eq!(d.value.text(&e[1].value), "3");
+        assert!(il.dict(&mem, SLOT).is_err(), "not a dictionary");
+    }
+
+    #[test]
+    fn walks_named_paths() {
+        use crate::location::{Base, Location};
+        let (mem, ga) = game();
+        let il = Il2cpp::detect(&mem, &mem.regions().unwrap(), &ga).unwrap();
+        let class = |c: &str| match c {
+            "Game.Holder" | "Holder" => Some(4),
+            _ => None,
+        };
+        let walk = |p: &str| {
+            let Base::Named(p) = Location::parse(p, &[]).unwrap().base else {
+                panic!("{p} is not a named path")
+            };
+            il.walk(&mem, &p, class).map(|s| s.addr)
+        };
+        let obj = HEAP + 0x1900;
+        assert_eq!(walk("Holder::Instance"), Some(HEAP + 0x1c00));
+        assert_eq!(walk("Game.Holder::Instance.bag"), Some(obj + 0x10));
+        // Entry 1 (C) of the dictionary: its value.
+        assert_eq!(
+            walk("Holder::Instance.bag[C]"),
+            Some(HEAP + 0x1100 + 0x20 + 16 + 12)
+        );
+        assert_eq!(
+            walk("Holder::Instance.bag[7]"),
+            walk("Holder::Instance.bag[C]")
+        );
+        assert_eq!(
+            walk("Holder::Instance.arr[0].bag[A]"),
+            Some(HEAP + 0x1100 + 0x20 + 12)
+        );
+        assert_eq!(walk("Holder::Instance.Pos.y"), Some(obj + 0x24));
+        assert_eq!(walk("Holder::Instance.list[0].Pos.x"), Some(obj + 0x20));
+        assert_eq!(
+            walk("Holder::Instance.list[1]"),
+            None,
+            "past the list's size"
+        );
+        assert_eq!(walk("Holder::Instance.bag[B]"), None, "no such key");
+        assert_eq!(walk("Holder::Instance.nope"), None);
+        assert_eq!(walk("Nope::Instance"), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::*;
+    use super::*;
+    use crate::memory::FakeMemory;
+
+    #[test]
+    fn finds_the_table_past_a_decoy() {
+        let (mem, regions, ga) = game();
+        let il = Il2cpp::detect(&mem, &regions, &ga).unwrap();
+        assert_eq!((il.version, il.count, il.table), (39, 3, HEAP));
+        assert_eq!(il.entries(&mem)[1], 0);
+        // Not IL2CPP: no metadata mapped.
+        let plain = FakeMemory::new().with_region(HEAP, vec![0; 0x1000]);
+        assert!(Il2cpp::detect(&plain, &plain.regions().unwrap(), &ga).is_err());
+    }
+
+    #[test]
+    fn reads_classes() {
+        let (mem, regions, _) = game();
+        let meta = metadata_region(&regions).unwrap();
+        let typedefs = {
+            let b = read(&mem, meta.0 + 8 + 12 * 19, 4).unwrap();
+            meta.0 + u32_at(&b, 0) as u64
+        };
+        let strings = {
+            let b = read(&mem, meta.0 + 8 + 12 * 2, 4).unwrap();
+            meta.0 + u32_at(&b, 0) as u64
+        };
+        let il = Il2cpp {
+            version: 39,
+            layout: &V39,
+            meta,
+            strings,
+            typedefs,
+            typedef_len: TYPEDEF_LEN,
+            count: 3,
+            table: HEAP,
+            cache: Default::default(),
+        };
+        assert_eq!(il.name(&mem, 1).unwrap().full(), "Game.Unused");
+        assert!(il.class(&mem, 1).is_none(), "not loaded");
+        let c = il.class(&mem, 0).unwrap();
+        assert_eq!(c.name.full(), "Game.Player");
+        assert_eq!(c.parent, Some((2, "Int32".into())));
+        assert_eq!(c.fields.len(), 2);
+        let hp = &c.fields[0];
+        assert_eq!(
+            (
+                hp.name.as_str(),
+                hp.type_name.as_str(),
+                hp.value_type,
+                hp.offset,
+                hp.is_static
+            ),
+            ("hp", "int", Some("int32"), 0x50, false)
+        );
+        let inst = &c.fields[1];
+        assert_eq!(
+            (inst.type_name.as_str(), inst.is_static, inst.address),
+            ("Player", true, Some(HEAP + 0x808))
+        );
+        let m = &c.methods[0];
+        assert_eq!(
+            (m.address, m.is_static, m.returns.as_str(), m.params),
+            (0x40_1800, true, "int", 2)
+        );
+    }
+}
+
+#[cfg(test)]
+pub mod fake_loc {
+    //! A game using Unity's Localization package: string tables sharing one key table.
+    use super::fake::*;
+    use super::*;
+    use crate::memory::FakeMemory;
+
+    pub const NAMES: [(&str, &str); 7] = [
+        ("UnityEngine.Localization.Tables", "StringTable"),
+        ("UnityEngine.Localization.Tables", "SharedTableData"),
+        ("", "SharedTableEntry"),
+        ("", "StringTableEntry"),
+        ("UnityEngine.Localization", "LocaleIdentifier"),
+        ("System.Collections.Generic", "List`1"),
+        ("System", "String"),
+    ];
+
+    /// A class's table index by full or bare name, as `engines::Game::class`.
+    pub fn class(n: &str) -> Option<usize> {
+        NAMES
+            .iter()
+            .position(|(ns, name)| *name == n || format!("{ns}.{name}") == n)
+    }
+
+    struct Heap {
+        h: Vec<u8>,
+        next: u64,
+    }
+
+    impl Heap {
+        fn alloc(&mut self, len: u64) -> u64 {
+            let at = self.next;
+            self.next += len.next_multiple_of(16);
+            assert!(self.next - HEAP <= self.h.len() as u64);
+            at
+        }
+        fn put(&mut self, at: u64, v: u64) {
+            let i = (at - HEAP) as usize;
+            self.h[i..i + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        fn put32(&mut self, at: u64, v: u32) {
+            let i = (at - HEAP) as usize;
+            self.h[i..i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        fn cstr(&mut self, s: &str) -> u64 {
+            let at = self.alloc(s.len() as u64 + 1);
+            let i = (at - HEAP) as usize;
+            self.h[i..i + s.len()].copy_from_slice(s.as_bytes());
+            at
+        }
+        fn string(&mut self, k: u64, s: &str) -> u64 {
+            let u: Vec<u16> = s.encode_utf16().collect();
+            let at = self.alloc(0x14 + 2 * u.len() as u64);
+            self.put(at, k);
+            self.put32(at + 0x10, u.len() as u32);
+            for (i, c) in u.iter().enumerate() {
+                let p = (at - HEAP) as usize + 0x14 + 2 * i;
+                self.h[p..p + 2].copy_from_slice(&c.to_le_bytes());
+            }
+            at
+        }
+        /// A `List<T>` of references, with its array (one spare slot).
+        fn list(&mut self, list_k: u64, array_k: u64, items: &[u64]) -> u64 {
+            let a = self.alloc(0x20 + 8 * (items.len() as u64 + 1));
+            self.put(a, array_k);
+            self.put(a + 0x18, items.len() as u64 + 1);
+            for (i, &e) in items.iter().enumerate() {
+                self.put(a + 0x20 + 8 * i as u64, e);
+            }
+            let l = self.alloc(0x20);
+            self.put(l, list_k);
+            self.put(l + 0x10, a);
+            self.put32(l + 0x18, items.len() as u32);
+            l
+        }
+    }
+
+    /// The keys every table shares, by id; then one string table per `(locale, [(id,
+    /// text)])`. Returns the memory, GameAssembly.dll and the tables, in that order.
+    pub fn game(
+        keys: &[(i64, &str)],
+        tables: &[(&str, &[(i64, &str)])],
+    ) -> (FakeMemory, Module, Vec<u64>) {
+        let meta = metadata(&NAMES);
+        let header = 8 + 12 * 31;
+        let s = |t: &str| {
+            let strings = &meta[header..];
+            let pos = strings
+                .windows(t.len() + 1)
+                .position(|w| &w[..t.len()] == t.as_bytes() && w[t.len()] == 0)
+                .unwrap();
+            META + header as u64 + pos as u64
+        };
+        let mut h = Heap {
+            h: vec![0u8; 0x10000],
+            // Past the 64 entries probed at the class table.
+            next: HEAP + 0x200,
+        };
+        let ks: Vec<u64> = (0..NAMES.len())
+            .map(|_| h.alloc(V39.class_len as u64))
+            .collect();
+        for (i, &k) in ks.iter().enumerate() {
+            h.put(HEAP + 8 * i as u64, k);
+            h.put(k + V39.name, s(NAMES[i].1));
+            h.put(k + V39.namespace, s(NAMES[i].0));
+            h.put(k + V39.this, k);
+        }
+        let [
+            table_k,
+            shared_k,
+            key_k,
+            entry_k,
+            locale_k,
+            list_k,
+            string_k,
+        ] = ks[..].try_into().unwrap();
+        let ty = h.alloc(16);
+        let fields = |h: &mut Heap, k: u64, fs: &[(&str, u32)]| {
+            let at = h.alloc((fs.len() * FIELD_LEN) as u64);
+            h.put(k + V39.fields, at);
+            h.h[(k + V39.field_count - HEAP) as usize] = fs.len() as u8;
+            for (i, (n, off)) in fs.iter().enumerate() {
+                let f = at + (i * FIELD_LEN) as u64;
+                let n = h.cstr(n);
+                h.put(f, n);
+                h.put(f + 8, ty);
+                h.put(f + 16, k);
+                h.put32(f + 24, *off);
+            }
+        };
+        fields(
+            &mut h,
+            table_k,
+            &[
+                ("m_SharedData", 0x10),
+                ("m_LocaleId", 0x18),
+                ("m_TableData", 0x20),
+            ],
+        );
+        fields(&mut h, shared_k, &[("m_Entries", 0x10)]);
+        fields(&mut h, key_k, &[("m_Id", 0x10), ("m_Key", 0x18)]);
+        fields(&mut h, entry_k, &[("m_Id", 0x10), ("m_Localized", 0x18)]);
+        fields(&mut h, locale_k, &[("m_Code", 0x10)]);
+        fields(&mut h, list_k, &[("_items", 0x10), ("_size", 0x18)]);
+        // An array class of references; its name is made at run time.
+        let array_k = h.alloc(V39.class_len as u64);
+        let arr_name = h.cstr("Object[]");
+        h.put(array_k + V39.name, arr_name);
+        h.put(array_k + V39.this, array_k);
+        h.put32(array_k + V39.element_size, 8);
+
+        let pair = |h: &mut Heap, k: u64, id: i64, text: &str| {
+            let t = h.string(string_k, text);
+            let e = h.alloc(0x20);
+            h.put(e, k);
+            h.put(e + 0x10, id as u64);
+            h.put(e + 0x18, t);
+            e
+        };
+        let items: Vec<u64> = keys
+            .iter()
+            .map(|&(id, k)| pair(&mut h, key_k, id, k))
+            .collect();
+        let entries = h.list(list_k, array_k, &items);
+        let shared = h.alloc(0x18);
+        h.put(shared, shared_k);
+        h.put(shared + 0x10, entries);
+        let mut out = Vec::new();
+        for (code, texts) in tables {
+            let items: Vec<u64> = texts
+                .iter()
+                .map(|&(id, t)| pair(&mut h, entry_k, id, t))
+                .collect();
+            let data = h.list(list_k, array_k, &items);
+            let code = h.string(string_k, code);
+            let t = h.alloc(0x28);
+            h.put(t, table_k);
+            h.put(t + 0x10, shared);
+            h.put(t + 0x18, code);
+            h.put(t + 0x20, data);
+            out.push(t);
+        }
+
+        let mut data = vec![0u8; 0x1000];
+        data[0x18..0x20].copy_from_slice(&HEAP.to_le_bytes());
+        let mut image = pe(0x1000, 0x1000);
+        image.extend(data);
+        let mem = FakeMemory::new()
+            .with_file(
+                META,
+                meta,
+                "/g/Game_Data/il2cpp_data/Metadata/global-metadata.dat",
+            )
+            .with_file(GA, image, "/g/GameAssembly.dll")
+            .with_region(HEAP, h.h);
+        let ga = Module {
+            name: "GameAssembly.dll".into(),
+            path: "/g/GameAssembly.dll".into(),
+            start: GA,
+            end: GA + 0x2000,
+            image: true,
+        };
+        (mem, ga, out)
+    }
+}

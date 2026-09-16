@@ -14,6 +14,9 @@ Decky plugin (`plugin/`) starts and stops it. Users drive it from a browser on a
 - Cargo for the daemon, **pnpm** for `web/` and `plugin/`. Never npm or yarn. Run `make` targets
   from the repo root.
 - All code, comments and strings are in English.
+- **No game-specific code.** Game names, offsets and addresses go in saved lists and the
+  knowledge notes, never in code. Engine support (Unity IL2CPP, Photon Quantum) must work for
+  any game on that engine.
 - Add a crate or an npm package only with a reason, and give that reason in the commit message.
   UI dependencies need a permissive licence: OpenVue, never PrimeVue.
 - Minimal comments. A comment explains why; the code shows what. Change or delete a comment
@@ -124,6 +127,7 @@ change spans several.
 | scans, types, results, saved results files | `docs/dev/scanner.md` |
 | locations, pointer map and scan, variables, saved lists | `docs/dev/pointers.md` |
 | ptrace, find what writes, catchers, scripts, speedhack, unrandomizer | `docs/dev/code-injection.md` |
+| IL2CPP layouts, named paths, dictionaries, copies, Photon Quantum | `docs/dev/unity-il2cpp.md` |
 
 ## Changing this file
 

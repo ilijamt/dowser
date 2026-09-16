@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, watch } from 'vue'
+import { computed, defineAsyncComponent, watch } from 'vue'
 import Button from 'openvue/button'
 import ConfirmPopup from 'openvue/confirmpopup'
 import Message from 'openvue/message'
@@ -15,7 +15,7 @@ import MemoryViewer from './components/MemoryViewer.vue'
 import TracePanel from './components/TracePanel.vue'
 import WatchList from './components/WatchList.vue'
 import NameDialog from './components/NameDialog.vue'
-import type { TabInfo } from './api'
+import type { Feature, TabInfo } from './api'
 import { TYPE_LABELS } from './format'
 import { useDaemonStore } from './stores/daemon'
 import { useScanStore } from './stores/scan'
@@ -23,6 +23,7 @@ import { useSessionStore } from './stores/session'
 import { useToolsStore, type Tool } from './stores/tools'
 import { useWatchStore } from './stores/watch'
 import { useTraceStore } from './stores/trace'
+import { useModulesStore } from './stores/modules'
 import { SECTIONS, closeTool, reveal } from './actions'
 import { steady } from './poll'
 import { UNDO_GROUP, forgetUndo, takeUndo, useGuard, type UndoDetail } from './composables/guard'
@@ -35,12 +36,34 @@ const watchStore = useWatchStore()
 const tools = useToolsStore()
 const trace = useTraceStore()
 
-const TOOLS: { id: Tool; label: string }[] = [
+// `feature`: the daemon feature a tool needs, when not named like it. `unity`: shown in the
+// Unity group, which says where they come from.
+const TOOLS: { id: Tool; label: string; feature?: Feature; unity?: boolean }[] = [
   { id: 'memory', label: 'Memory viewer' },
   { id: 'trace', label: 'Find what writes' },
   { id: 'pointers', label: 'Pointer scan' },
+  { id: 'unity', label: 'Classes', unity: true },
+  { id: 'assets', label: 'Assets', feature: 'unity', unity: true },
 ]
-const offered = computed(() => TOOLS.filter((t) => daemon.has(t.id)))
+const modules = useModulesStore()
+// The Unity tools only for a game whose engine they read (IL2CPP); loaded only then.
+const engine = computed(() => modules.engine)
+const engineLabel = computed(() => (engine.value ? [engine.value.name, engine.value.runtime].filter(Boolean).join(' ') : ''))
+const il2cpp = computed(() => !!engine.value?.tools)
+const UnityPanel = defineAsyncComponent(() => import('./components/UnityPanel.vue'))
+const GameAssets = defineAsyncComponent(() => import('./components/GameAssets.vue'))
+const offered = computed(() =>
+  TOOLS.filter((t) => {
+    const f = t.feature ?? (t.id as Feature)
+    return daemon.has(f) && (f !== 'unity' || il2cpp.value)
+  }),
+)
+const toolGroups = computed(() =>
+  [
+    { id: 'tools', label: 'Tools', items: offered.value.filter((t) => !t.unity) },
+    { id: 'unity', label: engineLabel.value || 'Unity', items: offered.value.filter((t) => t.unity) },
+  ].filter((g) => g.items.length),
+)
 // The trace card is named after its last watch; the button says the same.
 const toolLabel = (t: { id: Tool; label: string }) =>
   t.id === 'trace' && trace.view?.kind === 'access' ? 'Find what accesses' : t.label
@@ -124,7 +147,10 @@ watch(
     <template v-if="s.connected">
       <div class="proc-area">
         <span v-if="proc" class="proc">
-          <span class="name" :title="proc.name">{{ proc.name }}</span> <span class="muted">PID {{ proc.pid }}</span>
+          <span class="name" :title="proc.name">{{ proc.name }}</span> <span class="muted">PID {{ proc.pid }}</span
+          ><span v-if="engineLabel" class="muted" title="The game's engine, from the libraries it loads">
+            · {{ engineLabel }}</span
+          >
           <Tag v-if="proc.alive === false" severity="danger" value="exited" />
           <Tag
             v-if="frozen"
@@ -219,24 +245,28 @@ watch(
       <WatchList class="side" />
       <div v-if="offered.length" class="tools">
         <nav class="tools-bar" aria-label="Tools">
-          <span class="muted">Tools</span>
-          <Button
-            v-for="t in offered"
-            :id="`open-${SECTIONS[t.id]}`"
-            :key="t.id"
-            :label="toolLabel(t)"
-            size="small"
-            :severity="tools.open[t.id] ? undefined : 'secondary'"
-            outlined
-            :aria-expanded="tools.open[t.id]"
-            :aria-controls="SECTIONS[t.id]"
-            @click="toggleTool(t.id)"
-          />
+          <span v-for="g in toolGroups" :key="g.id" class="tool-group" role="group" :aria-labelledby="`tg-${g.id}`">
+            <span :id="`tg-${g.id}`" class="muted">{{ g.label }}</span>
+            <Button
+              v-for="t in g.items"
+              :id="`open-${SECTIONS[t.id]}`"
+              :key="t.id"
+              :label="toolLabel(t)"
+              size="small"
+              :severity="tools.open[t.id] ? undefined : 'secondary'"
+              outlined
+              :aria-expanded="tools.open[t.id]"
+              :aria-controls="SECTIONS[t.id]"
+              @click="toggleTool(t.id)"
+            />
+          </span>
         </nav>
         <div class="tool-cards">
           <MemoryViewer v-if="daemon.has('memory')" v-show="tools.open.memory" />
           <TracePanel v-if="daemon.has('trace')" v-show="tools.open.trace" />
           <PointerPanel v-if="daemon.has('pointers')" v-show="tools.open.pointers" />
+          <UnityPanel v-if="daemon.has('unity') && il2cpp" v-show="tools.open.unity" />
+          <GameAssets v-if="daemon.has('unity') && il2cpp" v-show="tools.open.assets" />
         </div>
       </div>
     </div>
@@ -433,10 +463,16 @@ watch(
   display: flex;
   align-items: center;
   flex-wrap: wrap;
+  gap: 0.25rem 1.25rem;
+}
+.tool-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 0.25rem;
 }
-.tools-bar > .muted {
-  margin-right: 0.5rem;
+.tool-group > .muted {
+  margin-right: 0.25rem;
 }
 /* Wide: the scan loop in the main column, the address list docked beside it. From 1100px,
    so an 11-inch iPad in landscape (1194px) gets it too. */

@@ -3,6 +3,11 @@
 //! The instruction at the hook address and the ones after it, up to the 5 bytes a
 //! `jmp rel32` needs, are moved ("stolen") into a stub on a page of their own:
 //! `mov [slot], reg`, the stolen instructions (relocated), `jmp` back.
+//!
+//! With a condition the store happens only when a register or a stack slot holds a value
+//! (a shared helper hooked for one caller: its return address on the stack). The test
+//! needs flags and a scratch register, both saved on the stack and put back, below a
+//! 128-byte gap: native Linux code may keep data under rsp (the red zone).
 
 use iced_x86::{
     BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, FlowControl, Instruction,
@@ -27,6 +32,92 @@ pub fn register(name: &str) -> Option<Register> {
     Register::try_from(Register::RAX as usize + gpr_index(name)?).ok()
 }
 
+/// What a conditional catcher compares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operand {
+    Reg(Register),
+    /// `[rsp+offset]` as the hooked instruction sees it.
+    Stack(u32),
+}
+
+/// Store only when `operand` holds `value`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cond {
+    pub operand: Operand,
+    pub value: u64,
+}
+
+/// Bytes kept free under rsp before pushing (the System V red zone).
+const RED_ZONE: i64 = 128;
+
+/// The store, alone or behind its condition.
+fn store(
+    page: u64,
+    reg: Register,
+    stub_at: u64,
+    cond: Option<Cond>,
+) -> Result<Vec<Instruction>, String> {
+    let e = |e: iced_x86::IcedError| e.to_string();
+    let store = Instruction::with2(
+        Code::Mov_rm64_r64,
+        // RIP-relative: the block encoder turns the absolute target into a displacement.
+        MemoryOperand::with_base_displ(Register::RIP, (page + SLOT) as i64),
+        reg,
+    )
+    .map_err(e)?;
+    let Some(c) = cond else {
+        return Ok(vec![store]);
+    };
+    if reg == Register::RSP || c.operand == Operand::Reg(Register::RSP) {
+        return Err(
+            "a catcher with a condition cannot use rsp; compare a stack slot instead".into(),
+        );
+    }
+    // A scratch register that is neither caught nor compared, so both keep their values.
+    let scratch = [Register::RAX, Register::RCX, Register::RDX, Register::R11]
+        .into_iter()
+        .find(|&r| r != reg && c.operand != Operand::Reg(r))
+        .expect("four candidates, two excluded");
+    // What the pushes moved rsp by: the gap, the flags and the scratch register.
+    let pushed = RED_ZONE + 16;
+    let operand = match c.operand {
+        Operand::Reg(r) => Instruction::with2(Code::Cmp_rm64_r64, r, scratch),
+        Operand::Stack(off) => Instruction::with2(
+            Code::Cmp_rm64_r64,
+            MemoryOperand::with_base_displ(Register::RSP, pushed + off as i64),
+            scratch,
+        ),
+    }
+    .map_err(e)?;
+    // Branch targets within the block are matched by IP; the stolen instructions keep
+    // theirs, far from the page, so this one cannot collide.
+    let skip_ip = stub_at + PAGE / 2;
+    let mut pop = Instruction::with1(Code::Pop_r64, scratch).map_err(e)?;
+    pop.set_ip(skip_ip);
+    Ok(vec![
+        Instruction::with2(
+            Code::Lea_r64_m,
+            Register::RSP,
+            MemoryOperand::with_base_displ(Register::RSP, -RED_ZONE),
+        )
+        .map_err(e)?,
+        Instruction::with(Code::Pushfq),
+        Instruction::with1(Code::Push_r64, scratch).map_err(e)?,
+        Instruction::with2(Code::Mov_r64_imm64, scratch, c.value).map_err(e)?,
+        operand,
+        Instruction::with_branch(Code::Jne_rel32_64, skip_ip).map_err(e)?,
+        store,
+        pop,
+        Instruction::with(Code::Popfq),
+        Instruction::with2(
+            Code::Lea_r64_m,
+            Register::RSP,
+            MemoryOperand::with_base_displ(Register::RSP, RED_ZONE),
+        )
+        .map_err(e)?,
+    ])
+}
+
 #[derive(Debug)]
 pub struct Hook {
     /// The original bytes at the hook address, put back on removal.
@@ -38,8 +129,14 @@ pub struct Hook {
 }
 
 /// Builds the hook for the instruction at `at`, whose bytes start `code`, capturing
-/// `reg` into `page + SLOT`.
-pub fn build(code: &[u8], at: u64, page: u64, reg: Register) -> Result<Hook, String> {
+/// `reg` into `page + SLOT` (when `cond` holds, if given).
+pub fn build(
+    code: &[u8],
+    at: u64,
+    page: u64,
+    reg: Register,
+    cond: Option<Cond>,
+) -> Result<Hook, String> {
     let mut dec = Decoder::with_ip(64, code, at, DecoderOptions::NONE);
     let mut stolen: Vec<Instruction> = Vec::new();
     let mut len = 0usize;
@@ -81,15 +178,8 @@ pub fn build(code: &[u8], at: u64, page: u64, reg: Register) -> Result<Hook, Str
     }
 
     let stub_at = page + STUB;
-    let store = Instruction::with2(
-        Code::Mov_rm64_r64,
-        // RIP-relative: the block encoder turns the absolute target into a displacement.
-        MemoryOperand::with_base_displ(Register::RIP, (page + SLOT) as i64),
-        reg,
-    )
-    .map_err(|e| e.to_string())?;
     let back = Instruction::with_branch(Code::Jmp_rel32_64, end).map_err(|e| e.to_string())?;
-    let mut list = vec![store];
+    let mut list = store(page, reg, stub_at, cond)?;
     list.extend(stolen.iter().copied());
     list.push(back);
     let stub = BlockEncoder::encode(
@@ -169,7 +259,7 @@ mod tests {
     fn steals_until_five_bytes_and_jumps_back() {
         // mov [rax+44h],ebp (3 bytes), then mov eax,ebx (2 bytes), then ret.
         let code = [0x89, 0x68, 0x44, 0x89, 0xd8, 0xc3, 0xcc, 0xcc];
-        let h = build(&code, AT, PAGE_AT, Register::RAX).unwrap();
+        let h = build(&code, AT, PAGE_AT, Register::RAX, None).unwrap();
         assert_eq!(h.stolen, code[..5]);
         assert_eq!(h.patch.len(), 5);
         assert_eq!(h.patch[0], 0xe9);
@@ -187,10 +277,83 @@ mod tests {
     }
 
     #[test]
+    fn conditional_store() {
+        // Caught rax, only when the return address at [rsp+8] is 0x140002000: rcx is the
+        // scratch register (rax is caught), and the stack slot moved by 128 + 16.
+        let code = [0x89, 0x68, 0x44, 0x89, 0xd8, 0xc3, 0xcc, 0xcc];
+        let cond = Cond {
+            operand: Operand::Stack(8),
+            value: 0x1_4000_2000,
+        };
+        let h = build(&code, AT, PAGE_AT, Register::RAX, Some(cond)).unwrap();
+        let t = text(&h.stub, PAGE_AT + STUB);
+        let skip = t
+            .iter()
+            .position(|l| l == "pop rcx")
+            .expect("the scratch register is put back");
+        assert_eq!(
+            t[..skip],
+            [
+                "lea rsp,[rsp-80h]".to_string(),
+                "pushfq".into(),
+                "push rcx".into(),
+                "mov rcx,140002000h".into(),
+                "cmp [rsp+98h],rcx".into(),
+                // The jump lands on `pop rcx`, so a miss skips only the store.
+                format!(
+                    "jne short {:016X}h",
+                    PAGE_AT + STUB + h.stub.len() as u64 - text_len(&h.stub, PAGE_AT + STUB, skip)
+                ),
+                format!("mov [{:X}h],rax", PAGE_AT + SLOT),
+            ]
+        );
+        assert_eq!(
+            t[skip..],
+            [
+                "pop rcx".to_string(),
+                "popfq".into(),
+                "lea rsp,[rsp+80h]".into(),
+                "mov [rax+44h],ebp".into(),
+                "mov eax,ebx".into(),
+                format!("jmp {:016X}h", AT + 5),
+            ]
+        );
+        // Compared register rcx and caught rax: the scratch is rdx.
+        let cond = Cond {
+            operand: Operand::Reg(Register::RCX),
+            value: 7,
+        };
+        let t = text(
+            &build(&code, AT, PAGE_AT, Register::RAX, Some(cond))
+                .unwrap()
+                .stub,
+            PAGE_AT + STUB,
+        );
+        assert!(t.contains(&"cmp rcx,rdx".to_string()), "{t:?}");
+        // rsp moves inside the stub, so it can be neither caught nor compared.
+        let rsp = Cond {
+            operand: Operand::Reg(Register::RSP),
+            value: 0,
+        };
+        assert!(build(&code, AT, PAGE_AT, Register::RAX, Some(rsp)).is_err());
+        assert!(build(&code, AT, PAGE_AT, Register::RSP, Some(cond)).is_err());
+    }
+
+    /// Bytes from instruction `i` of `code` to its end.
+    fn text_len(code: &[u8], ip: u64, i: usize) -> u64 {
+        let mut dec = Decoder::with_ip(64, code, ip, DecoderOptions::NONE);
+        let mut at = ip;
+        for _ in 0..i {
+            at += dec.decode().len() as u64;
+        }
+        ip + code.len() as u64 - at
+    }
+
+    #[test]
     fn pads_with_nops_and_relocates_rip_relative() {
         // mov rax,[rip+100h] (7 bytes) reads AT+7+0x100; the stub must still read there.
         let code = [0x48, 0x8b, 0x05, 0x00, 0x01, 0x00, 0x00, 0xc3];
-        let h = build(&code, AT, PAGE_AT, Register::RBX).unwrap();
+        let h = build(&code, AT, PAGE_AT, Register::RBX, None).unwrap();
         assert_eq!(h.patch.len(), 7);
         assert_eq!(&h.patch[5..], &[0x90, 0x90]);
         let t = text(&h.stub, PAGE_AT + STUB);
@@ -202,10 +365,10 @@ mod tests {
     fn refuses_what_cannot_be_moved() {
         // jmp short back to its own start: a branch into the replaced bytes.
         let loop_ = [0xeb, 0xfe, 0x90, 0x90, 0x90, 0x90];
-        assert!(build(&loop_, AT, PAGE_AT, Register::RAX).is_err());
+        assert!(build(&loop_, AT, PAGE_AT, Register::RAX, None).is_err());
         // Too far for jmp rel32.
         let code = [0x89, 0x68, 0x44, 0x89, 0xd8, 0xc3];
-        assert!(build(&code, AT, AT + 0x1_0000_0000, Register::RAX).is_err());
+        assert!(build(&code, AT, AT + 0x1_0000_0000, Register::RAX, None).is_err());
         // call rax (2 bytes) with more stolen after it: its return address would be
         // patched over. A call that ends the stolen run is fine.
         assert!(
@@ -213,7 +376,8 @@ mod tests {
                 &[0xff, 0xd0, 0x89, 0x68, 0x44, 0xc3],
                 AT,
                 PAGE_AT,
-                Register::RAX
+                Register::RAX,
+                None
             )
             .is_err()
         );
@@ -222,12 +386,13 @@ mod tests {
                 &[0x89, 0x68, 0x44, 0xff, 0xd0, 0xc3],
                 AT,
                 PAGE_AT,
-                Register::RAX
+                Register::RAX,
+                None
             )
             .is_ok()
         );
         // Runs out of bytes.
-        assert!(build(&code[..3], AT, PAGE_AT, Register::RAX).is_err());
+        assert!(build(&code[..3], AT, PAGE_AT, Register::RAX, None).is_err());
         assert_eq!(register("R13"), Some(Register::R13));
         assert_eq!(register("eax"), None);
     }

@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
-import { api, type NewWatch, type ValueType, type VarItem, type WatchItem, type WatchPatch } from '../api'
+import { ref, watch } from 'vue'
+import { api, type CatchWhen, type NewWatch, type Preset, type ValueType, type VarItem, type WatchItem, type WatchPatch } from '../api'
 import { useSavedFiles } from '../composables/savedFiles'
 import { isText, pointerExpr } from '../format'
 import { reconcile, usePoll } from '../poll'
@@ -29,11 +29,57 @@ export const useWatchStore = defineStore('watch', () => {
   function start() {
     stop()
     void poll.start()
+    void loadPresets()
   }
   function stop() {
     poll.stop()
     items.value = []
     vars.value = []
+    presets.value = []
+    recording.value = null
+  }
+
+  // Edit presets (Unity browser writes applied together) live with the list: attach clears
+  // them, a saved list keeps them. Not polled: only these calls and loading a list change them.
+  const presets = ref<Preset[]>([])
+  /** The preset the browser's writes are added to, while one is being recorded. */
+  const recording = ref<string | null>(null)
+  async function loadPresets() {
+    if (!daemon.has('unity') || !daemon.proc) {
+      presets.value = []
+      return
+    }
+    try {
+      presets.value = await api.presets()
+      if (recording.value && !presets.value.some((p) => p.name === recording.value)) recording.value = null
+    } catch (e) {
+      session.report(e)
+    }
+  }
+  watch(
+    () => daemon.proc?.pid,
+    () => {
+      recording.value = null
+      void loadPresets()
+    },
+  )
+  const presetCall = (fn: () => Promise<unknown>) =>
+    session.withReload(loadPresets)(fn, 'unity')
+  const setPreset = (p: Preset) => presetCall(() => api.setPreset(p.name, p.edits))
+  const deletePreset = (name: string) => presetCall(() => api.deletePreset(name))
+  /** Adds a browser write to the preset being recorded (a later write to the same path
+   * replaces it); throws when the daemon refuses it. */
+  async function record(path: string, value: string) {
+    const p = presets.value.find((x) => x.name === recording.value)
+    if (!p) return
+    const edits = p.edits.filter((e) => e.path !== path)
+    const at = p.edits.findIndex((e) => e.path === path)
+    edits.splice(at < 0 ? edits.length : at, 0, { path, value })
+    try {
+      await api.setPreset(p.name, edits)
+    } finally {
+      await loadPresets()
+    }
   }
 
   const reload = session.withReload(load)
@@ -107,11 +153,11 @@ export const useWatchStore = defineStore('watch', () => {
   const restoreVar = (v: VarItem, pid: number | undefined) =>
     mutate(async () => {
       if (daemon.proc?.pid !== pid) return
-      if (v.catch) await api.setCatch(v.name, v.catch.code, v.catch.register)
+      if (v.catch) await api.setCatch(v.name, v.catch.code, v.catch.register, v.catch.when)
       else await api.setVar(v.name, v.base, v.offsets)
     })
-  const setCatch = (name: string, code: string, register: string) =>
-    mutate(() => api.setCatch(name, code, register))
+  const setCatch = (name: string, code: string, register: string, when?: CatchWhen | null) =>
+    mutate(() => api.setCatch(name, code, register, when))
   const installCatch = (name: string) => mutate(() => api.installCatch(name))
   const uninstallCatch = (name: string) => mutate(() => api.uninstallCatch(name))
   const save = (name: string) =>
@@ -119,12 +165,16 @@ export const useWatchStore = defineStore('watch', () => {
       await api.saveWatch(name.trim())
       await loadFiles()
     })
-  const loadFile = (name: string) => mutate(() => api.loadWatch(name))
+  const loadFile = (name: string) =>
+    mutate(async () => {
+      await api.loadWatch(name)
+      await loadPresets()
+    })
   const deleteFile = (name: string) =>
     mutate(async () => {
       await api.deleteFile('watch', name)
       await loadFiles()
     })
 
-  return { items, vars, added, addedNote, addMany, setVar, deleteVar, restoreVar, setCatch, installCatch, uninstallCatch, files, filesError, start, stop, load, loadFiles, add, put, patch, remove, restore, arrange, save, loadFile, deleteFile }
+  return { items, vars, presets, recording, loadPresets, setPreset, deletePreset, record, added, addedNote, addMany, setVar, deleteVar, restoreVar, setCatch, installCatch, uninstallCatch, files, filesError, start, stop, load, loadFiles, add, put, patch, remove, restore, arrange, save, loadFile, deleteFile }
 })

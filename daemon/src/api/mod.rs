@@ -28,6 +28,7 @@ mod memory;
 mod pointers;
 #[cfg(feature = "debugger")]
 mod trace;
+mod unity;
 
 const BODY_LIMIT: usize = 64 << 10;
 const MAX_FAILURES: u32 = 10;
@@ -174,6 +175,7 @@ const FEATURE_ROUTES: &[(&[Feature], Routes)] = &[
     (&[Feature::Trace], trace::routes),
     #[cfg(feature = "debugger")]
     (&[Feature::Catchers], catchers::routes),
+    (&[Feature::Unity], unity::routes),
 ];
 
 /// Whether `host` (from a Host header, port stripped) names this machine on the LAN rather
@@ -247,6 +249,8 @@ pub fn router(
     web: Option<&Path>,
     features: Features,
 ) -> Router {
+    engine.set_unity(features.has(Feature::Unity));
+    engine.set_asset_engines(crate::engines::enabled(features));
     let app = App {
         engine,
         features,

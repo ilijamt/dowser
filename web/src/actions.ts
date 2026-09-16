@@ -14,6 +14,8 @@ export const SECTIONS: Record<Tool, string> = {
   memory: 'memory-viewer',
   pointers: 'pointer-scan',
   trace: 'trace',
+  unity: 'unity-classes',
+  assets: 'game-assets',
 }
 
 /** Which cross-card actions the daemon supports; buttons and actions check these. */
@@ -26,6 +28,9 @@ export const can = {
   },
   get trace() {
     return useDaemonStore().has('trace')
+  },
+  get unity() {
+    return useDaemonStore().has('unity')
   },
   get catch() {
     const d = useDaemonStore()

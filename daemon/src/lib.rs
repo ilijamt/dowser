@@ -2,8 +2,10 @@ pub mod api;
 #[cfg(feature = "debugger")]
 pub mod disasm;
 pub mod engine;
+pub mod engines;
 pub mod features;
 pub mod files;
+pub mod il2cpp;
 #[cfg(feature = "debugger")]
 pub mod inject;
 pub mod location;

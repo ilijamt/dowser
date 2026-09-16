@@ -75,6 +75,9 @@ pub struct Frame {
     pub address: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r#static: Option<String>,
+    /// Where it was on the stack, as a catcher's condition names it (`[rsp+0x28]`), seen
+    /// after the instruction ran: the same before it unless it moves rsp (push, call).
+    pub at: String,
 }
 
 #[derive(Serialize)]
@@ -249,9 +252,15 @@ impl Engine {
                                 frames: s
                                     .frames
                                     .iter()
-                                    .map(|&a| Frame {
+                                    .zip(&s.offsets)
+                                    .map(|(&a, &o)| Frame {
                                         address: fmt_addr(a),
                                         r#static: frame_names.get(&a).cloned(),
+                                        at: if o == 0 {
+                                            "[rsp]".into()
+                                        } else {
+                                            format!("[rsp+{o:#x}]")
+                                        },
                                     })
                                     .collect(),
                             })

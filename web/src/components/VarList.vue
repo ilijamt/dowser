@@ -32,6 +32,9 @@ function toggleCode(n: string) {
 const kind = ref<'location' | 'catch'>('location')
 const code = ref('')
 const register = ref('rax')
+// Optional condition: store only when this register or stack slot holds the value.
+const whenWhat = ref('')
+const whenValue = ref('')
 // Catcher definitions always show and stay editable; creating one needs the feature.
 const KINDS = computed(() => [
   { value: 'location', label: 'Address', disabled: false },
@@ -40,7 +43,10 @@ const KINDS = computed(() => [
 const REGISTERS = ['rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15']
 
 const expr = (v: VarItem) => {
-  if (v.catch) return `${v.catch.register} at ${v.catch.code}`
+  if (v.catch) {
+    const c = v.catch
+    return `${c.register} at ${c.code}` + (c.when ? ` when ${c.when.what} = ${c.when.value}` : '')
+  }
   return pointerExpr(v.base, v.offsets)
 }
 const where = (v: VarItem) => {
@@ -64,6 +70,8 @@ function edit(v: VarItem | null) {
   kind.value = v?.catch ? 'catch' : 'location'
   code.value = v?.catch?.code ?? ''
   register.value = v?.catch?.register ?? 'rax'
+  whenWhat.value = v?.catch?.when?.what ?? ''
+  whenValue.value = v?.catch?.when?.value ?? ''
   open.value = true
 }
 
@@ -81,7 +89,8 @@ function onEsc(e: KeyboardEvent) {
 
 async function save() {
   const n = name.value.trim()
-  if (kind.value === 'catch') await w.setCatch(n, code.value.trim(), register.value)
+  const when = whenWhat.value.trim() ? { what: whenWhat.value.trim(), value: whenValue.value.trim() } : null
+  if (kind.value === 'catch') await w.setCatch(n, code.value.trim(), register.value, when)
   else await w.setVar(n, base.value.trim(), offsets.value.split(/[\s,]+/).filter(Boolean))
   if (w.vars.some((v) => v.name === n)) open.value = false
 }
@@ -257,6 +266,32 @@ function used(v: VarItem) {
           <label id="var-reg-label" for="var-reg">Register</label>
           <Select v-model="register" input-id="var-reg" :options="REGISTERS" size="small" />
         </div>
+        <div class="field">
+          <label for="var-when">Only when</label>
+          <InputText
+            id="var-when"
+            v-model="whenWhat"
+            class="mono w-when"
+            size="small"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="e.g. [rsp+0x28] or rdx"
+            aria-describedby="var-hint-catch"
+          />
+        </div>
+        <div v-if="whenWhat.trim()" class="field">
+          <label for="var-equals">Holds</label>
+          <InputText
+            id="var-equals"
+            v-model="whenValue"
+            class="mono w-addr"
+            size="small"
+            required
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="0x… or Module.dll+0x…"
+          />
+        </div>
       </template>
       <div v-if="kind === 'location'" class="field">
         <label for="var-base">Base</label>
@@ -295,10 +330,12 @@ function used(v: VarItem) {
         Offsets work like an entry's: <code>0</code> means "the address stored at the base". Leave them empty to use the
         base address itself.
       </small>
-      <small v-else class="muted hint">
+      <small v-else id="var-hint-catch" class="muted hint">
         A catcher hooks the instruction at the code address and keeps the register's value each time it runs, so the
         variable follows the game's object across restarts. Find the instruction with <em>Find what writes</em>. Install
-        changes the game's code until you uninstall, detach or the game exits.
+        changes the game's code until you uninstall, detach or the game exits. <em>Only when</em> keeps it to one
+        caller of shared code: the return address on the stack (Called from in Find what writes fills it in) or a
+        register holding a value.
       </small>
     </form>
   </div>
@@ -370,6 +407,10 @@ h3 {
 .w-name,
 .w-offs {
   width: 9rem;
+}
+.w-when {
+  width: 11rem;
+  max-width: 100%;
 }
 .w-addr {
   width: 15rem;
