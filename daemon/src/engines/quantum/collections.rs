@@ -8,15 +8,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::components::Components;
-use crate::il2cpp::{Elements, Held, Il2cpp, ListParts, Member, Slot, parse_index, read_ptr};
+use crate::il2cpp::{
+    Elements, Held, Il2cpp, ListParts, MemExt, Member, OBJECT_HEADER, Slot, parse_index, read_ptr,
+};
 use crate::memory::Memory;
 
 /// A collection slot's `ty`: this tag and an index into `Collections::kinds`. Not a
 /// canonical address, so it never names a real `Il2CppType`.
 const TAG: u64 = 0x8000_0001_0000_0000;
 const INDEX_MASK: u64 = 0xffff_ffff;
-/// A struct's fields count a boxed object's header in their offsets.
-const HEADER: u64 = 0x10;
 /// More would not be a collection.
 const MAX_LEN: u64 = 1 << 20;
 
@@ -91,13 +91,8 @@ pub struct Collections {
     layout: Mutex<Option<Layout>>,
 }
 
-fn i32_at(mem: &dyn Memory, at: u64) -> Option<i32> {
-    let mut b = [0u8; 4];
-    (mem.read_at(at, &mut b) == 4).then(|| i32::from_le_bytes(b))
-}
-
 fn len_at(mem: &dyn Memory, at: u64) -> Option<u64> {
-    u64::try_from(i32_at(mem, at)?)
+    u64::try_from(mem.i32_at(at)?)
         .ok()
         .filter(|&n| n <= MAX_LEN)
 }
@@ -236,7 +231,7 @@ impl Components {
         let class = |n: &str| self.class(il, mem, n);
         let off = |k: u64, n: &str| {
             il.field_of(mem, k, n)
-                .and_then(|f| (f.offset as u64).checked_sub(HEADER))
+                .and_then(|f| (f.offset as u64).checked_sub(OBJECT_HEADER))
         };
         let heap = il.field_of(mem, class("Quantum.Core.FrameBase")?, "_heap")?;
         let heap_k = il.pointee_class(mem, heap.ty)?;
@@ -268,7 +263,7 @@ impl Components {
                 free: off(hc, "FreeCount")?,
                 key: off(hc, "KeyOffset")?,
                 entries: off(hc, "Entries")?,
-                state: (state.offset as u64).checked_sub(HEADER)?,
+                state: (state.offset as u64).checked_sub(OBJECT_HEADER)?,
                 in_use,
             })
         };
@@ -290,7 +285,7 @@ impl Components {
     /// Where the `Ptr` at `at` leads in frame `frame`'s heap: the heap's memory plus its
     /// offset; None for a null `Ptr`.
     fn deref(&self, mem: &dyn Memory, l: &Layout, frame: u64, at: u64) -> Option<(u64, u64)> {
-        let off = i32_at(mem, at + l.offset).filter(|&o| o > 0)?;
+        let off = mem.i32_at(at + l.offset).filter(|&o| o > 0)?;
         let heap = read_ptr(mem, frame + l.heap).filter(|&p| p != 0)?;
         let memory = read_ptr(mem, heap + l.memory).filter(|&p| p != 0)?;
         Some((memory, memory + off as u64))
@@ -304,7 +299,7 @@ impl Components {
         memory: u64,
         at: u64,
     ) -> Option<(u64, u64, u64)> {
-        let off = i32_at(mem, at + l.buf_ptr + l.offset).filter(|&o| o > 0)?;
+        let off = mem.i32_at(at + l.buf_ptr + l.offset).filter(|&o| o > 0)?;
         Some((
             len_at(mem, at + l.buf_len)?,
             len_at(mem, at + l.buf_stride)?,
@@ -364,7 +359,7 @@ impl Components {
                 let (cap, stride, data) = self.qbuffer(mem, &l, memory, hc + h.entries)?;
                 let live = (0..used.min(cap))
                     .map(|i| data + i * stride)
-                    .filter(|&e| i32_at(mem, e + h.state).map(i64::from) == Some(h.in_use));
+                    .filter(|&e| mem.i32_at(e + h.state).map(i64::from) == Some(h.in_use));
                 let items = match kind {
                     Kind::Dict { key, value } => {
                         let value_off = len_at(mem, c + h.dict_value)?;

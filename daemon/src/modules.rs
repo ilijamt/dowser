@@ -69,14 +69,22 @@ fn u64_at(b: &[u8], o: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?))
 }
 
-/// The header of a PE or ELF image, from its first page.
-pub fn header(page: &[u8]) -> Option<Header> {
+/// The image format its first bytes claim, by magic alone.
+fn format_of(page: &[u8]) -> Option<Format> {
     if page.starts_with(b"MZ") {
-        pe_header(page)
+        Some(Format::Pe)
     } else if page.starts_with(b"\x7fELF") {
-        elf_header(page)
+        Some(Format::Elf)
     } else {
         None
+    }
+}
+
+/// The header of a PE or ELF image, from its first page.
+pub fn header(page: &[u8]) -> Option<Header> {
+    match format_of(page)? {
+        Format::Pe => pe_header(page),
+        Format::Elf => elf_header(page),
     }
 }
 
@@ -205,9 +213,10 @@ impl Modules {
             let mut page = [0u8; 4096];
             let n = mem.read_at(m.start, &mut page);
             let page = &page[..n];
-            let pe = is_pe(&m.path) && page.starts_with(b"MZ");
-            let elf = page.starts_with(b"\x7fELF");
-            if (pe || elf)
+            // An image by its magic; a PE one only in a file named as one (Wine maps
+            // other files too).
+            m.image = format_of(page).is_some_and(|f| f == Format::Elf || is_pe(&m.path));
+            if m.image
                 && let Some(h) = header(page)
             {
                 if let Some(size) = h.size {
@@ -220,7 +229,6 @@ impl Modules {
                     out.ptr_size = 4;
                 }
             }
-            m.image = pe || elf;
             out.list.push(m);
         }
         Ok(out)

@@ -1,17 +1,17 @@
 //! Named locations: from a static field to a value by field names,
 //! indexes and dictionary keys, read through the runtime's classes on every resolve.
 
-use super::{ClassName, Il2cpp, read, read_u64, u16_at, u32_at, u64_at};
+use super::{
+    ARRAY_DATA, ARRAY_LEN, ClassName, Il2cpp, OBJECT_HEADER, et, read, read_u64, u16_at, u32_at,
+    u64_at,
+};
 use crate::location::{NamePath, Root, Step};
 use crate::memory::Memory;
 
 /// A boxed value type's header, counted in its field offsets.
-const BOXED_HEADER: i64 = 0x10;
+const BOXED_HEADER: i64 = OBJECT_HEADER as i64;
 /// Parents followed when looking a field up.
 const MAX_DEPTH: usize = 16;
-/// An array's length and first element.
-const ARRAY_LEN: u64 = 0x18;
-const ARRAY_DATA: u64 = 0x20;
 
 #[derive(Clone, Copy, Debug)]
 pub struct FieldRef {
@@ -134,11 +134,11 @@ impl Il2cpp {
     /// The class a pointer type (`Foo*`) points at, when that is a struct or class.
     pub fn pointee_class(&self, mem: &dyn Memory, ty: u64) -> Option<u64> {
         let (kind, data) = self.type_kind(mem, ty)?;
-        if kind != 0x0f {
+        if kind != et::PTR {
             return None;
         }
         let (kind, def) = self.type_kind(mem, data)?;
-        matches!(kind, 0x11 | 0x12)
+        matches!(kind, et::VALUETYPE | et::CLASS)
             .then(|| self.def_index(def))
             .flatten()
             .and_then(|i| self.class_ptr(mem, i))
@@ -146,8 +146,8 @@ impl Il2cpp {
 
     /// A struct's size in memory: its instance size less the boxed header.
     pub fn value_size(&self, mem: &dyn Memory, k: u64) -> Option<u64> {
-        read(mem, k + self.layout.instance_size, 4)
-            .map(|b| u32_at(&b, 0) as u64)?
+        self.info(mem, k)?
+            .instance_size
             .checked_sub(BOXED_HEADER as u64)
     }
 
@@ -158,8 +158,8 @@ impl Il2cpp {
             0x02 | 0x04 | 0x05 => 1,
             0x03 | 0x06 | 0x07 => 2,
             0x08 | 0x09 | 0x0c => 4,
-            0x0a | 0x0b | 0x0d | 0x0f | 0x18 | 0x19 => 8,
-            0x11 => {
+            0x0a | 0x0b | 0x0d | et::PTR | 0x18 | 0x19 => 8,
+            et::VALUETYPE => {
                 let k = self.def_index(data).and_then(|i| self.class_ptr(mem, i))?;
                 return self.value_size(mem, k);
             }
@@ -172,7 +172,8 @@ impl Il2cpp {
     /// whose one field is the first element and whose size covers them all. Its element
     /// type, element size and length.
     pub fn fixed_buffer(&self, mem: &dyn Memory, k: u64) -> Option<(u64, u64, u64)> {
-        let (_, name) = self.class_name_at(mem, k)?;
+        let c = self.info(mem, k)?;
+        let name = &c.name.name;
         if !(name.starts_with('<') && name.ends_with(">e__FixedBuffer")) {
             return None;
         }
@@ -214,7 +215,7 @@ impl Il2cpp {
     /// arguments.
     pub fn generic_args(&self, mem: &dyn Memory, ty: u64) -> Option<(ClassName, Vec<u64>)> {
         let (kind, data) = self.type_kind(mem, ty)?;
-        if kind != 0x15 {
+        if kind != et::GENERICINST {
             return None;
         }
         let g = read(mem, data, 16)?;
@@ -246,8 +247,11 @@ impl Il2cpp {
         read_u64(mem, k + self.layout.parent).filter(|&p| p != 0)
     }
 
-    /// A class's name and namespace, read cheaply.
+    /// A class's name and namespace.
     pub fn class_name_at(&self, mem: &dyn Memory, k: u64) -> Option<(String, String)> {
+        if let Some(c) = self.info(mem, k) {
+            return Some((c.name.namespace.clone(), c.name.name.clone()));
+        }
         let b = read(mem, k, self.layout.this as usize + 8)?;
         Some((
             self.cstr(mem, u64_at(&b, self.layout.namespace)),
@@ -255,65 +259,56 @@ impl Il2cpp {
         ))
     }
 
+    /// The name of the class at `k`, when `k` is a class at all.
+    pub fn class_name(&self, mem: &dyn Memory, k: u64) -> Option<ClassName> {
+        Some(self.info(mem, k)?.name.clone())
+    }
+
     /// `Namespace.Name` of the class at `k`, when `k` is a class at all.
     pub fn class_full_name(&self, mem: &dyn Memory, k: u64) -> Option<String> {
-        if !self.is_class(mem, k) {
-            return None;
-        }
-        let (ns, n) = self.class_name_at(mem, k)?;
-        Some(if ns.is_empty() {
-            n
-        } else {
-            format!("{ns}.{n}")
-        })
+        Some(self.info(mem, k)?.name.full())
     }
 
     /// Field `name` of class `k` or one of its parents; `Name` also matches the
-    /// compiler's `<Name>k__BackingField`. Found ones are cached by class and name.
+    /// compiler's `<Name>k__BackingField`. Kept by class and name, misses too, once every
+    /// class on the way is set up.
     pub fn field_of(&self, mem: &dyn Memory, k: u64, name: &str) -> Option<FieldRef> {
         let key = (k, name.to_string());
         if let Some(f) = self.cache.fields.lock().unwrap().get(&key) {
-            return Some(*f);
+            return *f;
         }
-        let l = self.layout;
         let backing = format!("<{name}>k__BackingField");
+        let mut found = None;
+        let mut kept = true;
         let mut c = k;
         for _ in 0..MAX_DEPTH {
             if c == 0 {
                 break;
             }
-            let b = read(mem, c, l.class_len)?;
-            let fp = u64_at(&b, l.fields);
-            let fc = u16_at(&b, l.field_count) as usize;
-            if fp != 0
-                && fc > 0
-                && let Some(fb) = read(mem, fp, fc * super::FIELD_LEN)
+            let Some(info) = self.info(mem, c) else {
+                kept = false;
+                break;
+            };
+            kept &= self.cache.classes.lock().unwrap().contains_key(&c);
+            if let Some(f) = info
+                .fields
+                .iter()
+                .find(|f| f.name == name || f.name == backing)
             {
-                for f in fb.as_chunks::<{ super::FIELD_LEN }>().0 {
-                    if u64_at(f, 16) != c {
-                        break;
-                    }
-                    let n = self.cstr(mem, u64_at(f, 0));
-                    if n == name || n == backing {
-                        let ty = u64_at(f, 8);
-                        let attrs = read(mem, ty + 8, 4).map_or(0, |a| u32_at(&a, 0) as u16);
-                        let r = FieldRef {
-                            offset: u32_at(f, 24) as i32,
-                            ty,
-                            is_static: attrs & super::FIELD_ATTRIBUTE_STATIC != 0,
-                            class: c,
-                        };
-                        if attrs & super::FIELD_ATTRIBUTE_LITERAL != 0 {
-                            return None;
-                        }
-                        self.cache.fields.lock().unwrap().insert(key, r);
-                        return Some(r);
-                    }
-                }
+                found = (!f.literal).then_some(FieldRef {
+                    offset: f.offset,
+                    ty: f.ty,
+                    is_static: f.is_static,
+                    class: c,
+                });
+                break;
             }
-            c = u64_at(&b, l.parent);
+            c = info.parent;
         }
-        None
+        if kept {
+            self.cache.fields.lock().unwrap().insert(key, found);
+        }
+        found
     }
 
     /// What a slot of type `ty` holds.
@@ -321,17 +316,17 @@ impl Il2cpp {
         let Some((kind, data)) = self.type_kind(mem, ty) else {
             return Held::Value;
         };
+        use et::*;
         match kind {
-            // string, class, array, genericinst of a class, object, szarray
-            0x0e | 0x12 | 0x14 | 0x1c | 0x1d => Held::Object,
-            0x15 => {
+            STRING | CLASS | ARRAY | OBJECT | SZARRAY => Held::Object,
+            GENERICINST => {
                 let def = read_u64(mem, data).unwrap_or(0);
                 match self.type_kind(mem, def).map(|t| t.0) {
-                    Some(0x12) => Held::Object,
+                    Some(CLASS) => Held::Object,
                     _ => Held::Value,
                 }
             }
-            0x11 => match self.def_index(data).and_then(|i| self.class_ptr(mem, i)) {
+            VALUETYPE => match self.def_index(data).and_then(|i| self.class_ptr(mem, i)) {
                 // An enum has no fields to follow.
                 Some(k) if !self.is_enum(mem, k) => Held::Struct(k),
                 _ => Held::Value,
@@ -341,9 +336,9 @@ impl Il2cpp {
     }
 
     fn is_enum(&self, mem: &dyn Memory, k: u64) -> bool {
-        read_u64(mem, k + self.layout.parent)
-            .and_then(|p| self.class_name_at(mem, p))
-            .is_some_and(|(ns, n)| ns == "System" && n == "Enum")
+        self.info(mem, k)
+            .and_then(|c| self.info(mem, c.parent))
+            .is_some_and(|p| p.name.namespace == "System" && p.name.name == "Enum")
     }
 
     /// The object a slot points at, and its class.
@@ -394,10 +389,11 @@ impl Il2cpp {
 
     /// Element `i` of the array object `arr`.
     fn element(&self, mem: &dyn Memory, arr: u64, i: u64, ctx: u64) -> Option<Slot> {
-        let ak = read_u64(mem, arr)?;
-        let ek = read_u64(mem, ak + self.layout.element_class).filter(|&k| k != 0)?;
-        let size = read(mem, ak + self.layout.element_size, 4).map(|b| u32_at(&b, 0) as u64)?;
+        let (ek, size) = self.info(mem, read_u64(mem, arr)?)?.element;
         let len = read_u64(mem, arr + ARRAY_LEN)?;
+        if ek == 0 {
+            return None;
+        }
         (i < len && size > 0).then(|| Slot {
             addr: arr + ARRAY_DATA + i * size,
             ty: self.class_type(ek),
@@ -423,26 +419,28 @@ impl Il2cpp {
         self.step_in(mem, at, step).map(|(s, _)| s)
     }
 
-    /// One step from `at`, and the object the new slot lies in when the step entered one
-    /// (None when it stays in the same object, e.g. a struct field).
-    pub fn step_in(&self, mem: &dyn Memory, at: Slot, step: &Step) -> Option<(Slot, Option<u64>)> {
+    /// One step from `at`, and where the new slot lies relative to objects.
+    pub fn step_in(&self, mem: &dyn Memory, at: Slot, step: &Step) -> Option<(Slot, Holder)> {
         match step {
             Step::Field(name) => {
                 let (base, k, holder) = match self.held_at(mem, at) {
                     Held::Object => {
                         let (obj, k) = self.object_in(mem, at)?;
-                        (obj as i64, k, Some(obj))
+                        (obj as i64, k, Holder::Object(obj))
                     }
-                    Held::Struct(k) => (at.addr as i64 - BOXED_HEADER, k, None),
+                    Held::Struct(k) => (at.addr as i64 - BOXED_HEADER, k, Holder::Same),
                     Held::Value => return None,
                 };
                 let Some(f) = self.field_of(mem, k, name) else {
-                    // Engine members live outside the object: no holder for copies.
                     let s = self.ext()?.field(self, mem, at.ctx, base as u64, k, name)?;
-                    return Some((s, Some(0)));
+                    let h = match holder {
+                        Holder::Object(obj) => Holder::Member(obj),
+                        _ => Holder::Outside,
+                    };
+                    return Some((s, h));
                 };
                 if f.is_static {
-                    return Some((self.static_slot(mem, k, name)?, Some(0)));
+                    return Some((self.static_slot(mem, k, name)?, Holder::Outside));
                 }
                 Some((
                     Slot {
@@ -456,7 +454,7 @@ impl Il2cpp {
             }
             Step::Index(key) => {
                 if let Some(e) = self.ext().filter(|e| e.owns(at.ty)) {
-                    return Some((e.index(self, mem, at, key)?, Some(0)));
+                    return Some((e.index(self, mem, at, key)?, Holder::Outside));
                 }
                 let held = self.held_at(mem, at);
                 if let Held::Struct(k) = held {
@@ -468,15 +466,14 @@ impl Il2cpp {
                         ctx: at.ctx,
                         direct: false,
                     };
-                    return Some((s, None));
+                    return Some((s, Holder::Same));
                 }
                 if held != Held::Object {
                     return None;
                 }
                 let (obj, k) = self.object_in(mem, at)?;
-                let (ns, name) = self.class_name_at(mem, k)?;
-                let generic = ns == "System.Collections.Generic";
-                if generic && name == "Dictionary`2" {
+                let c = self.info(mem, k)?;
+                if c.is_generic("Dictionary`2") {
                     let d = self.dict(mem, obj).ok()?;
                     let i = d.find_key(mem, key)?;
                     return Some((
@@ -486,11 +483,11 @@ impl Il2cpp {
                             ctx: at.ctx,
                             direct: false,
                         },
-                        Some(d.array),
+                        Holder::Object(d.array),
                     ));
                 }
                 let i = parse_index(key)?;
-                if generic && name == "List`1" {
+                if c.is_generic("List`1") {
                     let items = self.field_of(mem, k, "_items")?;
                     let size = self.field_of(mem, k, "_size")?;
                     let n = read(mem, obj + size.offset as u64, 4).map(|b| u32_at(&b, 0))?;
@@ -498,10 +495,10 @@ impl Il2cpp {
                         return None;
                     }
                     let arr = read_u64(mem, obj + items.offset as u64).filter(|&a| a != 0)?;
-                    return Some((self.element(mem, arr, i, at.ctx)?, Some(arr)));
+                    return Some((self.element(mem, arr, i, at.ctx)?, Holder::Object(arr)));
                 }
-                if name.ends_with("[]") {
-                    return Some((self.element(mem, obj, i, at.ctx)?, Some(obj)));
+                if c.is_array() {
+                    return Some((self.element(mem, obj, i, at.ctx)?, Holder::Object(obj)));
                 }
                 None
             }
@@ -511,29 +508,25 @@ impl Il2cpp {
     /// An object's size in bytes: an array's header and elements, or the class's instance
     /// size.
     pub fn object_size(&self, mem: &dyn Memory, obj: u64) -> Option<u64> {
-        let k = read_u64(mem, obj)?;
-        let (_, name) = self.class_name_at(mem, k)?;
-        if name.ends_with("[]") {
-            let size = read(mem, k + self.layout.element_size, 4).map(|b| u32_at(&b, 0) as u64)?;
-            return Some(ARRAY_DATA + read_u64(mem, obj + ARRAY_LEN)? * size);
+        let c = self.info(mem, read_u64(mem, obj)?)?;
+        if c.is_array() {
+            return Some(ARRAY_DATA + read_u64(mem, obj + ARRAY_LEN)? * c.element.1);
         }
-        read(mem, k + self.layout.instance_size, 4).map(|b| u32_at(&b, 0) as u64)
+        Some(c.instance_size)
     }
 
     /// A `List<T>`: its items array, element count and the offsets of `_size` and
     /// `_version` in the list object.
     pub fn list_parts(&self, mem: &dyn Memory, obj: u64) -> Option<ListParts> {
         let k = read_u64(mem, obj)?;
-        let (ns, name) = self.class_name_at(mem, k)?;
-        if ns != "System.Collections.Generic" || name != "List`1" {
+        if !self.info(mem, k)?.is_generic("List`1") {
             return None;
         }
         let items = self.field_of(mem, k, "_items")?.offset as u64;
         let size = self.field_of(mem, k, "_size")?.offset as u64;
         let version = self.field_of(mem, k, "_version").map(|f| f.offset as u64);
         let array = read_u64(mem, obj + items).filter(|&a| a != 0)?;
-        let ak = read_u64(mem, array)?;
-        let element = read(mem, ak + self.layout.element_size, 4).map(|b| u32_at(&b, 0) as u64)?;
+        let element = self.info(mem, read_u64(mem, array)?)?.element.1;
         Some(ListParts {
             data: array + ARRAY_DATA,
             count: read(mem, obj + size, 4).map(|b| u32_at(&b, 0) as u64)?,
@@ -544,8 +537,60 @@ impl Il2cpp {
         })
     }
 
+    /// Follows a path (its variable already joined in) from its root, which `roots`
+    /// names: the one walker of named paths, for locations and the browser alike.
+    pub fn resolve_path(
+        &self,
+        mem: &dyn Memory,
+        path: &NamePath,
+        roots: &dyn Roots,
+    ) -> Result<Walk, WalkError> {
+        let root = |m: String| WalkError::Root(m);
+        let mut at = match &path.root {
+            Root::Static { class, field } => {
+                let i = roots
+                    .class_index(class)
+                    .ok_or_else(|| root(format!("no class {class:?} (or more than one)")))?;
+                let k = self
+                    .class_ptr(mem, i)
+                    .ok_or_else(|| root(format!("{class} is not loaded yet")))?;
+                self.static_slot(mem, k, field).ok_or_else(|| {
+                    root(format!(
+                        "{class} has no static field {field} with storage yet"
+                    ))
+                })?
+            }
+            Root::Object(obj) => self
+                .object_slot(mem, *obj)
+                .ok_or_else(|| root(format!("no object at 0x{obj:x}")))?,
+            Root::Asset(key) => roots.asset(key).map_err(root)?,
+            Root::Var(_) => return Err(root("the path has no start".into())),
+        };
+        let mut holder = None;
+        let mut member = None;
+        for (i, s) in path.steps.iter().enumerate() {
+            let (next, h) = self.step_in(mem, at, s).ok_or(WalkError::Step(i))?;
+            match h {
+                Holder::Same => {}
+                Holder::Object(o) => holder = Some(o),
+                Holder::Outside => holder = None,
+                Holder::Member(o) => {
+                    holder = None;
+                    member = Some((o, i));
+                }
+            }
+            at = next;
+        }
+        Ok(Walk {
+            slot: at,
+            holder,
+            member,
+        })
+    }
+
     /// Follows a path with a static or object root (no assets); `class` finds a class's
     /// table index by name.
+    #[cfg(test)]
     pub fn walk(
         &self,
         mem: &dyn Memory,
@@ -555,8 +600,8 @@ impl Il2cpp {
         self.walk_with(mem, path, class, &|_| None)
     }
 
-    /// Follows a path; `asset` gives the slot holding an asset's object (`@name`), from
-    /// the game's asset engine.
+    /// `walk`, with `asset` giving the slot holding an asset's object (`@name`).
+    #[cfg(test)]
     pub fn walk_with(
         &self,
         mem: &dyn Memory,
@@ -564,20 +609,61 @@ impl Il2cpp {
         class: impl Fn(&str) -> Option<usize>,
         asset: &dyn Fn(&str) -> Option<Slot>,
     ) -> Option<Slot> {
-        let mut at = match &path.root {
-            Root::Static { class: c, field } => {
-                let k = self.class_ptr(mem, class(c)?)?;
-                self.static_slot(mem, k, field)?
+        struct Fns<'a, C>(C, &'a dyn Fn(&str) -> Option<Slot>);
+        impl<C: Fn(&str) -> Option<usize>> Roots for Fns<'_, C> {
+            fn class_index(&self, name: &str) -> Option<usize> {
+                (self.0)(name)
             }
-            Root::Object(obj) => self.object_slot(mem, *obj)?,
-            Root::Asset(key) => asset(key)?,
-            Root::Var(_) => return None,
-        };
-        for s in &path.steps {
-            at = self.step(mem, at, s)?;
+            fn asset(&self, key: &str) -> Result<Slot, String> {
+                (self.1)(key).ok_or_else(|| format!("no asset {key}"))
+            }
         }
-        Some(at)
+        self.resolve_path(mem, path, &Fns(class, asset))
+            .ok()
+            .map(|w| w.slot)
     }
+}
+
+/// Where a step leaves a path relative to the objects it went through, for copies: an
+/// edit there is copied to the same place in the copies of the object holding it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holder {
+    /// In the same object as before (a struct field, a fixed buffer's element).
+    Same,
+    /// In this object (its field, this array's element).
+    Object(u64),
+    /// In no object: static storage, an engine's own storage.
+    Outside,
+    /// In an engine member taken on this object (a Quantum frame's components), which
+    /// lies outside it.
+    Member(u64),
+}
+
+/// What a path's roots are: classes by name, and assets by id or name.
+pub trait Roots {
+    /// A class's table index, by `Namespace.Name` or a bare name only one class has.
+    fn class_index(&self, name: &str) -> Option<usize>;
+    /// The slot holding asset `key`'s object (`@key`).
+    fn asset(&self, key: &str) -> Result<Slot, String>;
+}
+
+/// Where a path led.
+#[derive(Clone, Copy, Debug)]
+pub struct Walk {
+    pub slot: Slot,
+    /// The object the slot lies in; None in static storage or an engine's own.
+    pub holder: Option<u64>,
+    /// The last engine member on the way: the object it was taken on and its step's
+    /// index. Copies are then that member in every object of the same class.
+    pub member: Option<(u64, usize)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WalkError {
+    /// The root does not resolve, and why.
+    Root(String),
+    /// Step `n` (from 0) leads nowhere: null, missing or past the end.
+    Step(usize),
 }
 
 pub fn parse_index(s: &str) -> Option<u64> {

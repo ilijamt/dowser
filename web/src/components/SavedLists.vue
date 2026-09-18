@@ -4,33 +4,27 @@ import Button from 'openvue/button'
 import InputText from 'openvue/inputtext'
 import Popover from 'openvue/popover'
 import Select from 'openvue/select'
-import { api, type SavedFile, type SavedKind } from '../api'
+import type { SavedKind } from '../api'
 import { useDaemonStore } from '../stores/daemon'
-import { useSessionStore } from '../stores/session'
 import { useGuard } from '../composables/guard'
 import { refocus } from '../composables/refocus'
+import type { SavedLists } from '../composables/savedFiles'
 
 // The saved lists of the attached game on the Deck behind one "Saved lists" button: save,
 // load, delete, and copies on this device (download, upload). The default slot adds more
 // list actions (the pointer scan's compare).
 const props = defineProps<{
-  kind: SavedKind
-  files: SavedFile[]
-  /** Why saving is unavailable, if it is. */
-  error: string
+  /** The store's saved lists of one kind (`useSavedFiles`). */
+  lists: SavedLists
   /** Something to save: shows the save form. */
   canSave: boolean
   saveLabel: string
-  /** Fills the save name when it changes (the list the current one came from). */
-  suggest?: string | null
   loadLabel: string
   loadTitle: string
   disabled?: boolean
   /** What loading replaces, to confirm first; empty loads at once. */
   replaces?: string
 }>()
-const emit = defineEmits<{ save: [name: string]; load: [name: string]; remove: [name: string]; uploaded: [] }>()
-const session = useSessionStore()
 const daemon = useDaemonStore()
 const name = ref('')
 const saveName = ref('')
@@ -38,9 +32,7 @@ const picker = ref<HTMLInputElement>()
 const pop = ref<InstanceType<typeof Popover> | null>(null)
 const open = ref(false)
 
-const ID = `saved-${props.kind}`
-// Errors show at the card's own controls.
-const place = props.kind === 'scans' ? 'scan' : props.kind
+const ID = `saved-${props.lists.kind}`
 const ACCEPT: Record<SavedKind, string> = {
   watch: '.json,application/json',
   pointers: '.txt,text/plain',
@@ -49,21 +41,22 @@ const ACCEPT: Record<SavedKind, string> = {
 const game = computed(() => daemon.proc?.name ?? '')
 
 // The list this one was last loaded from or saved to; "Save to" puts it back there in one step.
-const current = ref(props.suggest ?? '')
-const resave = computed(() => (props.files.some((f) => f.name === current.value) ? current.value : ''))
+const resave = computed(() => {
+  const c = props.lists.current
+  return props.lists.files.some((f) => f.name === c) ? c : ''
+})
 watch(
-  () => props.suggest,
-  (s) => {
-    if (s) saveName.value = current.value = s
+  () => props.lists.current,
+  (c) => {
+    if (c) saveName.value = c
   },
+  { immediate: true },
 )
-watch(game, () => (current.value = ''))
 
 const { confirm } = useGuard()
 
 function store(n: string) {
-  emit('save', n)
-  current.value = n
+  void props.lists.save(n)
   pop.value?.hide()
 }
 
@@ -71,7 +64,7 @@ function store(n: string) {
 function save(e: SubmitEvent) {
   const n = saveName.value.trim()
   const at = e.submitter ?? (e.currentTarget as HTMLElement)
-  confirm(at, `Replace the saved list ${n}?`, 'Replace', () => store(n), props.files.some((f) => f.name === n))
+  confirm(at, `Replace the saved list ${n}?`, 'Replace', () => store(n), props.lists.files.some((f) => f.name === n))
 }
 
 function load(e: SubmitEvent) {
@@ -82,8 +75,7 @@ function load(e: SubmitEvent) {
     `Load ${n}? It replaces ${props.replaces}.`,
     props.loadLabel,
     () => {
-      emit('load', n)
-      current.value = n
+      void props.lists.load(n)
       pop.value?.hide()
     },
     !!props.replaces,
@@ -97,7 +89,7 @@ const opener = ref<{ $el: HTMLElement } | null>(null)
 let deleting = false
 const afterDelete = () => refocus([document.getElementById(ID), uploadButton.value?.$el, opener.value?.$el], '.p-confirmpopup')
 watch(
-  () => props.files.length,
+  () => props.lists.files.length,
   () => {
     if (deleting) afterDelete()
     deleting = false
@@ -138,26 +130,10 @@ function remove(e: Event) {
   const n = name.value
   confirm(e, `Delete the saved list ${n} from the Deck?`, 'Delete', () => {
     deleting = true
-    emit('remove', n)
+    void props.lists.remove(n)
     name.value = ''
     void nextTick(afterDelete)
   })
-}
-
-async function download() {
-  try {
-    await api.downloadSaved(props.kind, name.value)
-  } catch (e) {
-    session.report(e, place)
-  }
-}
-
-// "Game.exe run 1.json" (a download) is uploaded as "run 1".
-function listName(file: string) {
-  let n = file.replace(/\.(json|txt|scan)$/i, '')
-  const prefix = `${game.value} `
-  if (n.startsWith(prefix)) n = n.slice(prefix.length)
-  return n.replace(/[^A-Za-z0-9 _.-]/g, '_').replace(/^\.+/, '').slice(0, 64) || 'uploaded'
 }
 
 async function upload(e: Event) {
@@ -165,14 +141,8 @@ async function upload(e: Event) {
   const file = input.files?.[0]
   input.value = ''
   if (!file) return
-  const n = listName(file.name)
-  try {
-    await api.uploadSaved(props.kind, n, file)
-    name.value = n
-    emit('uploaded')
-  } catch (err) {
-    session.report(err, place)
-  }
+  const n = await props.lists.upload(file)
+  if (n) name.value = n
 }
 </script>
 
@@ -180,7 +150,7 @@ async function upload(e: Event) {
   <template v-if="game">
     <Button
       ref="opener"
-      :label="files.length ? `Saved lists (${files.length})` : 'Saved lists'"
+      :label="lists.files.length ? `Saved lists (${lists.files.length})` : 'Saved lists'"
       size="small"
       severity="secondary"
       text
@@ -191,7 +161,7 @@ async function upload(e: Event) {
     />
     <Popover :id="`${ID}-pop`" ref="pop" @show="onShow" @hide="onHide">
       <div class="lists" role="group" :aria-label="`Saved lists for ${game}`">
-        <small v-if="error" class="muted">Saving is unavailable: {{ error }}</small>
+        <small v-if="lists.error" class="muted">Saving is unavailable: {{ lists.error }}</small>
         <template v-else>
           <div v-if="canSave && resave" class="row">
             <Button
@@ -217,13 +187,13 @@ async function upload(e: Event) {
             </div>
             <Button type="submit" label="Save" size="small" severity="secondary" :disabled="disabled || !saveName.trim()" />
           </form>
-          <form v-if="files.length" class="row" @submit.prevent="load">
+          <form v-if="lists.files.length" class="row" @submit.prevent="load">
             <div class="field">
               <label :id="`${ID}-label`" :for="ID">Saved for {{ game }}</label>
               <Select
                 v-model="name"
                 :input-id="ID"
-                :options="files"
+                :options="lists.files"
                 option-label="name"
                 option-value="name"
                 placeholder="Pick a list"
@@ -247,7 +217,7 @@ async function upload(e: Event) {
               text
               :disabled="!name"
               title="Save a copy on this device"
-              @click="download"
+              @click="lists.download(name)"
             />
             <Button type="button" label="Delete" size="small" severity="danger" text :disabled="!name" @click="remove" />
           </form>
@@ -271,7 +241,7 @@ async function upload(e: Event) {
     <input
       ref="picker"
       type="file"
-      :accept="ACCEPT[kind]"
+      :accept="ACCEPT[lists.kind]"
       hidden
       @change="upload"
     />

@@ -17,8 +17,8 @@ import StructView from './components/StructView.vue'
 import TracePanel from './components/TracePanel.vue'
 import WatchList from './components/WatchList.vue'
 import NameDialog from './components/NameDialog.vue'
-import type { Feature, TabInfo } from './api'
-import { TYPE_LABELS } from './format'
+import type { TabInfo } from './api'
+import { TYPE_LABELS, count } from './format'
 import { useDaemonStore } from './stores/daemon'
 import { useScanStore } from './stores/scan'
 import { useSessionStore } from './stores/session'
@@ -26,8 +26,7 @@ import { useToolsStore, type Tool } from './stores/tools'
 import { useWatchStore } from './stores/watch'
 import { useTraceStore } from './stores/trace'
 import { useModulesStore } from './stores/modules'
-import { SECTIONS, closeTool, reveal } from './actions'
-import { steady } from './poll'
+import { SECTIONS, can, closeTool, reveal } from './actions'
 import { UNDO_GROUP, forgetUndo, takeUndo, useGuard, type UndoDetail } from './composables/guard'
 import { hints } from './composables/hints'
 import { MOD, isTyping, modKey, overlayOpen, useKeys } from './composables/shortcuts'
@@ -39,29 +38,23 @@ const watchStore = useWatchStore()
 const tools = useToolsStore()
 const trace = useTraceStore()
 
-// `feature`: the daemon feature a tool needs, when not named like it. `unity`: shown in the
+// `offered`: whether the daemon (and the game's engine) offers the tool. `unity`: shown in the
 // Unity group, which says where they come from.
-const TOOLS: { id: Tool; label: string; feature?: Feature; unity?: boolean }[] = [
-  { id: 'memory', label: 'Memory viewer' },
-  { id: 'struct', label: 'Structure', feature: 'memory' },
-  { id: 'trace', label: 'Find what writes' },
-  { id: 'pointers', label: 'Pointer scan' },
-  { id: 'unity', label: 'Classes', unity: true },
-  { id: 'assets', label: 'Assets', feature: 'unity', unity: true },
+const TOOLS: { id: Tool; label: string; offered: () => boolean; unity?: boolean }[] = [
+  { id: 'memory', label: 'Memory viewer', offered: () => can.viewMemory },
+  { id: 'struct', label: 'Structure', offered: () => can.struct },
+  { id: 'trace', label: 'Find what writes', offered: () => can.trace },
+  { id: 'pointers', label: 'Pointer scan', offered: () => can.pointers },
+  { id: 'unity', label: 'Classes', offered: () => can.unityTools, unity: true },
+  { id: 'assets', label: 'Assets', offered: () => can.unityTools, unity: true },
 ]
 const modules = useModulesStore()
 // The Unity tools only for a game whose engine they read (IL2CPP); loaded only then.
 const engine = computed(() => modules.engine)
 const engineLabel = computed(() => (engine.value ? [engine.value.name, engine.value.runtime].filter(Boolean).join(' ') : ''))
-const il2cpp = computed(() => !!engine.value?.tools)
 const UnityPanel = defineAsyncComponent(() => import('./components/UnityPanel.vue'))
 const GameAssets = defineAsyncComponent(() => import('./components/GameAssets.vue'))
-const offered = computed(() =>
-  TOOLS.filter((t) => {
-    const f = t.feature ?? (t.id as Feature)
-    return daemon.has(f) && (f !== 'unity' || il2cpp.value)
-  }),
-)
+const offered = computed(() => TOOLS.filter((t) => t.offered()))
 const toolGroups = computed(() =>
   [
     { id: 'tools', label: 'Tools', items: offered.value.filter((t) => !t.unity) },
@@ -76,7 +69,7 @@ const toggleTool = (t: Tool) => (tools.open[t] ? closeTool(t) : void reveal(t))
 
 const picker = computed(() => s.picking || !daemon.proc)
 const proc = computed(() => daemon.proc)
-const tabs = steady(() => daemon.status?.tabs ?? [])
+const tabs = computed(() => scan.tabs)
 
 const { confirm } = useGuard()
 const toast = useToast()
@@ -86,7 +79,7 @@ const paused = computed(() => s.connected && !!proc.value && proc.value.alive !=
 
 function detach(e: Event) {
   const n = frozen.value
-  const lost = n ? `, the address list and ${n} ${n === 1 ? 'freeze' : 'freezes'}` : ' and the address list'
+  const lost = n ? `, the address list and ${count(n, 'freeze')}` : ' and the address list'
   confirm(e, `Detach from ${proc.value?.name}? This drops the results${lost}.`, 'Detach', async () => {
     await daemon.detach()
     watchStore.items = []
@@ -134,11 +127,11 @@ function openPicker() {
 }
 
 const scanLoses = (t: TabInfo) =>
-  t.type ? `Its ${t.count.toLocaleString()} ${t.count === 1 ? 'result is' : 'results are'} lost.` : ''
+  t.type ? `Its ${count(t.count, 'result is', 'results are')} lost.` : ''
 const resultsLost = computed(() => {
-  const s = daemon.status
-  if (!s?.type) return ''
-  return `this tab's ${s.count.toLocaleString()} ${s.count === 1 ? 'result' : 'results'}`
+  const t = scan.info
+  if (!t?.type) return ''
+  return `this tab's ${count(t.count, 'result')}`
 })
 const describe = (t: TabInfo) => (t.type ? `${TYPE_LABELS[t.type]}: ${t.count.toLocaleString()}` : 'new')
 const brief = (t: TabInfo) => (t.type ? t.count.toLocaleString() : 'new')
@@ -244,7 +237,7 @@ watch(
             what="scan"
             :describe="describe"
             :brief="brief"
-            :running="daemon.status?.scanningTab"
+            :running="daemon.job === 'scan' ? daemon.current?.tab : undefined"
             running-title="Scanning"
             kind="search"
             new-title="Another independent search on this process, with its own results"
@@ -256,21 +249,14 @@ watch(
             @close="scan.closeTab"
           />
           <SavedLists
-            v-if="daemon.has('files')"
-            kind="scans"
-            :files="scan.files"
-            :error="scan.filesError"
-            :can-save="!!daemon.status?.type && !scan.busy"
+            v-if="can.files"
+            :lists="scan.saved"
+            :can-save="!!scan.type && !scan.busy"
             save-label="Save these results as"
-            :suggest="scan.file"
             load-label="Load into this tab"
             load-title="Replaces this tab's results"
             :replaces="resultsLost"
             :disabled="daemon.running"
-            @save="scan.saveFile"
-            @load="scan.loadFile"
-            @remove="scan.deleteFile"
-            @uploaded="scan.loadFiles"
           >
             <small class="muted saved-hint">
               Results keep their addresses, so loading them helps mostly while the same game run goes on. After a
@@ -301,12 +287,12 @@ watch(
           </span>
         </nav>
         <div class="tool-cards">
-          <MemoryViewer v-if="daemon.has('memory')" v-show="tools.open.memory" />
-          <StructView v-if="daemon.has('memory')" v-show="tools.open.struct" />
-          <TracePanel v-if="daemon.has('trace')" v-show="tools.open.trace" />
-          <PointerPanel v-if="daemon.has('pointers')" v-show="tools.open.pointers" />
-          <UnityPanel v-if="daemon.has('unity') && il2cpp" v-show="tools.open.unity" />
-          <GameAssets v-if="daemon.has('unity') && il2cpp" v-show="tools.open.assets" />
+          <MemoryViewer v-if="can.viewMemory" v-show="tools.open.memory" />
+          <StructView v-if="can.struct" v-show="tools.open.struct" />
+          <TracePanel v-if="can.trace" v-show="tools.open.trace" />
+          <PointerPanel v-if="can.pointers" v-show="tools.open.pointers" />
+          <UnityPanel v-if="can.unityTools" v-show="tools.open.unity" />
+          <GameAssets v-if="can.unityTools" v-show="tools.open.assets" />
         </div>
       </div>
     </div>

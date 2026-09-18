@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
-import { api, ApiError, type Feature, type Status } from '../api'
+import { api, ApiError, type Feature, type JobKind, type Status } from '../api'
 import { steady, usePoll } from '../poll'
 import { useSessionStore, type ErrorPlace } from './session'
 
@@ -13,44 +13,41 @@ type StatusListener = (s: Status | null) => Promise<void> | void
 export const useDaemonStore = defineStore('daemon', () => {
   const session = useSessionStore()
   const status = ref<Status | null>(null)
-  /** The search tab status reports on; undefined for the first. */
-  const tab = ref<number | undefined>()
   const listeners: StatusListener[] = []
   let failures = 0
-  /** Numbers each refresh, so a slow reply for a tab left meanwhile cannot switch back. */
+  /** Numbers each refresh, so a slow reply cannot overwrite a newer one. */
   let latest = 0
+  /** The listeners of the last refresh, which an action waits for. */
+  let settled: Promise<unknown> = Promise.resolve()
 
   const proc = steady(() => status.value?.process ?? null)
-  /** The running job, if any: a scan in any tab, a pointer job or a trace. */
-  const job = computed(() => status.value?.job ?? null)
-  const running = computed(() => !!job.value)
-  const scanning = computed(() => !!status.value?.scanning)
-  const progress = computed(() => status.value?.progress ?? 0)
+  /** The running job, if any: a scan in any tab, a pointer job, a trace or a preset. */
+  const current = computed(() => status.value?.job ?? null)
+  /** What the running job is, if any. */
+  const job = computed(() => current.value?.kind ?? null)
+  const running = computed(() => !!current.value)
+  const progress = computed(() => current.value?.progress ?? 0)
+  /** Whether a job of `kind` runs, in tab `tab` when given. */
+  const runs = (kind: JobKind, tab?: number) =>
+    current.value?.kind === kind && (tab === undefined || current.value.tab === tab)
   const features = steady<Feature[]>(() => status.value?.features ?? [])
   const has = (f: Feature) => features.value.includes(f)
 
-  /** Runs after every status refresh (awaited), and with null when polling stops. */
+  /** Runs after every status refresh (not awaited by the poll: a slow listener must not
+   * hold up status), and with null when polling stops. */
   function onStatus(fn: StatusListener) {
     listeners.push(fn)
   }
 
   async function refresh() {
+    if (!session.connected) return
     const seq = ++latest
     try {
-      let s: Status
-      try {
-        s = await api.status(tab.value)
-      } catch (e) {
-        // The tab is gone (attach or detach resets tabs): fall back to the first one.
-        if (!(e instanceof ApiError && e.status === 404)) throw e
-        tab.value = undefined
-        s = await api.status()
-      }
+      const s = await api.status()
       if (seq !== latest) return
       status.value = s
-      tab.value = s.tab
       failures = 0
-      for (const fn of listeners) await fn(s)
+      settled = Promise.allSettled(listeners.map((fn) => fn(s)))
     } catch (e) {
       if (seq !== latest) return
       // The daemon stopped answering (Deck asleep, daemon off): back to the connect form.
@@ -60,16 +57,12 @@ export const useDaemonStore = defineStore('daemon', () => {
     }
   }
 
-  const poll = usePoll(refresh, () => (running.value ? 200 : IDLE_MS), {
-    visibleOnly: true,
-    enabled: () => session.connected,
-  })
+  const poll = usePoll(refresh, () => (running.value ? 200 : IDLE_MS), { visibleOnly: true })
 
   function stop() {
     poll.stop()
     latest++
     status.value = null
-    tab.value = undefined
     failures = 0
     for (const fn of listeners) void fn(null)
   }
@@ -79,9 +72,12 @@ export const useDaemonStore = defineStore('daemon', () => {
     return poll.start()
   }
 
-  /** Refreshes status now and restarts polling, so a job just started is polled at the
-   * job rate at once rather than after the rest of the idle interval. */
-  const pollNow = () => poll.start()
+  /** Refreshes status now (and what listens to it) and restarts polling, so a job just
+   * started is polled at the job rate at once rather than after the rest of the idle interval. */
+  async function pollNow() {
+    await poll.start()
+    await settled
+  }
   const reload = session.withReload(pollNow)
   /** Runs an action, then refreshes status at once; a failure is shown at `at`. */
   function act(fn: () => Promise<unknown>, at: ErrorPlace = '') {
@@ -98,11 +94,12 @@ export const useDaemonStore = defineStore('daemon', () => {
     })
   const setPaused = (paused: boolean) => act(() => api.pause(paused))
   const kill = () => act(() => api.kill())
-  /** Stops the running job, whichever it is. */
-  const stopJob = () => act(() => api.stop())
+  /** Stops the job this page shows running, whichever it is (not one started since); a
+   * failure is shown at `at`. */
+  const stopJob = (at: ErrorPlace = '') => act(() => api.stop(current.value?.id), at)
 
   return {
-    status, tab, proc, job, running, scanning, progress, features,
-    has, onStatus, refresh, pollNow, start, stop, act, attach, detach, setPaused, kill, stopJob,
+    status, proc, current, job, running, progress, features,
+    has, runs, onStatus, refresh, pollNow, start, stop, act, attach, detach, setPaused, kill, stopJob,
   }
 })

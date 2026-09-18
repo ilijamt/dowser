@@ -5,7 +5,9 @@ import Checkbox from 'openvue/checkbox'
 import Dialog from 'openvue/dialog'
 import InputText from 'openvue/inputtext'
 import Message from 'openvue/message'
-import { api, errorText, type GameAsset } from '../api'
+import { errorText } from '../api'
+import { unityApi, type GameAsset } from '../api/unity'
+import { count } from '../format'
 
 // Picks a game asset of one kind (a weapon, an item, ...) by name, from the asset engine
 // that recognised the game. Lists only what the field can take. A click selects; Write
@@ -42,7 +44,7 @@ const kind = computed(() => props.kind || (narrow.value ? guess.value : ''))
 async function load() {
   loading.value = true
   try {
-    const r = await api.unityAssets(kind.value, q.value.trim())
+    const r = await unityApi.assets(kind.value, q.value.trim())
     items.value = r.items
     total.value = r.total
     engine.value = r.engine
@@ -137,7 +139,7 @@ function write() {
         <Checkbox v-model="narrow" binary /> Only {{ words(guess) }} assets, like the current one
       </label>
       <p class="muted small" role="status">
-        {{ total.toLocaleString() }} {{ total === 1 ? 'asset' : 'assets' }}<template v-if="engine"> · {{ engine }}</template
+        {{ count(total, 'asset') }}<template v-if="engine"> · {{ engine }}</template
         ><template v-if="loading"> …</template>
       </p>
       <Message v-if="error" severity="error" :closable="false">{{ error }}</Message>

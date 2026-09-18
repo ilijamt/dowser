@@ -18,7 +18,7 @@ use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::engine::{self, Engine};
-use crate::features::{Feature, Features};
+use crate::features::Feature;
 
 #[cfg(feature = "debugger")]
 mod catchers;
@@ -35,27 +35,44 @@ const MAX_FAILURES: u32 = 10;
 const LOCKOUT: Duration = Duration::from_secs(5 * 60);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub struct ApiError(StatusCode, String);
+/// An error answer: `{"error": message, "code": kind}`, `code` a short stable name
+/// (`engine::Error::code`, or `unauthorized`, `locked_out`, `forbidden`).
+pub struct ApiError(StatusCode, &'static str, String);
+
+impl ApiError {
+    fn bad_request(message: String) -> Self {
+        Self(StatusCode::BAD_REQUEST, "bad_request", message)
+    }
+}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(serde_json::json!({ "error": self.1 }))).into_response()
+        (
+            self.0,
+            Json(serde_json::json!({ "error": self.2, "code": self.1 })),
+        )
+            .into_response()
     }
 }
 
 impl From<engine::Error> for ApiError {
     fn from(e: engine::Error) -> Self {
-        match e {
-            engine::Error::BadRequest(m) => Self(StatusCode::BAD_REQUEST, m),
-            engine::Error::Conflict(m) => Self(StatusCode::CONFLICT, m),
-            engine::Error::NotFound(m) => Self(StatusCode::NOT_FOUND, m),
-        }
+        use engine::Error as E;
+        let status = match &e {
+            E::BadRequest(_) => StatusCode::BAD_REQUEST,
+            E::NotFound(_) => StatusCode::NOT_FOUND,
+            E::Conflict(_) | E::Busy(_) | E::NotAttached | E::ProcessChanged => {
+                StatusCode::CONFLICT
+            }
+            E::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self(status, e.code(), e.message())
     }
 }
 
 impl From<axum::extract::rejection::JsonRejection> for ApiError {
     fn from(e: axum::extract::rejection::JsonRejection) -> Self {
-        Self(StatusCode::BAD_REQUEST, e.body_text())
+        Self::bad_request(e.body_text())
     }
 }
 
@@ -69,7 +86,6 @@ type ApiResult<T> = Result<T, ApiError>;
 #[derive(Clone)]
 struct App {
     engine: Arc<Engine>,
-    features: Features,
     /// None: open mode, no password (switched off in the Decky panel).
     password: Option<Arc<str>>,
     /// Wrong-password count per client; an entry expires 5 minutes after the last failure.
@@ -86,7 +102,7 @@ impl App {
         let e = self.engine.clone();
         tokio::task::spawn_blocking(move || f(&e))
             .await
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "failed", e.to_string()))?
             .map_err(ApiError::from)
     }
 }
@@ -113,6 +129,7 @@ async fn auth(
     if app.failures.get(&ip).unwrap_or(0) >= MAX_FAILURES {
         return ApiError(
             StatusCode::TOO_MANY_REQUESTS,
+            "locked_out",
             "too many wrong passwords; try again in 5 minutes".into(),
         )
         .into_response();
@@ -133,7 +150,12 @@ async fn auth(
         let n = app.failures.get(&ip).unwrap_or(0) + 1;
         app.failures.insert(ip, n);
     }
-    ApiError(StatusCode::UNAUTHORIZED, "wrong or missing password".into()).into_response()
+    ApiError(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "wrong or missing password".into(),
+    )
+    .into_response()
 }
 
 /// `?tab=<id>`: the search tab a route works on; the first tab when left out.
@@ -148,18 +170,20 @@ struct Name {
     name: String,
 }
 
-/// `?tab=&offset=&limit=`: a page of a tab's results or paths.
+/// `?offset=&limit=`: which page of a list. Taken as its own `Query` beside a route's
+/// other parameters: flattened into one, the numbers would not parse from a query string.
 #[derive(Deserialize)]
-struct PageQuery {
-    tab: Option<u32>,
+struct Paging {
     #[serde(default)]
     offset: u64,
-    #[serde(default = "default_limit")]
-    limit: usize,
+    limit: Option<usize>,
 }
 
-fn default_limit() -> usize {
-    100
+impl Paging {
+    /// The limit asked for, `default` without one, never more than `max`.
+    fn limit(&self, default: usize, max: usize) -> usize {
+        self.limit.unwrap_or(default).min(max)
+    }
 }
 
 type Routes = fn() -> Router<App>;
@@ -211,6 +235,7 @@ async fn same_site_only(req: Request, next: Next) -> Response {
     if host.is_empty() || !local_host(strip_port(host)) {
         return ApiError(
             StatusCode::FORBIDDEN,
+            "forbidden",
             "without a password, dowser only answers to an IP address or a local hostname".into(),
         )
         .into_response();
@@ -220,6 +245,7 @@ async fn same_site_only(req: Request, next: Next) -> Response {
         if origin_host != host {
             return ApiError(
                 StatusCode::FORBIDDEN,
+                "forbidden",
                 "without a password, dowser only answers its own UI".into(),
             )
             .into_response();
@@ -243,17 +269,10 @@ async fn cache_headers(req: Request, next: Next) -> Response {
 }
 
 /// `password`: None serves the API without one (open mode).
-pub fn router(
-    engine: Arc<Engine>,
-    password: Option<&str>,
-    web: Option<&Path>,
-    features: Features,
-) -> Router {
-    engine.set_unity(features.has(Feature::Unity));
-    engine.set_asset_engines(crate::engines::enabled(features));
+pub fn router(engine: Arc<Engine>, password: Option<&str>, web: Option<&Path>) -> Router {
+    let features = engine.features();
     let app = App {
         engine,
-        features,
         password: password.map(Into::into),
         failures: moka::sync::Cache::builder()
             .max_capacity(10_000)

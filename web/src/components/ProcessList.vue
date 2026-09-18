@@ -39,7 +39,7 @@ const attach = (pid: number) =>
 // since attaching again would drop its results and address list.
 function pick(p: Proc) {
   if (p.pid === daemon.proc?.pid) s.picking = false
-  else if (!daemon.scanning) void attach(p.pid)
+  else if (!daemon.running) void attach(p.pid)
 }
 const onRow = (e: DataTableRowClickEvent) => pick(e.data as Proc)
 
@@ -92,7 +92,7 @@ onMounted(() => filterInput.value?.$el.focus())
             severity="secondary"
             text
             :aria-label="`Attach to ${data.name}`"
-            :disabled="daemon.scanning || busy('attach')"
+            :disabled="daemon.running || busy('attach')"
             @click="attach(data.pid)"
           />
         </template>

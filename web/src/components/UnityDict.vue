@@ -5,17 +5,23 @@ import Checkbox from 'openvue/checkbox'
 import InputText from 'openvue/inputtext'
 import Message from 'openvue/message'
 import Paginator, { type PageState } from 'openvue/paginator'
-import { api, errorText, type DictAction, type DictEntry, type DictView } from '../api'
+import { errorText } from '../api'
+import { unityApi, type DictAction, type DictEntry, type DictView } from '../api/unity'
 import { addToList } from '../actions'
 import { everyCopy } from '../composables/copies'
 import { useGuard } from '../composables/guard'
 import { usePending } from '../composables/pending'
 import { usePoll } from '../poll'
 import { pageLinks } from '../composables/pointer'
+import { useToolsStore } from '../stores/tools'
+import { useUnityStore } from '../stores/unity'
 import { useWatchStore } from '../stores/watch'
 import DictParts from './DictParts.vue'
+import ErrorNote from './ErrorNote.vue'
 import HelpNote from './HelpNote.vue'
 import { backTo, vFocusSelect } from '../composables/focus'
+import { useInlineEdit } from '../composables/inlineEdit'
+import { count } from '../format'
 
 // A .NET Dictionary held in the field at `at`: its entries by key, edited in place. Keys
 // an enum names but the dictionary lacks are listed as missing, each with Add. `closable`: it
@@ -23,15 +29,28 @@ import { backTo, vFocusSelect } from '../composables/focus'
 const props = defineProps<{ at: string; title: string; closable?: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 const w = useWatchStore()
+const tools = useToolsStore()
+const unity = useUnityStore()
 const { confirm, undoable } = useGuard()
 const { busy, run } = usePending()
 
 const view = ref<DictView | null>(null)
+// The dictionary cannot be read (the path no longer leads to one); edits report at the ErrorNote.
 const error = ref('')
 const showMissing = ref(false)
-// The value being typed, by entry index; the poll leaves that row alone.
-const editing = ref<number | null>(null)
-const draft = ref('')
+// The value being typed, by entry index; the poll leaves that row alone. Enter writes it, Esc
+// or leaving the field drops it.
+const root = ref<HTMLElement | null>(null)
+const valueEdit = useInlineEdit<number>({
+  root: () => root.value,
+  async commit(i, text) {
+    const e = view.value?.items.find((x) => x.index === i)
+    const v = text.trim()
+    if (!e || !v || v === e.value[0]) return
+    return edit('set', e.key, [v], `set${e.index}`, `${props.title}[${e.text}] set to ${v}`)
+  },
+})
+const { editing, draft } = valueEdit
 const newKey = ref<string[]>([])
 const newValue = ref('1')
 const newParts = ref<string[]>([])
@@ -48,7 +67,7 @@ let asked = 0
 async function load() {
   const n = ++asked
   try {
-    const v = await api.unityDict(props.at, first.value, PAGE, q.value.trim())
+    const v = await unityApi.dict(props.at, first.value, PAGE, q.value.trim())
     if (n !== asked) return
     view.value = v
     error.value = ''
@@ -59,7 +78,8 @@ async function load() {
   }
 }
 
-const poll = usePoll(load, 1000, { visibleOnly: true })
+// Not while the Unity card is closed (it stays mounted).
+const poll = usePoll(load, 1000, { visibleOnly: true, active: () => tools.open.unity })
 watch(
   () => props.at,
   () => {
@@ -102,7 +122,7 @@ watch(total, (n) => {
     void load()
   }
 })
-const rows = computed(() => view.value?.entries ?? [])
+const rows = computed(() => view.value?.items ?? [])
 function onPage(e: PageState) {
   first.value = e.first
   void load()
@@ -110,55 +130,36 @@ function onPage(e: PageState) {
 
 const keyFor = (choice: string) => keyParts.value.map((_, j) => (j === named.value ? choice : '0'))
 
-/** Writes, then offers Undo (`undo`: the edit that takes it back) when there is one. */
-async function edit(action: DictAction, key: string[], value: string | null, tag: unknown, undo?: { text: string; action: DictAction; value: string | null }) {
-  const copies = everyCopy.value
+/** Writes, then offers Undo (`undo`: what the toast says) when the edit can be taken back.
+ * False when it failed (an editor stays open). */
+async function edit(action: DictAction, key: string[], value: string[] | null, tag: unknown, undo?: string) {
+  let ok = false
   await run(tag, async () => {
-    try {
-      const r = await api.editUnityDict(props.at, action, key, value, copies)
-      error.value = ''
-      if (undo) {
+    const r = await unity.editDict(props.at, action, key, value, everyCopy.value, 'dict')
+    if (r) {
+      ok = true
+      if (undo && r.undo) {
+        const back = r.undo
         const n = r.changed > 1 ? ` in ${r.changed} copies` : ''
-        undoable(`${undo.text}${n}.`, async () => {
-          try {
-            await api.editUnityDict(props.at, undo.action, key, undo.value, copies)
-          } catch (e) {
-            error.value = errorText(e)
-          }
+        undoable(`${undo}${n}.`, async () => {
+          await back()
           await load()
         })
       }
-    } catch (e) {
-      error.value = errorText(e)
     }
     await load()
   })
+  return ok
 }
 
-// valueText holds the parts separated by ", ": a number, an enum's name, or a flags enum's
-// names (and a hex rest) joined by " | ", which is put back together as a number.
-function partNumbers(e: DictEntry): string[] {
-  const t = e.valueText.split(', ')
-  if (t.length !== valueParts.value.length) return valueParts.value.map(() => '0')
-  const num = (x: string, i: number) => valueParts.value[i].choices.find((c) => c.name === x)?.value ?? x
-  return t.map((x, i) => {
-    if (!x.includes(' | ')) return num(x, i)
-    let v = 0n
-    for (const b of x.split(' | ')) {
-      const n = num(b, i)
-      if (!/^(-?\d+|0x[0-9a-f]+)$/i.test(n)) return x
-      v |= BigInt(n)
-    }
-    return String(v)
-  })
-}
-const joined = (arr: string[]) => valueParts.value.map((_, i) => (arr[i] ?? '').trim() || '0').join(',')
+/** An entry's value parts as numbers; zeros when it is not made of numbers. */
+const partNumbers = (e: DictEntry) => (e.value.length === valueParts.value.length ? [...e.value] : valueParts.value.map(() => '0'))
+const joined = (arr: string[]) => valueParts.value.map((_, i) => (arr[i] ?? '').trim() || '0')
 
 const partsDraft = ref<string[]>([])
 const form = ref<HTMLElement | null>(null)
 function startEdit(e: DictEntry) {
-  editing.value = e.index
-  draft.value = e.value ?? ''
+  valueEdit.start(e.index, e.value[0] ?? '')
   if (multi.value) {
     partsDraft.value = partNumbers(e)
     void nextTick(() => form.value?.querySelector<HTMLInputElement>('input')?.select())
@@ -169,24 +170,14 @@ function leaveForm(ev: FocusEvent) {
 }
 async function saveParts(e: DictEntry) {
   const v = joined(partsDraft.value)
-  const old = joined(partNumbers(e))
   cancelEdit(true)
-  if (v === old) return
-  await edit('set', e.key, v, `set${e.index}`, { text: `${props.title}[${e.text}] set to ${v.replaceAll(',', ', ')}`, action: 'set', value: old })
+  if (v.join() === joined(partNumbers(e)).join()) return
+  await edit('set', e.key, v, `set${e.index}`, `${props.title}[${e.text}] set to ${v.join(', ')}`)
   backTo(root.value, e.index)
 }
-const root = ref<HTMLElement | null>(null)
 function cancelEdit(back = false) {
-  const i = editing.value
-  editing.value = null
-  if (back && i !== null) backTo(root.value, i)
-}
-async function saveEdit(e: DictEntry) {
-  const v = draft.value.trim()
-  cancelEdit(true)
-  if (!v || v === e.value) return
-  await edit('set', e.key, v, `set${e.index}`, { text: `${props.title}[${e.text}] set to ${v}`, action: 'set', value: e.value })
-  backTo(root.value, e.index)
+  if (back) valueEdit.cancel()
+  else editing.value = null
 }
 
 function remove(ev: Event, e: DictEntry) {
@@ -195,18 +186,18 @@ function remove(ev: Event, e: DictEntry) {
   )
 }
 
-const added = (key: string[]) => ({ text: `${key.join(', ')} added to ${props.title}`, action: 'remove' as const, value: null })
+const added = (key: string[]) => `${key.join(', ')} added to ${props.title}`
 
 async function addNew() {
   const key = newKey.value.map((k) => k ?? '')
-  await edit('add', key, multi.value ? joined(newParts.value) : newValue.value.trim(), 'add', added(key))
+  await edit('add', key, multi.value ? joined(newParts.value) : [newValue.value.trim()], 'add', added(key))
 }
 
 const addMissing = (value: string) => {
   const key = keyFor(value)
   const name = keyParts.value[named.value]?.choices.find((c) => c.value === value)?.name ?? value
-  const v = multi.value ? joined(missingParts.value[value] ?? []) : (missingValue.value[value] ?? '1').trim()
-  return edit('add', key, v, `miss${value}`, { ...added(key), text: `${name} added to ${props.title}` })
+  const v = multi.value ? joined(missingParts.value[value] ?? []) : [(missingValue.value[value] ?? '1').trim()]
+  return edit('add', key, v, `miss${value}`, `${name} added to ${props.title}`)
 }
 
 async function addEntryToList(e: DictEntry) {
@@ -222,8 +213,7 @@ async function addEntryToList(e: DictEntry) {
     <header class="toolbar">
       <h4 id="ud-title" class="mono">{{ title }}</h4>
       <span v-if="view" class="muted small">
-        <span class="mono">{{ view.name }}</span> · {{ view.count.toLocaleString() }}
-        {{ view.count === 1 ? 'entry' : 'entries' }}, room for {{ view.capacity.toLocaleString() }}
+        <span class="mono">{{ view.name }}</span> · {{ count(view.count, 'entry', 'entries') }}, room for {{ view.capacity.toLocaleString() }}
       </span>
       <span class="push"></span>
       <Button
@@ -236,7 +226,8 @@ async function addEntryToList(e: DictEntry) {
         @click="emit('close')"
       />
     </header>
-    <Message v-if="error" severity="error" closable @close="error = ''">{{ error }}</Message>
+    <Message v-if="error" severity="error" :closable="false">{{ error }}</Message>
+    <ErrorNote at="dict" />
 
     <template v-if="view">
       <HelpNote lead="Click a value to change it; Enter writes it.">
@@ -301,12 +292,11 @@ async function addEntryToList(e: DictEntry) {
                   size="small"
                   v-focus-select
                   :aria-label="`Value of ${e.text}`"
-                  @keydown.enter.prevent="saveEdit(e)"
-                  @keydown.esc.prevent="cancelEdit(true)"
-                  @blur="cancelEdit()"
+                  @keydown="valueEdit.onKeydown"
+                  @blur="valueEdit.onBlur(e.index)"
                 />
                 <button
-                  v-else-if="e.value !== null || (multi && editable)"
+                  v-else-if="e.value.length === 1 || (multi && editable)"
                   type="button"
                   :data-edit="e.index"
                   class="cell mono"

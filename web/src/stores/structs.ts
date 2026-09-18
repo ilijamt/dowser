@@ -116,10 +116,7 @@ export const useStructStore = defineStore('structs', () => {
     await Promise.all(Object.keys(nodes.value).map(loadNode))
   }
 
-  const poll = usePoll(load, 500, {
-    visibleOnly: true,
-    enabled: () => daemon.has('memory') && tools.open.struct && columns.value.length > 0,
-  })
+  const poll = usePoll(load, 500, { visibleOnly: true, active: () => daemon.has('memory') && tools.open.struct })
   const startPolling = () => void poll.start()
   const stopPolling = () => poll.stop()
 
@@ -215,7 +212,7 @@ export const useStructStore = defineStore('structs', () => {
     const end = start + BigInt(fieldSize(field.type, ptr, field.length))
     const rest = (d?.fields ?? []).filter((x) => {
       const a = parseHex(x.offset) ?? 0n
-      const b = a + BigInt(fieldSize(x.type, 8, x.length))
+      const b = a + BigInt(fieldSize(x.type, ptr, x.length))
       return a !== start && (b <= start || a >= end)
     })
     try {

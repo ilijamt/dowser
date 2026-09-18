@@ -4,9 +4,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
+use dowserd::api;
+use dowserd::engine::{Config, Engine};
 use dowserd::features::{Feature, Features};
 use dowserd::process::{LinuxHost, default_hidden};
-use dowserd::{api, engine::Engine};
 use tokio::signal::unix::{SignalKind, signal};
 
 /// Memory scanner daemon for the Steam Deck, driven over HTTP.
@@ -108,12 +109,17 @@ async fn main() -> ExitCode {
         None => default_hidden(),
     };
     let host = LinuxHost { uid, hidden };
-    let engine = Engine::new(Arc::new(host), workers, args.reserve_mb << 20);
-    if let Some(dir) = args.data.filter(|_| features.has(Feature::Files)) {
-        engine.set_data_dir(dir);
-    }
+    let engine = Engine::new(
+        Arc::new(host),
+        Config {
+            workers,
+            reserve: args.reserve_mb << 20,
+            features,
+            data: args.data,
+        },
+    );
     engine.start_freezer();
-    let router = api::router(engine.clone(), password, web.as_deref(), features);
+    let router = api::router(engine.clone(), password, web.as_deref());
 
     let listener = match tokio::net::TcpListener::bind(args.listen).await {
         Ok(l) => l,

@@ -2,17 +2,16 @@
 import { computed } from 'vue'
 import Button from 'openvue/button'
 import type { ValueType } from '../api'
-import { addToList, can, dissect, findWhat } from '../actions'
+import { addToList, addressActions } from '../actions'
 import { NUMBER_TYPES, TYPE_LABELS, decodeLE, readPointer, toHex } from '../format'
-import { useDaemonStore } from '../stores/daemon'
 import { useModulesStore } from '../stores/modules'
 import { useViewerStore } from '../stores/viewer'
+import AddressButtons from './AddressButtons.vue'
 
 // The memory viewer's selected byte: its region, the bytes read as every number type and
 // as a pointer, with "Add to list" and find what writes.
 const v = useViewerStore()
 const modules = useModulesStore()
-const daemon = useDaemonStore()
 
 const selAddr = computed(() => (v.start === null ? null : v.start + BigInt(v.selected)))
 const selStatic = computed(() => (selAddr.value === null ? null : modules.staticName(selAddr.value)))
@@ -24,6 +23,14 @@ const region = computed(() => {
 
 const decode = (t: ValueType) => decodeLE(v.bytes, v.selected, t)
 const pointer = computed(() => readPointer(v.bytes, v.selected, v.view?.pointerSize ?? 8))
+
+// Watches cover the selected byte.
+const actions = computed(() =>
+  addressActions(selAddr.value === null ? null : toHex(selAddr.value), 'uint8', {
+    only: ['dissect', 'writes', 'accesses'],
+    watchable: v.bytes[v.selected] !== null,
+  }),
+)
 
 function add(t: ValueType) {
   if (selAddr.value !== null) void addToList(modules.baseOf(selAddr.value), t)
@@ -76,32 +83,7 @@ function add(t: ValueType) {
       </tbody>
     </table>
     <div class="trace-btns">
-      <Button
-        label="Dissect"
-        size="small"
-        text
-        :disabled="selAddr === null"
-        title="Open the memory from here as a structure: fields with guessed types"
-        @click="selAddr !== null && dissect(toHex(selAddr))"
-      />
-    </div>
-    <div v-if="can.trace" class="trace-btns">
-      <Button
-        label="Find what writes"
-        size="small"
-        text
-        :disabled="selAddr === null || v.bytes[v.selected] === null || daemon.running"
-        title="Watch this byte for a few seconds and list the instructions that write it"
-        @click="selAddr !== null && findWhat(toHex(selAddr), 'uint8', 'write')"
-      />
-      <Button
-        label="Find what accesses"
-        size="small"
-        text
-        :disabled="selAddr === null || v.bytes[v.selected] === null || daemon.running"
-        title="List the instructions that read or write this byte"
-        @click="selAddr !== null && findWhat(toHex(selAddr), 'uint8', 'access')"
-      />
+      <AddressButtons :actions="actions" />
     </div>
   </aside>
 </template>

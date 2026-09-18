@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import Checkbox from 'openvue/checkbox'
 import InputText from 'openvue/inputtext'
-import type { DictPart } from '../api'
+import type { DictPart } from '../api/unity'
 
 // A dictionary value of several numbers, one field per part: an enum part offers its
 // names, a flags enum is a checkbox per flag (the number is their sum).

@@ -1,15 +1,12 @@
 //! .NET `Dictionary<TKey, TValue>` objects: read
 //! through the runtime's own field and class data, and changed by key.
 
-use super::{Il2cpp, read, read_u64, u32_at, u64_at};
+use super::{ARRAY_DATA, ARRAY_LEN, Il2cpp, OBJECT_HEADER, et, read, read_u64, u32_at, u64_at};
 use crate::memory::Memory;
 use crate::value::{ValueType, format_bytes, parse_bytes};
 
-/// An array object's length and first element.
-const ARRAY_LEN: u64 = 0x18;
-const ARRAY_DATA: u64 = 0x20;
 /// IL2CPP counts a boxed value type's object header in its field offsets.
-const BOXED_HEADER: i32 = 0x10;
+const BOXED_HEADER: i32 = OBJECT_HEADER as i32;
 /// More entries than a dictionary worth editing by hand has.
 const MAX_ENTRIES: usize = 1 << 16;
 
@@ -62,8 +59,6 @@ pub struct Dict {
     buckets: u64,
     /// The entries array object; 0 before the first add.
     pub array: u64,
-    /// Offset of `_entries` in the object.
-    pub entries_field: u64,
     n_buckets: usize,
     pub capacity: usize,
     pub count: usize,
@@ -102,7 +97,7 @@ fn element(kind: u8) -> Option<ValueType> {
 
 /// A plain number's names: `false` and `true` for a bool.
 fn plain_choices(kind: u8) -> Vec<(String, i64)> {
-    if kind == 0x02 {
+    if kind == et::BOOLEAN {
         vec![("false".into(), 0), ("true".into(), 1)]
     } else {
         Vec::new()
@@ -259,6 +254,31 @@ impl Shape {
             .collect()
     }
 
+    /// A key as the editor names an entry: its parts, or the raw bytes in hex when it has
+    /// none (a reference, such as a string), so entries with such keys can still be set.
+    pub fn key_parts(&self, b: &[u8]) -> Vec<String> {
+        if self.parts.is_empty() {
+            return vec![self.text(b)];
+        }
+        self.numbers(b)
+    }
+
+    /// The bytes of a key given as `key_parts` gives it.
+    pub fn encode_key(&self, parts: &[String]) -> Result<Vec<u8>, String> {
+        if let ([hex], true) = (parts, self.parts.is_empty()) {
+            let b = hex
+                .split_whitespace()
+                .map(|x| u8::from_str_radix(x, 16))
+                .collect::<Result<Vec<u8>, _>>()
+                .map_err(|_| format!("a {} key is given as its bytes in hex", self.name))?;
+            if b.len() != self.size {
+                return Err(format!("a {} key is {} bytes", self.name, self.size));
+            }
+            return Ok(b);
+        }
+        self.encode(parts)
+    }
+
     /// The bytes for one string per part.
     pub fn encode(&self, parts: &[String]) -> Result<Vec<u8>, String> {
         if self.parts.is_empty() {
@@ -296,7 +316,7 @@ fn net_hash(p: &Part, b: &[u8]) -> Option<u32> {
         ValueType::Int8 => (v as i32 ^ ((v as i32) << 8)) as u32,
         ValueType::Int16 => (v as u16 as u32) | ((v as i32) << 16) as u32,
         // char: value | value << 16; ushort: the value
-        ValueType::Uint16 if p.kind == 0x03 => (v as u32) | ((v as u32) << 16),
+        ValueType::Uint16 if p.kind == et::CHAR => (v as u32) | ((v as u32) << 16),
         ValueType::Int64 | ValueType::Uint64 => (v as u64 as u32) ^ ((v as u64 >> 32) as u32),
         _ if is_int(p.kind) => v as u32,
         _ => return None,
@@ -342,14 +362,37 @@ impl Shape {
 }
 
 impl Il2cpp {
-    /// A key's or value's shape, from its `Il2CppType` and the room it has in an entry.
+    /// A key's or value's shape, from its `Il2CppType` and the room it has in an entry;
+    /// kept per type and room once the classes it needs are loaded.
     pub fn shape(&self, mem: &dyn Memory, ty: u64, size: usize) -> Shape {
-        let name = self.type_name(mem, ty, 0).0;
+        if let Some(s) = self.cache.shapes.lock().unwrap().get(&(ty, size)) {
+            return s.clone();
+        }
+        let (s, keep) = self.read_shape(mem, ty, size);
+        if keep {
+            self.cache
+                .shapes
+                .lock()
+                .unwrap()
+                .insert((ty, size), s.clone());
+        }
+        s
+    }
+
+    /// An enum's class and its named values, for a value type defined at `def`.
+    fn enum_at(&self, mem: &dyn Memory, def: u64) -> Option<super::EnumValues> {
+        let i = self.def_index(def)?;
+        self.enum_values(mem, self.class_ptr(mem, i)?, i)
+    }
+
+    /// `shape`, and whether it may be kept: not when a class it needs is not loaded yet.
+    fn read_shape(&self, mem: &dyn Memory, ty: u64, size: usize) -> (Shape, bool) {
+        let name = self.type_of(mem, ty).0;
         let Some((kind, data)) = self.type_kind(mem, ty) else {
-            return Shape::opaque(name, size);
+            return (Shape::opaque(name, size), false);
         };
         if let Some(t) = element(kind) {
-            return Shape {
+            let s = Shape {
                 name,
                 parts: vec![Part {
                     name: "value".into(),
@@ -360,16 +403,32 @@ impl Il2cpp {
                 }],
                 size,
             };
+            return (s, true);
+        }
+        if kind != et::VALUETYPE {
+            return (Shape::opaque(name, size), true);
         }
         // A value type: an enum, or a struct of numbers and enums.
-        let class = (kind == 0x11)
-            .then(|| self.def_index(data))
-            .flatten()
-            .and_then(|i| self.class(mem, i));
-        let Some(c) = class else {
-            return Shape::opaque(name, size);
+        let class = self
+            .def_index(data)
+            .and_then(|i| Some((i, self.class_ptr(mem, i)?)))
+            .and_then(|(i, k)| Some((i, k, self.info(mem, k)?)));
+        let Some((index, k, c)) = class else {
+            return (Shape::opaque(name, size), false);
         };
-        if let Some((k, choices)) = self.enum_values(mem, &c) {
+        (self.value_shape(mem, name, index, k, &c, size), true)
+    }
+
+    fn value_shape(
+        &self,
+        mem: &dyn Memory,
+        name: String,
+        index: usize,
+        k: u64,
+        c: &super::ClassInfo,
+        size: usize,
+    ) -> Shape {
+        if let Some((k, choices)) = self.enum_values(mem, k, index) {
             return match element(k) {
                 Some(t) => Shape {
                     name,
@@ -394,11 +453,7 @@ impl Il2cpp {
             let (k, choices) = if element(k).is_some() {
                 (k, plain_choices(k))
             } else {
-                let e = (k == 0x11)
-                    .then(|| self.def_index(d))
-                    .flatten()
-                    .and_then(|i| self.class(mem, i))
-                    .and_then(|ec| self.enum_values(mem, &ec));
+                let e = (k == et::VALUETYPE).then(|| self.enum_at(mem, d)).flatten();
                 match e {
                     Some(v) => v,
                     None => return Shape::opaque(name, size),
@@ -442,8 +497,8 @@ impl Il2cpp {
     fn dict_layout(&self, mem: &dyn Memory, obj: u64) -> Result<Dict, String> {
         let not = || format!("0x{obj:x} is not a Dictionary object");
         let k = read_u64(mem, obj).ok_or_else(not)?;
-        let c = self.class_at(mem, k).ok_or_else(not)?;
-        if c.name.namespace != "System.Collections.Generic" || c.name.name != "Dictionary`2" {
+        let c = self.info(mem, k).ok_or_else(not)?;
+        if !c.is_generic("Dictionary`2") {
             return Err(format!(
                 "0x{obj:x} is a {}, not a Dictionary",
                 c.name.full()
@@ -489,14 +544,15 @@ impl Il2cpp {
             return Err("this Dictionary has no storage yet (the game has not added to it)".into());
         }
         let ak = read_u64(mem, array).ok_or("the entries array could not be read")?;
-        let l = self.layout;
-        let ek = read_u64(mem, ak + l.element_class).ok_or("the entries array has no class")?;
-        let esize = read(mem, ak + l.element_size, 4)
-            .map(|b| u32_at(&b, 0) as usize)
+        let (ek, esize) = self
+            .info(mem, ak)
+            .ok_or("the entries array has no class")?
+            .element;
+        let esize = Some(esize as usize)
             .filter(|&s| (8..=4096).contains(&s))
             .ok_or("the entries' size is not readable")?;
         let ec = self
-            .class_at(mem, ek)
+            .info(mem, ek)
             .ok_or("the entries' class is not readable")?;
         let entry_field = |n: &str| {
             ec.fields
@@ -534,7 +590,6 @@ impl Il2cpp {
             address: obj,
             klass: k,
             name: format!("Dictionary<{}, {}>", key.name, value.name),
-            entries_field: f.entries,
             f,
             buckets,
             array,
@@ -558,12 +613,25 @@ impl Il2cpp {
 
 /// What to change.
 pub enum Change<'a> {
-    Set { key: &'a [String], value: &'a str },
-    Add { key: &'a [String], value: &'a str },
-    Remove { key: &'a [String] },
+    Set {
+        key: &'a [String],
+        value: &'a [String],
+    },
+    Add {
+        key: &'a [String],
+        value: &'a [String],
+    },
+    Remove {
+        key: &'a [String],
+    },
 }
 
 impl Dict {
+    /// Offset of `_entries` in the object.
+    pub fn entries_field(&self) -> u64 {
+        self.f.entries
+    }
+
     /// Reads the object's own fields again: storage, count, version.
     fn load(&mut self, mem: &dyn Memory) -> Result<(), String> {
         let f = &self.f;
@@ -647,6 +715,12 @@ impl Dict {
         k
     }
 
+    /// The value of the entry with `key` (parts as numbers), when there is one.
+    pub fn value_parts(&self, entries: &[Entry], key: &[String]) -> Option<Vec<String>> {
+        let i = self.find(entries, &self.key.encode_key(key).ok()?)?;
+        Some(self.value.numbers(&entries[i].value))
+    }
+
     fn find(&self, entries: &[Entry], key: &[u8]) -> Option<usize> {
         let id = self.key.identity(key);
         entries.iter().position(|e| self.key.identity(&e.key) == id)
@@ -726,9 +800,9 @@ impl Dict {
         w
     }
 
-    /// A value's text: parts separated by commas, missing parts 0, like a key's.
-    fn value_bytes(&self, s: &str) -> Result<Vec<u8>, String> {
-        let mut parts: Vec<String> = s.split(',').map(|p| p.trim().to_string()).collect();
+    /// A value from its parts, missing parts 0, like a key's.
+    fn value_bytes(&self, parts: &[String]) -> Result<Vec<u8>, String> {
+        let mut parts: Vec<String> = parts.iter().map(|p| p.trim().to_string()).collect();
         if parts.len() < self.value.parts.len() {
             parts.resize(self.value.parts.len(), "0".into());
         }
@@ -748,7 +822,7 @@ impl Dict {
         }
         match *change {
             Change::Set { key, value } => {
-                let k = self.key.encode(key)?;
+                let k = self.key.encode_key(key)?;
                 let i = self
                     .find(entries, &k)
                     .ok_or("that key is not in the dictionary")?;
@@ -776,7 +850,7 @@ impl Dict {
                 Ok(self.rebuild(&all))
             }
             Change::Remove { key } => {
-                let k = self.key.encode(key)?;
+                let k = self.key.encode_key(key)?;
                 let i = self
                     .find(entries, &k)
                     .ok_or("that key is not in the dictionary")?;
@@ -791,6 +865,11 @@ impl Dict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A value's parts, from text separated by commas.
+    fn v(s: &str) -> Vec<String> {
+        s.split(',').map(|p| p.trim().to_string()).collect()
+    }
 
     fn part(name: &str, offset: usize, kind: u8) -> Part {
         Part {
@@ -870,7 +949,6 @@ mod tests {
             },
             buckets: 0x2000,
             array: 0x3000,
-            entries_field: 0x18,
             n_buckets: 7,
             capacity: 7,
             count: entries,
@@ -908,7 +986,7 @@ mod tests {
                 &entries,
                 &Change::Add {
                     key: &k("1", "0"),
-                    value: "9",
+                    value: &v("9"),
                 },
             )
             .unwrap();
@@ -930,7 +1008,7 @@ mod tests {
                 &entries,
                 &Change::Add {
                     key: &k("2", "0"),
-                    value: "1"
+                    value: &v("1")
                 }
             )
             .is_err(),
@@ -948,7 +1026,7 @@ mod tests {
                 &entries,
                 &Change::Set {
                     key: &k("3", "0"),
-                    value: "42",
+                    value: &v("42"),
                 },
             )
             .unwrap();
@@ -965,7 +1043,7 @@ mod tests {
                 &entries,
                 &Change::Add {
                     key: &k("1", "0"),
-                    value: "1"
+                    value: &v("1")
                 }
             )
             .is_err()
@@ -1005,7 +1083,6 @@ mod tests {
             },
             buckets: 0x2000,
             array: 0x3000,
-            entries_field: 0x18,
             n_buckets: 7,
             capacity: 7,
             count: 1,
@@ -1032,17 +1109,17 @@ mod tests {
             value: vec![0; 12],
         }];
         let want = vec![21, 0, 0, 0, 0, 0, 0, 0, 87, 0, 0, 0];
-        assert_eq!(dict.value_bytes("21, 0, 0, 87").unwrap(), want);
+        assert_eq!(dict.value_bytes(&v("21, 0, 0, 87")).unwrap(), want);
         // Missing trailing parts are 0, as for a key.
-        assert_eq!(dict.value_bytes("21").unwrap()[..2], [21, 0]);
-        assert!(dict.value_bytes("1,2,3,4,5").is_err());
+        assert_eq!(dict.value_bytes(&v("21")).unwrap()[..2], [21, 0]);
+        assert!(dict.value_bytes(&v("1,2,3,4,5")).is_err());
         let k = ["3".to_string()];
         let w = dict
             .plan(
                 &entries,
                 &Change::Set {
                     key: &k,
-                    value: "21, 0, 0, 87",
+                    value: &v("21, 0, 0, 87"),
                 },
             )
             .unwrap();
@@ -1053,7 +1130,7 @@ mod tests {
                 &entries,
                 &Change::Add {
                     key: &k,
-                    value: "21, 0, 0, 87",
+                    value: &v("21, 0, 0, 87"),
                 },
             )
             .unwrap();

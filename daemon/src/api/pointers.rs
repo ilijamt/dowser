@@ -7,7 +7,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 
-use super::{ApiResult, App, Body, Name, TabQuery, accepted, created, default_limit, no_content};
+use super::{ApiResult, App, Body, Name, Paging, TabQuery, accepted, created, no_content};
 use crate::engine;
 use crate::pointers;
 use crate::value::ValueType;
@@ -46,15 +46,9 @@ async fn start_pointers(
         .map(accepted)
 }
 
-/// `PageQuery` plus `type`. Not `#[serde(flatten)]`: query strings are untyped, and
-/// flattened numbers do not parse from them.
 #[derive(Deserialize)]
 struct PathQuery {
     tab: Option<u32>,
-    #[serde(default)]
-    offset: u64,
-    #[serde(default = "default_limit")]
-    limit: usize,
     /// Reads each path's value as this type.
     #[serde(rename = "type")]
     ty: Option<ValueType>,
@@ -63,10 +57,11 @@ struct PathQuery {
 async fn pointer_paths(
     State(app): State<App>,
     Query(q): Query<PathQuery>,
+    Query(p): Query<Paging>,
 ) -> ApiResult<impl IntoResponse> {
-    let limit = q.limit.min(1000);
+    let limit = p.limit(100, 1000);
     Ok(Json(
-        app.run(move |e| e.pointer_paths(q.tab, q.offset, limit, q.ty))
+        app.run(move |e| e.pointer_paths(q.tab, p.offset, limit, q.ty))
             .await?,
     ))
 }
@@ -113,23 +108,14 @@ async fn delete_pointer_tab(
         .map(no_content)
 }
 
-#[derive(Deserialize)]
-struct TargetQuery {
-    tab: Option<u32>,
-    #[serde(default = "default_targets")]
-    limit: usize,
-}
-
-fn default_targets() -> usize {
-    20
-}
-
 async fn pointer_targets(
     State(app): State<App>,
-    Query(q): Query<TargetQuery>,
+    Query(q): Query<TabQuery>,
+    Query(p): Query<Paging>,
 ) -> ApiResult<impl IntoResponse> {
-    let limit = q.limit.min(100);
+    let limit = p.limit(20, 100);
     Ok(Json(
-        app.run(move |e| e.pointer_targets(q.tab, limit)).await?,
+        app.run(move |e| e.pointer_targets(q.tab, p.offset, limit))
+            .await?,
     ))
 }

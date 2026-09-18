@@ -4,11 +4,13 @@ import Button from 'openvue/button'
 import InputText from 'openvue/inputtext'
 import Message from 'openvue/message'
 import Select from 'openvue/select'
-import { api, errorText, type GameAsset } from '../api'
+import { errorText } from '../api'
+import { unityApi, type GameAsset } from '../api/unity'
 import { browseUnity, closeTool } from '../actions'
 import { useDaemonStore } from '../stores/daemon'
 import { useToolsStore } from '../stores/tools'
 import HelpNote from './HelpNote.vue'
+import { count } from '../format'
 
 // Every asset the game's asset engine knows (weapons, items, ...), by kind, with its name
 // and description in the game's own text when it has them: a reference while choosing what
@@ -36,7 +38,7 @@ const kindOptions = computed(() => [
 async function loadKinds() {
   error.value = ''
   try {
-    const r = await api.unityAssetKinds()
+    const r = await unityApi.assetKinds()
     kinds.value = r.kinds
     engine.value = r.engine
     total.value = r.total
@@ -52,7 +54,7 @@ async function loadKinds() {
 async function list() {
   loading.value = true
   try {
-    const r = await api.unityAssets(kind.value, q.value.trim(), LIMIT)
+    const r = await unityApi.assets(kind.value, q.value.trim(), 0, LIMIT)
     items.value = r.items
     shown.value = r.total
     error.value = ''
@@ -127,7 +129,7 @@ async function copy(id: string) {
         </div>
       </div>
       <p class="muted small" role="status">
-        {{ shown.toLocaleString() }} {{ shown === 1 ? 'asset' : 'assets' }}<template v-if="items.length < shown">, the first {{ items.length }} shown; narrow it down</template><template v-if="loading"> …</template>
+        {{ count(shown, 'asset') }}<template v-if="items.length < shown">, the first {{ items.length }} shown; narrow it down</template><template v-if="loading"> …</template>
       </p>
       <div v-if="items.length" class="table-scroll list">
         <table class="ut">

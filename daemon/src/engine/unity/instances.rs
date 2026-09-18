@@ -10,10 +10,8 @@ use super::Unity;
 use super::browse::field_view;
 use crate::engine::{Engine, Error, Result, fmt_addr};
 use crate::engines::Assets;
-use crate::il2cpp::{Field, Held, Slot, read_ptr};
-use crate::maps::RegionFilter;
+use crate::il2cpp::{Held, Slot, read_ptr, step_name};
 use crate::memory::Memory;
-use crate::scan::{self, Ctx, Progress};
 
 /// Most objects one table lists.
 pub const MAX_INSTANCES: usize = 2000;
@@ -42,9 +40,9 @@ pub struct InstanceItem {
 
 #[derive(Serialize)]
 pub struct InstancePage {
-    /// Objects found, also past the ones listed.
-    pub total: usize,
-    pub items: Vec<InstanceItem>,
+    /// `total`: objects found, also past the ones listed.
+    #[serde(flatten)]
+    pub page: crate::engine::Page<InstanceItem>,
     /// The fields read: those asked for, or when none were, the ones that tell objects
     /// apart (`default_columns`).
     pub columns: Vec<String>,
@@ -65,49 +63,26 @@ const NAME_FIELDS: [&str; 8] = [
 const ID_FIELDS: [&str; 3] = ["id", "Id", "_id"];
 const INTEGERS: [&str; 6] = ["int", "uint", "long", "ulong", "short", "ushort"];
 
-/// The instance fields of class `k` and its parents up to the runtime's root classes.
-fn class_fields(mem: &dyn Memory, u: &Unity, k: u64) -> Vec<Field> {
-    let mut fields = Vec::new();
-    let mut c = k;
-    for _ in 0..MAX_DEPTH {
-        let Some(class) = u.il.class_at(mem, c) else {
-            break;
-        };
-        if matches!(
-            class.name.full().as_str(),
-            "System.Object" | "System.ValueType" | "UnityEngine.Object"
-        ) {
-            break;
-        }
-        fields.extend(
-            class
-                .fields
-                .into_iter()
-                .filter(|f| !f.is_static && !f.literal),
-        );
-        match u.il.parent_of(mem, c) {
-            Some(p) => c = p,
-            None => break,
-        }
-    }
-    fields
+/// The instance fields of class `k` and its parents up to the runtime's root classes, `k`'s
+/// first: name and type name.
+fn class_fields(mem: &dyn Memory, u: &Unity, k: u64) -> Vec<(String, String)> {
+    u.il.class_chain(mem, k, true)
+        .iter()
+        .flat_map(|c| c.fields.iter())
+        .filter(|f| !f.is_static && !f.literal)
+        .map(|f| (f.name.clone(), u.il.type_of(mem, f.ty).0))
+        .collect()
 }
 
 /// Columns for a table nobody chose any for, from `(name, type)` fields in order: one that
 /// names the object (a string of `NAME_FIELDS`, an integer of `ID_FIELDS`, else the first
 /// string), and the first that `is_asset` (refers to an engine asset).
 fn pick_columns(fields: &[(&str, &str)], is_asset: impl Fn(&str, &str) -> bool) -> Vec<String> {
-    let plain = |n: &str| {
-        n.strip_prefix('<')
-            .and_then(|n| n.strip_suffix(">k__BackingField"))
-            .unwrap_or(n)
-            .to_string()
-    };
     let named = |names: &[&str], types: &[&str]| {
         names.iter().find_map(|want| {
             fields
                 .iter()
-                .find(|f| plain(f.0) == *want && types.contains(&f.1))
+                .find(|f| step_name(f.0) == *want && types.contains(&f.1))
         })
     };
     let name = named(&NAME_FIELDS, &["string"])
@@ -123,72 +98,23 @@ fn pick_columns(fields: &[(&str, &str)], is_asset: impl Fn(&str, &str) -> bool) 
     out
 }
 
-fn full_name(u: &Unity, mem: &dyn Memory, k: u64) -> String {
-    match u.il.class_name_at(mem, k) {
-        Some((ns, n)) if ns.is_empty() => n,
-        Some((ns, n)) => format!("{ns}.{n}"),
-        None => "?".into(),
-    }
-}
-
 impl Engine {
-    /// Every 8-byte-aligned place in writable memory holding one of `values` (sorted),
-    /// with the value, in address order.
-    fn find_any(&self, mem: &dyn Memory, values: &[u64]) -> Result<Vec<(u64, u64)>> {
-        let (Some(&lo), Some(&hi)) = (values.first(), values.last()) else {
-            return Ok(Vec::new());
-        };
-        let regions = mem
-            .regions()
-            .map_err(|e| Error::BadRequest(format!("reading the memory map: {e}")))?;
-        let chunks = scan::chunks(&regions, &RegionFilter::default(), 8, (0, u64::MAX));
-        let progress = Progress::default();
-        let ctx = Ctx {
-            mem,
-            pool: &self.pool,
-            progress: &progress,
-            budget: u64::MAX,
-        };
-        let found = scan::walk_chunks(
-            &ctx,
-            &chunks,
-            || (),
-            |_, c, data| {
-                let hits: Vec<(u64, u64)> = data[..c.owned.min(data.len())]
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, w)| {
-                        let v = u64::from_le_bytes(*w);
-                        // Most words fall outside the range: no search for those.
-                        ((lo..=hi).contains(&v) && values.binary_search(&v).is_ok())
-                            .then(|| (c.base + 8 * i as u64, v))
-                    })
-                    .collect();
-                (hits, 0)
-            },
-        )
-        .map_err(|_| Error::BadRequest("the search stopped".into()))?;
-        Ok(found.into_iter().flatten().collect())
-    }
-
-    /// The objects of class `index` (with `sub`, also of every loaded class deriving from
-    /// it), each checked by its header, with `fields` read; at most `limit` listed.
+    /// The objects of class `class` (a table index or a name; with `sub`, also of every
+    /// loaded class deriving from it), each checked by its header, with `fields` read; at
+    /// most `limit` listed from `offset`.
     pub fn unity_instances(
         &self,
-        index: usize,
+        class: &str,
         fields: &[String],
         sub: bool,
+        offset: usize,
         limit: usize,
     ) -> Result<InstancePage> {
         let (mem, u, _) = self.unity()?;
         let (mem, il) = (&*mem, &u.il);
-        if index >= il.count {
-            return Err(Error::BadRequest(format!("no class {index}")));
-        }
+        let index = Self::class_ref(&u, class)?;
         let k = il.class_ptr(mem, index).ok_or_else(|| {
-            Error::BadRequest(format!(
+            Error::Conflict(format!(
                 "{} is not loaded yet: the game has not used it",
                 u.names[index].full()
             ))
@@ -218,17 +144,18 @@ impl Engine {
         classes.sort_unstable();
         classes.dedup();
         self.lock().idle()?;
-        let assets = self.assets(mem, &u).ok();
+        let assets = self.assets(mem, &u, None).ok();
         let by_object = assets
             .as_deref()
             .map(|a| asset_objects(mem, a))
             .unwrap_or_default();
         let found: Vec<(u64, u64)> = self
-            .find_any(mem, &classes)?
+            .words(mem, &u, &classes)?
             .into_iter()
             .filter(|&(obj, c)| il.is_instance(mem, obj, c))
             .collect();
-        let shown = &found[..found.len().min(limit.min(MAX_INSTANCES))];
+        let from = offset.min(found.len());
+        let shown = &found[from..found.len().min(from + limit.min(MAX_INSTANCES))];
         // The engine asset a reference field of `obj` holds, if it holds one.
         let held_asset = |obj: u64, f: &crate::il2cpp::FieldRef| {
             (il.held(mem, f.ty) == Held::Object)
@@ -240,10 +167,7 @@ impl Engine {
         let defaults;
         let fields = if fields.is_empty() {
             let all = class_fields(mem, &u, k);
-            let all: Vec<(&str, &str)> = all
-                .iter()
-                .map(|f| (f.name.as_str(), f.type_name.as_str()))
-                .collect();
+            let all: Vec<(&str, &str)> = all.iter().map(|f| (f.0.as_str(), f.1.as_str())).collect();
             // An asset by its type (an engine's reference struct), or a reference field that
             // holds an asset's object in one of the first objects found.
             defaults = pick_columns(&all, |name, ty| {
@@ -292,7 +216,7 @@ impl Engine {
             let asset = by_object.get(&obj).and_then(|&id| {
                 let a = assets.as_deref()?.get(id)?;
                 Some(InstanceAsset {
-                    id: a.id.clone(),
+                    id: a.id.to_string(),
                     name: a.name.clone(),
                     title: a.title.clone(),
                 })
@@ -301,26 +225,29 @@ impl Engine {
                 address: fmt_addr(obj),
                 class: names
                     .entry(c)
-                    .or_insert_with(|| full_name(&u, mem, c))
+                    .or_insert_with(|| il.class_full_name(mem, c).unwrap_or_else(|| "?".into()))
                     .clone(),
                 asset,
                 values,
             });
         }
         Ok(InstancePage {
-            total: found.len(),
-            items,
+            page: crate::engine::Page {
+                total: found.len() as u64,
+                offset: offset as u64,
+                items,
+            },
             columns: fields.to_vec(),
         })
     }
 }
 
 /// Each loaded asset's object, by address: the asset's id.
-fn asset_objects(mem: &dyn Memory, a: &dyn Assets) -> HashMap<u64, i64> {
+fn asset_objects(mem: &dyn Memory, a: &Assets) -> HashMap<u64, i64> {
     a.list("")
         .into_iter()
         .filter_map(|x| {
-            let id = x.id.parse().ok()?;
+            let id = x.id;
             let obj = read_ptr(mem, a.slot(id)?.0).filter(|&o| o != 0)?;
             Some((obj, id))
         })

@@ -4,7 +4,7 @@ import { api, errorText, saveBlob, type CatchWhen, type CtReport, type CtScript,
 import { useSavedFiles } from '../composables/savedFiles'
 import { isText, pointerExpr } from '../format'
 import { onVisible, reconcile, usePoll } from '../poll'
-import { useDaemonStore } from './daemon'
+import { IDLE_MS, useDaemonStore } from './daemon'
 import { useSessionStore } from './session'
 import { useStructStore } from './structs'
 
@@ -13,20 +13,26 @@ export const useWatchStore = defineStore('watch', () => {
   const daemon = useDaemonStore()
   const items = ref<WatchItem[]>([])
   const vars = ref<VarItem[]>([])
-  const { files, error: filesError, load: loadFiles } = useSavedFiles('watch', { enabled: () => daemon.has('files') })
 
-  async function load() {
+  // With no variables, only this page's own changes (which reload) or another browser tab's
+  // add one, so the list is asked for at the idle status pace instead of every refresh.
+  let varsAt = 0
+  async function load(all = true) {
+    const withVars = all || vars.value.length > 0 || Date.now() - varsAt >= IDLE_MS
     try {
-      const [i, v] = await Promise.all([api.watch(), api.vars()])
+      const [i, v] = await Promise.all([api.watch(), withVars ? api.vars() : null])
       items.value = reconcile(items.value, i, (it) => it.id)
-      vars.value = reconcile(vars.value, v, (it) => it.name)
+      if (v) {
+        varsAt = Date.now()
+        vars.value = reconcile(vars.value, v, (it) => it.name)
+      }
     } catch (e) {
       session.report(e)
     }
   }
 
   // Poll only while the tab is visible.
-  const poll = usePoll(load, 500, { visibleOnly: true })
+  const poll = usePoll(() => load(false), 500, { visibleOnly: true })
   function start() {
     stop()
     void poll.start()
@@ -37,6 +43,7 @@ export const useWatchStore = defineStore('watch', () => {
     poll.stop()
     items.value = []
     vars.value = []
+    varsAt = 0
     presets.value = []
     scripts.value = []
     ctReport.value = null
@@ -70,7 +77,7 @@ export const useWatchStore = defineStore('watch', () => {
   // Changed in another browser tab meanwhile, perhaps; one request, and none without Unity.
   onVisible(() => void loadPresets())
   const presetCall = (fn: () => Promise<unknown>) =>
-    session.withReload(loadPresets)(fn, 'unity')
+    session.withReload(loadPresets)(fn, 'presets')
   const setPreset = (p: Preset) => presetCall(() => api.setPreset(p.name, p.edits))
   const deletePreset = (name: string) => presetCall(() => api.deletePreset(name))
   /** Adds a browser write to the preset being recorded (a later write to the same path
@@ -179,16 +186,17 @@ export const useWatchStore = defineStore('watch', () => {
     mutate(() => api.setCatch(name, code, register, when))
   const installCatch = (name: string) => mutate(() => api.installCatch(name))
   const uninstallCatch = (name: string) => mutate(() => api.uninstallCatch(name))
-  const save = (name: string) =>
-    mutate(async () => {
-      await api.saveWatch(name.trim())
-      await loadFiles()
-    })
-  const loadFile = (name: string) =>
-    mutate(async () => {
-      await api.loadWatch(name)
-      await Promise.all([loadPresets(), loadScripts(), useStructStore().loadDefs()])
-    })
+  const saved = useSavedFiles('watch', {
+    at: 'watch',
+    enabled: () => daemon.has('files'),
+    run: mutate,
+    save: (name) => mutate(() => api.saveWatch(name.trim())),
+    load: (name) =>
+      mutate(async () => {
+        await api.loadWatch(name)
+        await Promise.all([loadPresets(), loadScripts(), useStructStore().loadDefs()])
+      }),
+  })
   // Cheat Engine tables: their scripts are kept as text with the list (never run); the last
   // import's or export's report shows in the card until closed.
   const scripts = ref<CtScript[]>([])
@@ -233,11 +241,5 @@ export const useWatchStore = defineStore('watch', () => {
       await loadScripts()
     })
 
-  const deleteFile = (name: string) =>
-    mutate(async () => {
-      await api.deleteFile('watch', name)
-      await loadFiles()
-    })
-
-  return { scripts, ctReport, importCt, exportCt, clearScripts, items, vars, presets, recording, loadPresets, setPreset, deletePreset, record, added, addedNote, addMany, setVar, deleteVar, restoreVar, setCatch, installCatch, uninstallCatch, files, filesError, start, stop, load, loadFiles, add, put, patch, setAll, remove, restore, arrange, save, loadFile, deleteFile }
+  return { scripts, ctReport, importCt, exportCt, clearScripts, items, vars, presets, recording, loadPresets, setPreset, deletePreset, record, added, addedNote, addMany, setVar, deleteVar, restoreVar, setCatch, installCatch, uninstallCatch, saved, start, stop, load, add, put, patch, setAll, remove, restore, arrange }
 })

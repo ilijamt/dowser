@@ -4,12 +4,13 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::address_list::{Named, NamedList};
 use super::{Engine, Error, Result, fmt_addr};
 use crate::dissect::{self, Field, FieldType, MAX_LEN, MAX_TEXT, Span};
 use crate::location::{Location, read_ptr};
 use crate::maps::Region;
 use crate::memory::read_pages;
-use crate::value::parse_hex;
+use crate::value::{parse_hex, parse_offset};
 
 const MAX_STRUCTS: usize = 64;
 const MAX_FIELDS: usize = 256;
@@ -39,12 +40,16 @@ pub struct StructDef {
     pub fields: Vec<StructField>,
 }
 
-fn check_name(name: &str) -> std::result::Result<String, String> {
-    let n = super::short_name(name, "structure").map_err(|e| e.message())?;
-    if n.is_empty() {
-        return Err("a structure needs a name".into());
+impl Named for StructDef {
+    const MAX: usize = MAX_STRUCTS;
+    const WHAT: &'static str = "structure";
+    fn name(&self) -> &str {
+        &self.name
     }
-    Ok(n)
+}
+
+fn check_name(name: &str) -> std::result::Result<String, String> {
+    super::required_name(name, "structure").map_err(|e| e.message())
 }
 
 /// Checks a structure's fields and puts them in offset order, offsets written alike; and
@@ -104,7 +109,7 @@ fn check_fields(mut fields: Vec<StructField>) -> std::result::Result<Vec<StructF
 }
 
 /// Checks the structures of saved list `file`.
-pub(super) fn import_structs(list: Vec<StructDef>, file: &str) -> Result<Vec<StructDef>> {
+pub(super) fn import_structs(list: Vec<StructDef>, file: &str) -> Result<NamedList<StructDef>> {
     if list.len() > MAX_STRUCTS {
         return Err(Error::BadRequest(format!(
             "{file:?} holds more than {MAX_STRUCTS} structures"
@@ -120,7 +125,7 @@ pub(super) fn import_structs(list: Vec<StructDef>, file: &str) -> Result<Vec<Str
         }
         out.push(StructDef { name, fields });
     }
-    Ok(out)
+    Ok(NamedList::from_vec(out))
 }
 
 /// The spans of a structure's fields, `ptr` the pointer size.
@@ -251,7 +256,7 @@ impl Mappings {
 
 impl Engine {
     pub fn structs(&self) -> Vec<StructDef> {
-        self.lock().structs.clone()
+        self.lock().list.structs.to_vec()
     }
 
     /// Creates or replaces structure `name`.
@@ -260,28 +265,12 @@ impl Engine {
         let fields = check_fields(fields).map_err(Error::BadRequest)?;
         let mut st = self.lock();
         st.target()?;
-        let full = st.structs.len() >= MAX_STRUCTS;
-        match st.structs.iter_mut().find(|s| s.name == name) {
-            Some(s) => s.fields = fields,
-            None if full => {
-                return Err(Error::BadRequest(format!(
-                    "at most {MAX_STRUCTS} structures"
-                )));
-            }
-            None => st.structs.push(StructDef { name, fields }),
-        }
-        Ok(())
+        st.list.structs.upsert(StructDef { name, fields })
     }
 
     pub fn delete_struct(&self, name: &str) -> Result<()> {
         let name = check_name(name).map_err(Error::BadRequest)?;
-        let mut st = self.lock();
-        let n = st.structs.len();
-        st.structs.retain(|s| s.name != name);
-        if st.structs.len() == n {
-            return Err(Error::NotFound(format!("no structure {name:?}")));
-        }
-        Ok(())
+        self.lock().list.structs.remove(&name).map(|_| ())
     }
 
     /// Reads the memory at each address as fields: the structure's where it names them,
@@ -307,15 +296,16 @@ impl Engine {
             .offsets
             .iter()
             .map(|o| {
-                parse_hex(o.trim())
-                    .map_err(|_| Error::BadRequest(format!("{o:?} is not a hex offset")))
+                parse_offset(o.trim())
+                    .ok_or_else(|| Error::BadRequest(format!("{o:?} is not a hex offset")))
             })
-            .collect::<Result<Vec<u64>>>()?;
-        let (mem, mods, unity, def, starts) = {
+            .collect::<Result<Vec<i64>>>()?;
+        let (r, unity, def) = {
             let mut st = self.lock();
             let def = match &req.structure {
                 Some(n) => Some(
-                    st.structs
+                    st.list
+                        .structs
                         .iter()
                         .find(|s| &s.name == n)
                         .cloned()
@@ -323,23 +313,24 @@ impl Engine {
                 ),
                 None => None,
             };
-            let starts: Vec<Option<u64>> = locs
-                .iter()
-                .map(|l| {
-                    let (mem, mut a, ptr) = st.resolve_expr(l).ok()?;
-                    // A pointer field opened inline: `[[address+o1]+o2]`.
-                    for &o in &offsets {
-                        a = read_ptr(&*mem, a.checked_add(o)?, ptr).filter(|&p| p != 0)?;
-                    }
-                    Some(a)
-                })
-                .collect();
-            let t = st.target_mut()?;
-            let mods = t.modules(std::iter::empty()).clone();
-            let unity = t.unity.as_ref().and_then(|c| c.detected());
-            (t.mem.clone(), mods, unity, def, starts)
+            let r = st.resolver_for(&locs)?;
+            let unity = st.target()?.unity.as_ref().and_then(|c| c.detected());
+            (r, unity, def)
         };
-        let ptr = mods.ptr_size;
+        let (mem, mods) = (&*r.mem, &r.mods);
+        let ptr = r.ptr_size();
+        // Resolved without the lock: named paths and pointer chains read memory.
+        let starts: Vec<Option<u64>> = locs
+            .iter()
+            .map(|l| {
+                let mut a = r.resolve(l)?;
+                // A pointer field opened inline: `[[address+o1]+o2]`.
+                for &o in &offsets {
+                    a = read_ptr(mem, a.checked_add_signed(o)?, ptr).filter(|&p| p != 0)?;
+                }
+                Some(a)
+            })
+            .collect();
         let spans = def.as_ref().map(|d| spans(d, ptr)).unwrap_or_default();
         let extent = spans.iter().map(|s| s.offset + s.size).max().unwrap_or(0);
         let len = req
@@ -349,7 +340,7 @@ impl Engine {
 
         let mut regions = mem
             .regions()
-            .map_err(|e| Error::BadRequest(format!("reading the memory map: {e}")))?;
+            .map_err(|e| Error::Failed(format!("reading the memory map: {e}")))?;
         regions.sort_by_key(|r| r.start);
         let maps = Mappings(regions);
         let bytes: Vec<Option<Vec<Option<u8>>>> = starts

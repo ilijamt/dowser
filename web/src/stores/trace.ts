@@ -4,6 +4,7 @@ import { api, type TraceKind, type TraceView } from '../api'
 import { usePoll } from '../poll'
 import { useDaemonStore } from './daemon'
 import { useSessionStore } from './session'
+import { useToolsStore } from './tools'
 
 const SECONDS_KEY = 'dowser.traceSeconds'
 const clampSeconds = (n: unknown) =>
@@ -13,20 +14,21 @@ const clampSeconds = (n: unknown) =>
 export const useTraceStore = defineStore('trace', () => {
   const session = useSessionStore()
   const daemon = useDaemonStore()
+  const tools = useToolsStore()
   const view = ref<TraceView | null>(null)
   /** How long new watches run; remembered, since a game often needs more than the default. */
   const seconds = ref<number | null>(clampSeconds(Number(localStorage.getItem(SECONDS_KEY) ?? 10)))
   watch(seconds, (n) => {
     if (n != null) localStorage.setItem(SECONDS_KEY, String(clampSeconds(n)))
   })
-  const running = computed(() => daemon.job === 'trace')
+  const running = computed(() => daemon.runs('trace'))
   /** Seconds left while running. */
   const left = computed(() =>
     running.value && view.value ? Math.ceil(view.value.seconds * (1 - daemon.progress)) : 0,
   )
 
   async function load() {
-    if (!daemon.has('trace')) {
+    if (!daemon.status || !daemon.has('trace')) {
       view.value = null
       return
     }
@@ -37,14 +39,13 @@ export const useTraceStore = defineStore('trace', () => {
     }
   }
 
-  // Hits show up while it runs; one last load when it ends.
-  const poll = usePoll(load, 500, { visibleOnly: true })
+  // Hits show up while it runs and the card is open; one last load when it ends.
+  const poll = usePoll(load, 500, { visibleOnly: true, active: () => running.value && tools.open.trace })
+  void poll.start()
   watch(
     running,
     (on) => {
-      if (on) return void poll.start()
-      poll.stop()
-      void load()
+      if (!on) void load()
     },
     { immediate: true },
   )
@@ -62,12 +63,11 @@ export const useTraceStore = defineStore('trace', () => {
   async function again(kind: TraceKind) {
     if (view.value) await start(view.value.address, view.value.size, kind)
   }
-  const stop = () => daemon.stopJob()
   const clear = () =>
     daemon.act(async () => {
       await api.clearTrace()
       view.value = null
     }, 'trace')
 
-  return { view, seconds, running, left, load, start, again, stop, clear }
+  return { view, seconds, running, left, load, start, again, clear }
 })

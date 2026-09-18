@@ -6,9 +6,11 @@ import type { MenuItem } from 'openvue/menuitem'
 import InputText from 'openvue/inputtext'
 import Select from 'openvue/select'
 import SelectButton from 'openvue/selectbutton'
-import type { CodeLine, VarItem } from '../api'
-import { pointerExpr } from '../format'
+import { api, type CodeRow, type HookCode, type VarItem } from '../api'
+import { can } from '../actions'
+import { count, pointerExpr } from '../format'
 import { useDaemonStore } from '../stores/daemon'
+import { useSessionStore } from '../stores/session'
 import { useToolsStore } from '../stores/tools'
 import { useWatchStore } from '../stores/watch'
 import { useGuard } from '../composables/guard'
@@ -33,13 +35,28 @@ function toggleFolded() {
   kept.value = !kept.value
   localStorage.setItem(FOLDED_KEY, kept.value ? '1' : '0')
 }
-// Installed catchers whose hook code is shown.
-const shown = ref(new Set<string>())
-function toggleCode(n: string) {
-  const s = new Set(shown.value)
-  if (!s.delete(n)) s.add(n)
+// Installed catchers whose hook code is shown, asked for when shown (the polled list leaves it out).
+const shown = ref(new Map<string, HookCode>())
+async function toggleCode(n: string) {
+  const s = new Map(shown.value)
+  if (!s.delete(n)) {
+    try {
+      s.set(n, await api.catchHook(n))
+    } catch (e) {
+      useSessionStore().report(e, 'watch')
+      return
+    }
+  }
   shown.value = s
 }
+watch(
+  () => w.vars,
+  (vars) => {
+    const on = new Set(vars.filter((v) => v.catch?.installed).map((v) => v.name))
+    if ([...shown.value.keys()].some((n) => !on.has(n)))
+      shown.value = new Map([...shown.value].filter(([n]) => on.has(n)))
+  },
+)
 const kind = ref<'location' | 'catch'>('location')
 const code = ref('')
 const register = ref('rax')
@@ -49,7 +66,7 @@ const whenValue = ref('')
 // Catcher definitions always show and stay editable; creating one needs the feature.
 const KINDS = computed(() => [
   { value: 'location', label: 'Address', disabled: false },
-  { value: 'catch', label: 'Catch a register', disabled: !daemon.has('catchers') },
+  { value: 'catch', label: 'Catch a register', disabled: !can.catchers },
 ])
 const REGISTERS = ['rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15']
 
@@ -197,14 +214,14 @@ const menuItems = computed<MenuItem[]>(() => {
   const at = menuAt.value
   if (!v || !at) return []
   const items: MenuItem[] = []
-  if (daemon.has('catchers') && v.catch)
+  if (can.catchers && v.catch)
     items.push(
       v.catch.installed
         ? { label: 'Uninstall', command: () => void w.uninstallCatch(v.name) }
         : { label: 'Install…', command: () => later((b) => install(b, v), v) },
     )
-  if (v.catch?.hook)
-    items.push({ label: shown.value.has(v.name) ? 'Hide code' : 'Show code', command: () => toggleCode(v.name) })
+  if (v.catch?.installed)
+    items.push({ label: shown.value.has(v.name) ? 'Hide code' : 'Show code', command: () => void toggleCode(v.name) })
   const n = used(v)
   items.push(
     {
@@ -216,7 +233,7 @@ const menuItems = computed<MenuItem[]>(() => {
     },
     { separator: true },
     {
-      label: n ? `Remove (used by ${n} ${n === 1 ? 'entry' : 'entries'})` : 'Remove',
+      label: n ? `Remove (used by ${count(n, 'entry', 'entries')})` : 'Remove',
       class: 'danger',
       disabled: n > 0,
       command: () => later((b) => remove(b, v), v),
@@ -225,11 +242,12 @@ const menuItems = computed<MenuItem[]>(() => {
   return items
 })
 
-// Address, bytes and instruction in aligned columns.
-function lines(code: CodeLine[]) {
-  const a = Math.max(...code.map((l) => l.address.length))
+// Address (module+offset inside an image), bytes and instruction in aligned columns.
+function lines(code: CodeRow[]) {
+  const at = (l: CodeRow) => l.static ?? l.address
+  const a = Math.max(...code.map((l) => at(l).length))
   const b = Math.max(...code.map((l) => l.bytes.length))
-  return code.map((l) => `${l.address.padEnd(a)}  ${l.bytes.padEnd(b)}  ${l.text}`).join('\n')
+  return code.map((l) => `${at(l).padEnd(a)}  ${l.bytes.padEnd(b)}  ${l.text}`).join('\n')
 }
 
 function used(v: VarItem) {
@@ -278,7 +296,7 @@ function used(v: VarItem) {
               <template v-else>{{ expr(v) }}</template>
             </td>
             <td class="mono nowrap where">{{ where(v) }}</td>
-            <td class="muted small nowrap used">{{ used(v) }} {{ used(v) === 1 ? 'entry' : 'entries' }}</td>
+            <td class="muted small nowrap used">{{ count(used(v), 'entry', 'entries') }}</td>
             <td class="acts">
               <Button
                 size="small"
@@ -299,20 +317,20 @@ function used(v: VarItem) {
               </Button>
             </td>
           </tr>
-          <tr v-if="v.catch?.hook && shown.has(v.name)" :id="`hook-${v.name}`">
+          <tr v-for="hook in shown.has(v.name) && v.catch ? [shown.get(v.name)!] : []" :key="`hook-${v.name}`" :id="`hook-${v.name}`">
             <td colspan="5">
               <div class="hook">
                 <section>
-                  <h4>Original at {{ v.catch.code }}</h4>
-                  <pre class="mono">{{ lines(v.catch.hook.original) }}</pre>
+                  <h4>Original at {{ v.catch?.code }}</h4>
+                  <pre class="mono">{{ lines(hook.original) }}</pre>
                 </section>
                 <section>
                   <h4>Replaced with</h4>
-                  <pre class="mono">{{ lines(v.catch.hook.patch) }}</pre>
+                  <pre class="mono">{{ lines(hook.patch) }}</pre>
                 </section>
                 <section>
-                  <h4>Stub ({{ v.catch.register }} kept at {{ v.catch.hook.slot }})</h4>
-                  <pre class="mono">{{ lines(v.catch.hook.stub) }}</pre>
+                  <h4>Stub ({{ v.catch?.register }} kept at {{ hook.slot }})</h4>
+                  <pre class="mono">{{ lines(hook.stub) }}</pre>
                 </section>
               </div>
             </td>

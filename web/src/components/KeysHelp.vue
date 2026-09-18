@@ -1,10 +1,9 @@
 <script setup lang="ts">
-import { useDaemonStore } from '../stores/daemon'
+import { can } from '../actions'
 import { MOD } from '../composables/shortcuts'
 import HelpNote from './HelpNote.vue'
 
 // The keyboard shortcuts in one place, under the two used every round. Not on touch screens.
-const daemon = useDaemonStore()
 </script>
 
 <template>
@@ -20,7 +19,7 @@ const daemon = useDaemonStore()
         the value, <kbd>Alt+Enter</kbd> freezes or unfreezes the entry,
         <kbd>Alt+↑</kbd> <kbd>Alt+↓</kbd> move it
       </li>
-      <li v-if="daemon.has('memory')">
+      <li v-if="can.viewMemory">
         Memory viewer: arrows move, two hex digits write a byte, <kbd>PageUp</kbd> <kbd>PageDown</kbd> scroll; in
         Disassembly <kbd>Enter</kbd> follows a jump or call
       </li>

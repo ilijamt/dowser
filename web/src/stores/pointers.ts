@@ -24,9 +24,6 @@ export const usePointerStore = defineStore('pointers', () => {
   const targetsBusy = ref(false)
   /** The rescan form, kept here so it survives the form being hidden (an empty tab). */
   const rescanForm = reactive({ by: 'value' as 'value' | 'address', input: '', keepChecking: false, seconds: 60 })
-  const { files, error: filesError, load: loadFiles } = useSavedFiles('pointers', {
-    enabled: () => daemon.has('files') && daemon.has('pointers'),
-  })
 
   const tabs = steady(() => daemon.status?.pointers ?? [])
   const info = computed(() => tabs.value.find((t) => t.id === tab.value) ?? null)
@@ -35,7 +32,7 @@ export const usePointerStore = defineStore('pointers', () => {
     const i = info.value
     return i && (i.count || i.address || i.error || i.file || i.durationMs) ? i : null
   })
-  const running = computed(() => daemon.job === 'pointers' && daemon.status?.pointerTab === tab.value)
+  const running = computed(() => daemon.runs('pointers', tab.value))
   const form = (id: number) => (forms[id] ??= { address: '', type: 'int32' })
   const address = computed({
     get: () => form(tab.value).address,
@@ -99,7 +96,6 @@ export const usePointerStore = defineStore('pointers', () => {
   }
 
   const start = (o: PointerOptions) => act(() => api.pointerScan(tab.value, address.value.trim(), o))
-  const stop = () => daemon.stopJob()
   function rescan(by: { address: string; seconds?: number } | { value: string }) {
     checking.value = 'address' in by ? (by.seconds ?? 0) : 0
     return act(() =>
@@ -118,18 +114,15 @@ export const usePointerStore = defineStore('pointers', () => {
     })
   const closeTab = () => act(() => api.pointerTabs.close(tab.value))
   const renameTab = (name: string) => act(() => api.pointerTabs.rename(tab.value, name))
-  const save = (name: string) =>
-    act(async () => {
-      await api.savePointers(tab.value, name.trim())
-      await loadFiles()
-    })
-  const loadFile = (name: string) => act(() => api.loadPointers(tab.value, name))
   const compare = (name: string) => act(() => api.comparePointers(tab.value, name))
-  const deleteFile = (name: string) =>
-    act(async () => {
-      await api.deleteFile('pointers', name)
-      await loadFiles()
-    })
+  const saved = useSavedFiles('pointers', {
+    at: 'pointers',
+    enabled: () => daemon.has('files') && daemon.has('pointers'),
+    run: act,
+    save: (name) => act(() => api.savePointers(tab.value, name.trim())),
+    load: (name) => act(() => api.loadPointers(tab.value, name)),
+    suggest: () => info.value?.file,
+  })
 
   async function goto(first: number) {
     offset.value = Math.max(0, first)
@@ -137,7 +130,7 @@ export const usePointerStore = defineStore('pointers', () => {
   }
 
   return {
-    tab, tabs, address, type, rescanForm, items, offset, info, result, running, checking, targets, targetsBusy, files, filesError,
-    load, loadFiles, loadTargets, target, start, stop, rescan, compare, clear, addTab, renameTab, closeTab, save, loadFile, deleteFile, goto,
+    tab, tabs, address, type, rescanForm, items, offset, info, result, running, checking, targets, targetsBusy, saved,
+    load, loadTargets, target, start, rescan, compare, clear, addTab, renameTab, closeTab, goto,
   }
 })

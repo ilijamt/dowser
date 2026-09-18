@@ -8,15 +8,15 @@ use std::time::{Duration, Instant};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::job::{Job, JobGuard};
-use super::tabs::{TabItem, Tabs};
+use super::job::{Job, JobGuard, Outcome};
+use super::tabs::{TabItem, TabKind, Tabs};
 
-use super::{Engine, Error, Result, State, fmt_addr, parse_addr, read_value};
+use super::{Engine, Error, Page, Result, State, fmt_addr, read_value};
 use crate::location::Location;
 use crate::memory::Memory;
 use crate::modules::Modules;
 use crate::pointers::{self, Phase};
-use crate::scan::{Ctx, ScanError};
+use crate::scan::ScanError;
 use crate::value::{ValueType, parse_bytes};
 
 /// Longest stability check, in seconds.
@@ -32,28 +32,16 @@ pub(super) struct Pointers {
 impl Default for Pointers {
     fn default() -> Self {
         Self {
-            tabs: Tabs::new("pointer"),
+            tabs: Tabs::new(TabKind::Pointer),
         }
     }
 }
 
 impl Pointers {
-    pub(super) fn status(&self, job: Option<Job>) -> PointersStatus {
-        PointersStatus {
-            pointer_tab: job.and_then(Job::pointer_tab),
-            pointers: self.tabs.iter().map(PointerTab::status).collect(),
-        }
-    }
-}
-
-/// Status fields of the `pointers` feature.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PointersStatus {
-    /// The pointer tab the pointer job runs in.
-    pub pointer_tab: Option<u32>,
     /// Every pointer tab.
-    pub pointers: Vec<PointerStatus>,
+    pub(super) fn status(&self) -> Vec<PointerStatus> {
+        self.tabs.iter().map(PointerTab::status).collect()
+    }
 }
 
 /// One pointer tab: the last scan's (or loaded list's) paths.
@@ -72,10 +60,9 @@ pub(super) struct PointerScan {
     /// Shared, so the paths can be resolved without holding the engine lock.
     pub(super) paths: Arc<Vec<Location>>,
     truncated: bool,
-    stopped: bool,
     entries: u64,
-    error: Option<String>,
-    duration_ms: u64,
+    /// How the last scan or rescan ended.
+    outcome: Outcome,
     /// The saved list these paths were loaded from or last saved to.
     pub(super) file: Option<String>,
 }
@@ -87,10 +74,8 @@ impl PointerScan {
             rescans: 0,
             paths: Arc::default(),
             truncated: false,
-            stopped: false,
             entries: 0,
-            error: None,
-            duration_ms: 0,
+            outcome: Outcome::default(),
             file: None,
         }
     }
@@ -109,10 +94,8 @@ pub struct PointerStatus {
     pub entries: u64,
     /// Stopped at the result limit.
     pub truncated: bool,
-    /// Stopped by the user.
-    pub stopped: bool,
-    pub error: Option<String>,
-    pub duration_ms: u64,
+    #[serde(flatten)]
+    pub outcome: Outcome,
     /// The saved list the paths came from or were last saved to.
     pub file: Option<String>,
 }
@@ -127,24 +110,20 @@ pub struct PathItem {
 }
 
 #[derive(Serialize)]
-pub struct PathPage {
-    pub total: u64,
-    pub items: Vec<PathItem>,
-}
-
-#[derive(Serialize)]
 pub struct Target {
     pub address: String,
     pub count: u64,
 }
 
+/// Where a tab's paths lead: a page of the addresses (most paths first), and the paths
+/// counted.
 #[derive(Serialize)]
 pub struct Targets {
-    pub total: u64,
+    #[serde(flatten)]
+    pub page: Page<Target>,
+    pub paths: u64,
     pub resolved: u64,
     pub unresolved: u64,
-    /// Most paths first.
-    pub targets: Vec<Target>,
 }
 
 /// What a pointer rescan keeps: the paths that lead to an address (checked again every
@@ -225,9 +204,7 @@ impl PointerTab {
             rescans: s.map_or(0, |s| s.rescans),
             entries: s.map_or(0, |s| s.entries),
             truncated: s.is_some_and(|s| s.truncated),
-            stopped: s.is_some_and(|s| s.stopped),
-            error: s.and_then(|s| s.error.clone()),
-            duration_ms: s.map_or(0, |s| s.duration_ms),
+            outcome: s.map(|s| s.outcome.clone()).unwrap_or_default(),
             file: s.and_then(|s| s.file.clone()),
         }
     }
@@ -236,12 +213,7 @@ impl PointerTab {
 impl State {
     /// Pointer tab `id` (the first when None), unless its pointer job is running.
     pub(super) fn idle_ptab(&mut self, id: Option<u32>) -> Result<&mut PointerTab> {
-        let job = self.job;
-        let pt = self.pointers.tabs.get_mut(id)?;
-        match job {
-            Some(j) if j.pointer_tab() == Some(pt.id) => Err(j.busy()),
-            _ => Ok(pt),
-        }
+        self.pointers.tabs.idle_mut(id, self.job)
     }
 
     /// The attached target and pointer tab `id`, both mutable.
@@ -282,10 +254,11 @@ impl Engine {
         address: &str,
         o: pointers::Options,
     ) -> Result<()> {
-        let target = parse_addr(address)?;
         o.check().map_err(Error::BadRequest)?;
+        let (r, target) = self.address(address)?;
         let mut st = self.lock();
         st.idle()?;
+        st.same_session(r.session)?;
         let (t, pt) = st.target_and_ptab(tab)?;
         let mem = t.mem.clone();
         let mods = t.modules(o.module.as_deref().into_iter()).clone();
@@ -324,14 +297,8 @@ impl Engine {
             target,
             o,
         } = job;
-        let budget = self.free_budget();
         let started = Instant::now();
-        let ctx = Ctx {
-            mem: &*mem,
-            pool: &self.pool,
-            progress: &self.progress,
-            budget,
-        };
+        let ctx = self.ctx(&*mem, self.free_budget());
         let phase = |p| {
             if let Some(Job::Pointers { phase, .. }) = &mut self.lock().job {
                 *phase = p;
@@ -339,17 +306,17 @@ impl Engine {
         };
         let res = pointers::scan(&ctx, &mods, target, &o, &phase);
         let mut ps = PointerScan::new(Some(target));
-        match res {
+        ps.outcome = match res {
             Ok(f) => {
                 ps.paths = Arc::new(f.paths);
                 ps.truncated = f.truncated;
-                ps.stopped = f.stopped;
                 ps.entries = f.entries;
+                // A walk stopped by the user keeps the paths found so far.
+                let stop = f.stopped.then_some(ScanError::Cancelled);
+                Outcome::ended(started, stop, None)
             }
-            Err(ScanError::Cancelled) => ps.stopped = true,
-            Err(e) => ps.error = Some(e.to_string()),
-        }
-        ps.duration_ms = started.elapsed().as_millis() as u64;
+            Err(e) => Outcome::ended(started, Some(e), None),
+        };
         let mut st = guard.finish();
         // The tab cannot be closed while its job runs.
         if let Ok(pt) = st.pointers.tabs.get_mut(Some(tab)) {
@@ -364,15 +331,12 @@ impl Engine {
         offset: u64,
         limit: usize,
         ty: Option<ValueType>,
-    ) -> Result<PathPage> {
+    ) -> Result<Page<PathItem>> {
         let (mem, mods, paths) = {
             let mut st = self.lock();
             let (t, pt) = st.target_and_ptab(tab)?;
             let Some(p) = &pt.scan else {
-                return Ok(PathPage {
-                    total: 0,
-                    items: Vec::new(),
-                });
+                return Ok(Page::empty(offset));
             };
             let paths = p.paths.clone();
             let page = paths.iter().skip(offset as usize).take(limit);
@@ -398,8 +362,9 @@ impl Engine {
                 }
             })
             .collect();
-        Ok(PathPage {
+        Ok(Page {
             total: paths.len() as u64,
+            offset,
             items,
         })
     }
@@ -409,9 +374,12 @@ impl Engine {
     /// address about once a second for that long and drops every path that misses once.
     /// In the background; poll status.
     pub fn start_pointer_rescan(self: &Arc<Self>, tab: Option<u32>, by: RescanBy) -> Result<()> {
+        let mut session = None;
         let (want, new_address, run) = match by {
             RescanBy::Address(ByAddress { address, seconds }) => {
-                let a = parse_addr(&address)?;
+                // Resolved once, now: a `$var` that moves later does not move the rescan.
+                let (r, a) = self.address(&address)?;
+                session = Some(r.session);
                 let run = match seconds {
                     None => None,
                     Some(s @ 1..=MAX_CHECK_SECS) => Some(Duration::from_secs(s)),
@@ -430,11 +398,14 @@ impl Engine {
                     ));
                 }
                 let b = parse_bytes(ty, &value).map_err(Error::BadRequest)?;
-                (pointers::Want::Value(b.len(), b), None, None)
+                (pointers::Want::Value(b), None, None)
             }
         };
         let mut st = self.lock();
         st.idle()?;
+        if let Some(s) = session {
+            st.same_session(s)?;
+        }
         let (t, pt) = st.target_and_ptab(tab)?;
         let p = pt
             .scan
@@ -482,12 +453,7 @@ impl Engine {
             new_address,
         } = job;
         let started = Instant::now();
-        let ctx = Ctx {
-            mem: &*mem,
-            pool: &self.pool,
-            progress: &self.progress,
-            budget: u64::MAX,
-        };
+        let ctx = self.ctx(&*mem, u64::MAX);
         let (keep, stopped) = match (run, &want) {
             (Some(run), pointers::Want::Address(a)) => {
                 let keep = pointers::check_stable(&ctx, &mods, &paths, *a, run);
@@ -500,8 +466,8 @@ impl Engine {
             return;
         };
         let p = pt.scan.as_mut().expect("kept while the rescan runs");
-        p.duration_ms = started.elapsed().as_millis() as u64;
-        p.stopped = stopped;
+        // A stopped stability check keeps what it filtered until then.
+        p.outcome = Outcome::ended(started, stopped.then_some(ScanError::Cancelled), None);
         p.truncated = false;
         match keep {
             Some(keep) => {
@@ -515,20 +481,20 @@ impl Engine {
                         .collect(),
                 );
                 p.rescans += 1;
-                p.error = None;
                 if new_address.is_some() {
                     p.address = new_address;
                 }
             }
             None => {
                 p.paths = paths;
-                p.error = Some("the rescan was stopped; the paths are unchanged".into());
+                p.outcome.error = Some("the rescan was stopped; the paths are unchanged".into());
             }
         }
     }
 
-    /// Where tab `tab`'s paths lead now: the `limit` addresses most paths resolve to.
-    pub fn pointer_targets(&self, tab: Option<u32>, limit: usize) -> Result<Targets> {
+    /// Where tab `tab`'s paths lead now: the addresses they resolve to, most paths first,
+    /// `limit` of them from place `offset`.
+    pub fn pointer_targets(&self, tab: Option<u32>, offset: u64, limit: usize) -> Result<Targets> {
         let (mem, mods, paths) = {
             let mut st = self.lock();
             let (t, pt) = st.target_and_ptab(tab)?;
@@ -563,17 +529,22 @@ impl Engine {
             .collect();
         targets.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         Ok(Targets {
-            total: paths.len() as u64,
+            page: Page {
+                total: targets.len() as u64,
+                offset,
+                items: targets
+                    .into_iter()
+                    .skip(offset as usize)
+                    .take(limit)
+                    .map(|(a, count)| Target {
+                        address: fmt_addr(a),
+                        count,
+                    })
+                    .collect(),
+            },
+            paths: paths.len() as u64,
             resolved: paths.len() as u64 - unresolved,
             unresolved,
-            targets: targets
-                .into_iter()
-                .take(limit)
-                .map(|(a, count)| Target {
-                    address: fmt_addr(a),
-                    count,
-                })
-                .collect(),
         })
     }
 

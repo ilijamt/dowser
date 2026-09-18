@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
-use super::{ALL_TYPES, CHUNK, Layout, Progress, Results, ScanSet, Segment, to_sparse};
+use super::{ALL_TYPES, CHUNK, Layout, Progress, Results, ScanError, ScanSet, Segment, to_sparse};
 use crate::maps::RangeSet;
 use crate::value::{MAX_PATTERN, ValueType};
 
@@ -149,13 +149,13 @@ pub struct Loaded {
 
 /// Reads a results file. `readable`: the attached process's readable memory, which each
 /// result must still lie in; None only checks the file and keeps nothing. `budget`: bytes
-/// the results may hold. Errors are messages; a stop is `"stopped"`.
+/// the results may hold.
 pub fn read_set(
     r: &mut dyn Read,
     readable: Option<&RangeSet>,
     budget: u64,
     progress: &Progress,
-) -> Result<Loaded, String> {
+) -> Result<Loaded, ScanError> {
     let io = |e: io::Error| match e.kind() {
         io::ErrorKind::UnexpectedEof => "the file ends early".to_string(),
         _ => e.to_string(),
@@ -167,7 +167,7 @@ pub fn read_set(
     }
     let version = get_u32(r).map_err(io)?;
     if version != VERSION {
-        return Err(format!("results file version {version} is not supported"));
+        return Err(format!("results file version {version} is not supported").into());
     }
     let len = get_u32(r).map_err(io)? as usize;
     if len > MAX_HEADER {
@@ -183,7 +183,8 @@ pub fn read_set(
             "not enough free memory to load the results: they need {} MB, {} MB are free",
             need >> 20,
             budget >> 20
-        ));
+        )
+        .into());
     }
     progress.set_total(need);
     let (mut kept, mut seen, mut used) = (0u64, 0u64, 0u64);
@@ -198,7 +199,7 @@ pub fn read_set(
         let mut count = 0u64;
         for _ in 0..p.segments {
             if progress.cancelled() {
-                return Err("stopped".into());
+                return Err(ScanError::Cancelled);
             }
             let seg = read_segment(r, lay).map_err(|e| match e.kind() {
                 io::ErrorKind::InvalidData => e.to_string(),
@@ -229,7 +230,8 @@ pub fn read_set(
                 "the {} part holds {count} results, not {}",
                 type_name(p.ty),
                 p.count
-            ));
+            )
+            .into());
         }
         parts.push(Results::new(p.ty, lay, segs));
     }

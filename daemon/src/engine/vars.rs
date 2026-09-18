@@ -2,9 +2,12 @@
 //! what writes can start from, so one change moves every entry that uses them.
 
 use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use super::address_list::AddressList;
 use super::catchers::{self, CatchDef};
 use super::{Engine, Error, Result, State, fmt_addr};
 use crate::location::{Location, MAX_VARS, Vars, check_var_name};
@@ -26,10 +29,6 @@ pub struct CatchInfo {
     #[serde(flatten)]
     pub def: CatchDef,
     pub installed: bool,
-    /// While installed: the code the hook replaced and what replaced it.
-    #[cfg(feature = "debugger")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hook: Option<catchers::HookCode>,
 }
 
 /// Catcher definitions by variable name.
@@ -75,12 +74,47 @@ pub(super) fn import_vars(list: Vec<SavedVar>, file: &str) -> Result<(Vars, Catc
     Ok((vars, catches))
 }
 
-impl State {
+/// The variables, shared copy-on-write with resolvers working outside the lock: an edit
+/// while a resolver holds them makes a new copy, so `same` tells whether they changed.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SharedVars(Arc<Vars>);
+
+impl SharedVars {
+    pub(super) fn share(&self) -> Arc<Vars> {
+        self.0.clone()
+    }
+
+    /// Whether these are still the variables `v` was shared from, unchanged.
+    pub(super) fn same(&self, v: &Arc<Vars>) -> bool {
+        Arc::ptr_eq(&self.0, v)
+    }
+}
+
+impl From<Vars> for SharedVars {
+    fn from(v: Vars) -> Self {
+        Self(Arc::new(v))
+    }
+}
+
+impl Deref for SharedVars {
+    type Target = Vars;
+    fn deref(&self) -> &Vars {
+        &self.0
+    }
+}
+
+impl DerefMut for SharedVars {
+    fn deref_mut(&mut self) -> &mut Vars {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl AddressList {
     /// The variables as an address list saves them.
     pub(super) fn export_vars(&self) -> Vec<SavedVar> {
         self.vars
             .iter()
-            .map(|(n, l)| match self.catchers.defs.get(n) {
+            .map(|(n, l)| match self.catches.get(n) {
                 Some(def) => SavedVar {
                     name: n.clone(),
                     base: String::new(),
@@ -96,10 +130,12 @@ impl State {
             })
             .collect()
     }
+}
 
+impl State {
     /// Refuses a new variable `name` once there are `MAX_VARS`.
     pub(super) fn reserve_var(&self, name: &str) -> Result<()> {
-        if !self.vars.contains_key(name) && self.vars.len() >= MAX_VARS {
+        if !self.list.vars.contains_key(name) && self.list.vars.len() >= MAX_VARS {
             return Err(Error::BadRequest(format!("at most {MAX_VARS} variables")));
         }
         Ok(())
@@ -108,9 +144,10 @@ impl State {
 
 impl Engine {
     pub fn vars(&self) -> Vec<VarItem> {
-        let (items, mem, mods) = {
+        let (items, r) = {
             let mut st = self.lock();
             let items: Vec<(VarItem, Location)> = st
+                .list
                 .vars
                 .iter()
                 .map(|(name, l)| {
@@ -119,24 +156,18 @@ impl Engine {
                         base: l.base_string(),
                         offsets: l.offset_strings(),
                         address: None,
-                        catch: st.catchers.defs.get(name).map(|d| CatchInfo {
+                        catch: st.list.catches.get(name).map(|d| CatchInfo {
                             def: d.clone(),
                             installed: st.catchers.installed(name),
-                            #[cfg(feature = "debugger")]
-                            hook: st.catchers.hook_code(name),
                         }),
                     };
                     (item, l.clone())
                 })
                 .collect();
-            let State { target, vars, .. } = &mut *st;
-            let Some(t) = target.as_mut() else {
+            let Ok(r) = st.resolver_for(items.iter().map(|(_, l)| l)) else {
                 return Vec::new();
             };
-            let mods = t
-                .modules(vars.values().filter_map(|l| l.needs_module()))
-                .clone();
-            (items, t.mem.clone(), mods)
+            (items, r)
         };
         if items
             .iter()
@@ -147,7 +178,7 @@ impl Engine {
         items
             .into_iter()
             .map(|(mut item, l)| {
-                item.address = l.resolve(&*mem, &mods).map(fmt_addr);
+                item.address = r.resolve(&l).map(fmt_addr);
                 item
             })
             .collect()
@@ -166,14 +197,14 @@ impl Engine {
         st.target()?;
         st.reserve_var(name)?;
         st.drop_catch(name)?;
-        st.vars.insert(name.into(), loc);
+        st.list.vars.insert(name.into(), loc);
         Ok(())
     }
 
     /// Removes `$name`; refused while an address list entry uses it.
     pub fn delete_var(&self, name: &str) -> Result<()> {
         let mut st = self.lock();
-        if let Some(w) = st.watch.iter().find(|w| w.loc.var() == Some(name)) {
+        if let Some(w) = st.list.entries.iter().find(|w| w.loc.var() == Some(name)) {
             return Err(Error::Conflict(format!(
                 "${name} is used by {:?}; change that entry first",
                 w.label
@@ -185,6 +216,7 @@ impl Engine {
                 .is_some_and(|r| r.is_empty() || r.starts_with(['.', '[', '+']))
         };
         if let Some(p) = st
+            .list
             .presets
             .iter()
             .find(|p| p.edits.iter().any(|e| used(&e.path)))
@@ -194,11 +226,11 @@ impl Engine {
                 p.name
             )));
         }
-        if !st.vars.contains_key(name) {
+        if !st.list.vars.contains_key(name) {
             return Err(Error::NotFound(format!("no variable ${name}")));
         }
         st.drop_catch(name)?;
-        st.vars.remove(name);
+        st.list.vars.remove(name);
         Ok(())
     }
 }

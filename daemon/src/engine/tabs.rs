@@ -1,6 +1,23 @@
 //! Tabs: search tabs and pointer tabs, each an independent piece of work.
 
+use super::job::Job;
 use super::{Error, Result, short_name};
+
+/// Search tabs or pointer tabs: which jobs work on them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TabKind {
+    Search,
+    Pointer,
+}
+
+impl TabKind {
+    fn what(self) -> &'static str {
+        match self {
+            TabKind::Search => "search",
+            TabKind::Pointer => "pointer",
+        }
+    }
+}
 
 /// Most tabs of one kind at once.
 pub const MAX_TABS: usize = 8;
@@ -16,16 +33,15 @@ pub(super) trait TabItem {
 pub(super) struct Tabs<T> {
     items: Vec<T>,
     next: u32,
-    /// `search` or `pointer`, for messages.
-    what: &'static str,
+    kind: TabKind,
 }
 
 impl<T: TabItem> Tabs<T> {
-    pub(super) fn new(what: &'static str) -> Self {
+    pub(super) fn new(kind: TabKind) -> Self {
         Self {
             items: vec![T::new(1)],
             next: 1,
-            what,
+            kind,
         }
     }
 
@@ -36,18 +52,23 @@ impl<T: TabItem> Tabs<T> {
                 .items
                 .iter()
                 .position(|t| t.id() == id)
-                .ok_or_else(|| Error::NotFound(format!("no {} tab {id}", self.what))),
+                .ok_or_else(|| Error::NotFound(format!("no {} tab {id}", self.kind.what()))),
         }
-    }
-
-    /// Tab `id`, or the first when None.
-    pub(super) fn get(&self, id: Option<u32>) -> Result<&T> {
-        Ok(&self.items[self.index(id)?])
     }
 
     pub(super) fn get_mut(&mut self, id: Option<u32>) -> Result<&mut T> {
         let i = self.index(id)?;
         Ok(&mut self.items[i])
+    }
+
+    /// Tab `id` (the first when None), unless `job` works on it.
+    pub(super) fn idle_mut(&mut self, id: Option<u32>, job: Option<Job>) -> Result<&mut T> {
+        let kind = self.kind;
+        let t = self.get_mut(id)?;
+        match job {
+            Some(j) if j.tab(kind) == Some(t.id()) => Err(j.busy()),
+            _ => Ok(t),
+        }
     }
 
     pub(super) fn iter(&self) -> std::slice::Iter<'_, T> {
@@ -58,7 +79,7 @@ impl<T: TabItem> Tabs<T> {
         if self.items.len() >= MAX_TABS {
             return Err(Error::BadRequest(format!(
                 "at most {MAX_TABS} {} tabs",
-                self.what
+                self.kind.what()
             )));
         }
         self.next += 1;
@@ -78,7 +99,7 @@ impl<T: TabItem> Tabs<T> {
         if self.items.len() == 1 {
             return Err(Error::BadRequest(format!(
                 "the last {} tab cannot be closed",
-                self.what
+                self.kind.what()
             )));
         }
         self.items.retain(|t| t.id() != id);

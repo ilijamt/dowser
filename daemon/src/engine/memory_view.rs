@@ -7,7 +7,6 @@ use serde::Serialize;
 
 use super::{Engine, Error, Result, fmt_addr};
 use crate::disasm::{self, Disassembly, MAX_ROWS};
-use crate::location::Location;
 use crate::memory::read_pages;
 
 /// Most bytes one request reads.
@@ -41,8 +40,8 @@ impl Engine {
                 "the length must be 1 to {MAX_VIEW} bytes"
             )));
         }
-        let loc = Location::parse(address, &[]).map_err(Error::BadRequest)?;
-        let (mem, start, ptr_size) = self.lock().resolve_expr(&loc)?;
+        let (r, start) = self.address(address)?;
+        let (mem, ptr_size) = (r.mem.clone(), r.ptr_size());
 
         let end = start
             .checked_add(length as u64)
@@ -60,7 +59,7 @@ impl Engine {
 
         let regions = mem
             .regions()
-            .map_err(|e| Error::BadRequest(format!("reading the memory map: {e}")))?
+            .map_err(|e| Error::Failed(format!("reading the memory map: {e}")))?
             .into_iter()
             .filter(|r| r.start < end && start < r.end)
             .map(|r| MemRegion {
@@ -92,14 +91,7 @@ impl Engine {
                 "count must be 1 to {MAX_ROWS}, and before at most count"
             )));
         }
-        let loc = Location::parse(address, &[]).map_err(Error::BadRequest)?;
-        let (mem, start, mods) = {
-            let mut st = self.lock();
-            let (mem, start, _) = st.resolve_expr(&loc)?;
-            let mods = st.target_mut()?.modules(std::iter::empty()).clone();
-            (mem, start, mods)
-        };
-        // Decoded without the lock: going back tries up to `before` × 15 starts.
-        Ok(disasm::disassemble(&*mem, &mods, start, before, count))
+        let (r, start) = self.address(address)?;
+        Ok(disasm::disassemble(&*r.mem, &r.mods, start, before, count))
     }
 }

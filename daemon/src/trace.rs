@@ -67,11 +67,12 @@ pub struct RawHit {
 }
 
 /// Hits grouped by instruction.
-#[derive(Default)]
 pub struct Hits {
     pub items: Vec<Item>,
     index: HashMap<u64, usize>,
     pub total: u64,
+    /// The code's bitness (`disasm::bitness`).
+    bitness: u32,
 }
 
 /// Stack bytes searched for return addresses at each hit.
@@ -90,13 +91,16 @@ const STACK_KEY: usize = 4;
 pub struct Callers {
     code: RangeSet,
     checked: HashMap<u64, bool>,
+    /// Stack words and code: 8 bytes and 64-bit, or 4 and 32-bit (WoW64).
+    ptr_size: usize,
 }
 
 impl Callers {
-    pub fn new(regions: &[Region]) -> Self {
+    pub fn new(regions: &[Region], ptr_size: usize) -> Self {
         Self {
             code: RangeSet::merge(regions.iter().filter(|r| r.exec).map(|r| (r.start, r.end))),
             checked: HashMap::new(),
+            ptr_size: if ptr_size == 4 { 4 } else { 8 },
         }
     }
 
@@ -104,20 +108,23 @@ impl Callers {
     /// from `rsp` (where a conditional catcher can compare it).
     pub fn at(&mut self, mem: &dyn Memory, rsp: u64) -> Vec<(u64, u32)> {
         let mut stack = vec![0u8; STACK_SCAN];
-        let n = mem.read_at(rsp, &mut stack) / 8 * 8;
+        let w = self.ptr_size;
+        let n = mem.read_at(rsp, &mut stack) / w * w;
         let mut out = Vec::new();
-        let (words, _) = stack[..n].as_chunks::<8>();
-        for (i, &v) in words.iter().enumerate() {
+        for (i, word) in stack[..n].chunks_exact(w).enumerate() {
+            let mut v = [0u8; 8];
+            v[..w].copy_from_slice(word);
             let v = u64::from_le_bytes(v);
             if v < 8 || !self.code.contains(v) {
                 continue;
             }
+            let bits = disasm::bitness(w);
             let call = *self.checked.entry(v).or_insert_with(|| {
                 let mut before = [0u8; 7];
-                mem.read_at(v - 7, &mut before) == 7 && disasm::call_before(&before, v)
+                mem.read_at(v - 7, &mut before) == 7 && disasm::call_before(&before, v, bits)
             });
             if call {
-                out.push((v, 8 * i as u32));
+                out.push((v, (w * i) as u32));
                 if out.len() == MAX_FRAMES {
                     break;
                 }
@@ -171,8 +178,22 @@ impl Item {
 }
 
 impl Hits {
-    /// Records a hit; `code` is the up to 15 bytes that end at its rip, `stack` the
-    /// return addresses on its stack.
+    pub fn new(bitness: u32) -> Self {
+        Self {
+            items: Vec::new(),
+            index: HashMap::new(),
+            total: 0,
+            bitness,
+        }
+    }
+
+    /// Whether an instruction ending at `rip` was hit already (its code is decoded).
+    pub fn contains(&self, rip: u64) -> bool {
+        self.index.contains_key(&rip)
+    }
+
+    /// Records a hit; `code` is the up to 15 bytes that end at its rip (only looked at
+    /// when `contains` says no), `stack` the return addresses on its stack.
     pub fn add(&mut self, hit: &RawHit, code: &[u8], stack: Vec<(u64, u32)>, req: &Request) {
         self.total += 1;
         let rip = hit.regs.rip;
@@ -186,7 +207,7 @@ impl Hits {
         let watch = (req.address, req.address + req.size);
         self.index.insert(rip, self.items.len());
         let mut it = Item {
-            found: disasm::before(code, rip, &hit.regs, watch),
+            found: disasm::before(code, rip, &hit.regs, watch, self.bitness),
             next_ip: rip,
             count: 1,
             first: hit.regs,
@@ -224,8 +245,34 @@ pub trait Tracee {
     fn alloc_near(&self, near: u64) -> io::Result<u64>;
 
     /// With every thread of the target stopped and stepped out of the `avoid` ranges,
-    /// writes each `(address, bytes)`: changes code no thread is executing.
-    fn patch_code(&self, writes: &[(u64, &[u8])], avoid: &[(u64, u64)]) -> io::Result<()>;
+    /// checks that each patch's `expect` bytes are there, then writes each `new`: changes
+    /// code no thread is executing. When any check fails nothing is written.
+    fn patch_code(&self, patches: &[Patch<'_>], avoid: &[(u64, u64)]) -> io::Result<()>;
+}
+
+/// One change of the game's code: `new` over `expect` at `at`.
+pub struct Patch<'a> {
+    pub at: u64,
+    pub expect: &'a [u8],
+    pub new: &'a [u8],
+}
+
+/// Checks every patch's `expect` in `mem`, then writes every `new`; for a `Tracee`'s
+/// `patch_code` once the threads are stopped.
+pub fn apply(mem: &dyn Memory, patches: &[Patch<'_>]) -> io::Result<()> {
+    for p in patches {
+        let mut now = vec![0u8; p.expect.len()];
+        if mem.read_at(p.at, &mut now) != now.len() || now != p.expect {
+            return Err(io::Error::other(format!(
+                "the code at 0x{:x} changed; nothing was written",
+                p.at
+            )));
+        }
+    }
+    for p in patches {
+        mem.write_at(p.at, p.new)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -250,6 +297,24 @@ mod tests {
     }
 
     #[test]
+    fn patches_check_every_expected_byte_first() {
+        let mem = crate::memory::FakeMemory::new().with_region(0x1000, vec![0x90; 0x100]);
+        let p = |at, expect: &'static [u8]| Patch {
+            at,
+            expect,
+            new: &[0xcc, 0xcc],
+        };
+        // The second patch's bytes are not what it expects: neither is written.
+        assert!(apply(&mem, &[p(0x1000, &[0x90, 0x90]), p(0x1010, &[0x90, 0x00])]).is_err());
+        let mut b = [0u8; 2];
+        mem.read_at(0x1000, &mut b);
+        assert_eq!(b, [0x90, 0x90]);
+        apply(&mem, &[p(0x1000, &[0x90, 0x90])]).unwrap();
+        mem.read_at(0x1000, &mut b);
+        assert_eq!(b, [0xcc, 0xcc]);
+    }
+
+    #[test]
     fn hits_group_by_instruction() {
         let req = Request {
             address: 0x5000,
@@ -263,10 +328,12 @@ mod tests {
             ..Regs::default()
         };
         regs.gpr[0] = 0x5000;
-        let mut h = Hits::default();
+        let mut h = Hits::new(64);
         h.add(&RawHit { tid: 1, regs }, &code, Vec::new(), &req);
+        assert!(h.contains(0x2002));
         regs.gpr[2] = 7;
-        h.add(&RawHit { tid: 2, regs }, &code, Vec::new(), &req);
+        // A known instruction's code is not looked at again.
+        h.add(&RawHit { tid: 2, regs }, &[], Vec::new(), &req);
         assert_eq!((h.total, h.items.len(), h.items[0].count), (2, 1, 2));
         let f = h.items[0].found.as_ref().unwrap();
         assert_eq!((f.start, f.text.as_str()), (0x2000, "mov [rax],edx"));

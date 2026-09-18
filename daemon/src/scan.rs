@@ -94,6 +94,18 @@ impl std::fmt::Display for ScanError {
     }
 }
 
+impl From<String> for ScanError {
+    fn from(m: String) -> Self {
+        Self::Failed(m)
+    }
+}
+
+impl From<&str> for ScanError {
+    fn from(m: &str) -> Self {
+        Self::Failed(m.into())
+    }
+}
+
 fn step(ty: ValueType, aligned: bool) -> usize {
     if aligned { ty.size() } else { 1 }
 }

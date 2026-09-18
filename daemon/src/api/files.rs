@@ -12,11 +12,8 @@ use serde::Deserialize;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
-use super::{ApiResult, App, Body, Name, TabQuery, no_content};
+use super::{ApiResult, App, Body, Name, TabQuery, accepted, no_content};
 use crate::engine::saved::Kind;
-
-/// Largest upload: a full pointer list (1 M paths of about 50 bytes).
-const UPLOAD_LIMIT: usize = 96 << 20;
 
 /// Address lists, saved results, and Cheat Engine tables in and out of the address list.
 pub fn routes() -> Router<App> {
@@ -27,34 +24,10 @@ pub fn routes() -> Router<App> {
         )
         .route("/ct/export", get(export_ct))
         .route("/ct/scripts", get(ct_scripts).delete(clear_ct_scripts))
-        .merge(scan_routes())
+        .merge(kind_routes(Kind::Scans, post(save_scan), post(load_scan)))
 }
 
-/// Saved results: like `kind_routes`, but the content is streamed both ways, since a
-/// file can be gigabytes.
-fn scan_routes() -> Router<App> {
-    let kind = Kind::Scans;
-    Router::new()
-        .route(
-            "/files/scans",
-            post(save_scan).get(move |State(app): State<App>| list_files(app, kind)),
-        )
-        .route("/files/scans/load", post(load_scan))
-        .route(
-            "/files/scans/{name}",
-            delete(
-                move |State(app): State<App>, UrlPath(name): UrlPath<String>| {
-                    delete_file(app, kind, name)
-                },
-            ),
-        )
-        .route(
-            "/files/scans/{name}/content",
-            get(download_scan).put(upload_scan),
-        )
-}
-
-/// Saves search tab `?tab=`'s results.
+/// Saves search tab `?tab=`'s results, as a job: `202`, then status `file`.
 async fn save_scan(
     State(app): State<App>,
     Query(q): Query<TabQuery>,
@@ -62,40 +35,37 @@ async fn save_scan(
 ) -> ApiResult<StatusCode> {
     app.run(move |e| e.save_scan_file(q.tab, &b.name))
         .await
-        .map(no_content)
+        .map(accepted)
 }
 
-/// Replaces search tab `?tab=`'s results: `{kept, dropped}`.
+/// Replaces search tab `?tab=`'s results, as a job: `202`, then status `file` with what
+/// was kept and dropped.
 async fn load_scan(
     State(app): State<App>,
     Query(q): Query<TabQuery>,
     Body(b): Body<Name>,
-) -> ApiResult<impl IntoResponse> {
-    Ok(Json(
-        app.run(move |e| e.load_scan_file(q.tab, &b.name)).await?,
-    ))
+) -> ApiResult<StatusCode> {
+    app.run(move |e| e.load_scan_file(q.tab, &b.name))
+        .await
+        .map(accepted)
 }
 
-async fn download_scan(
-    State(app): State<App>,
-    UrlPath(name): UrlPath<String>,
-) -> ApiResult<Response> {
+/// Streams a saved file to the client.
+async fn download(app: App, kind: Kind, name: String) -> ApiResult<Response> {
     let n = name.clone();
-    let (path, game) = app.run(move |e| e.scan_file_path(&n)).await?;
+    let (path, game) = app.run(move |e| e.saved_file(kind, &n)).await?;
     let req = axum::http::Request::new(axum::body::Body::empty());
     let mut res = ServeFile::new(path)
         .oneshot(req)
         .await
         .unwrap_or_else(|e| match e {})
         .map(axum::body::Body::new);
-    let disposition = format!(
-        "attachment; filename=\"{}\"",
-        Kind::Scans.file_name(&game, &name)
-    );
+    // The name passed check_name, so it needs no quoting beyond the quotes.
+    let disposition = format!("attachment; filename=\"{}\"", kind.file_name(&game, &name));
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static(Kind::Scans.content_type()),
+        HeaderValue::from_static(kind.content_type()),
     );
     if let Ok(v) = HeaderValue::from_str(&disposition) {
         h.insert(header::CONTENT_DISPOSITION, v);
@@ -103,15 +73,17 @@ async fn download_scan(
     Ok(res)
 }
 
-/// Streams the body to the engine, which writes it as it arrives.
-async fn upload_scan(
-    State(app): State<App>,
-    UrlPath(name): UrlPath<String>,
+/// Streams the body to the engine, which writes it as it arrives and checks it before
+/// keeping it.
+async fn upload(
+    app: App,
+    kind: Kind,
+    name: String,
     mut body: axum::body::Body,
 ) -> ApiResult<StatusCode> {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(16);
-    let store =
-        app.run(move |e| e.upload_scan_file(&name, std::iter::from_fn(move || rx.blocking_recv())));
+    let store = app
+        .run(move |e| e.upload_saved(kind, &name, std::iter::from_fn(move || rx.blocking_recv())));
     let feed = async move {
         while let Some(frame) =
             std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
@@ -133,7 +105,6 @@ async fn upload_scan(
     let (res, ()) = tokio::join!(store, feed);
     res.map(no_content)
 }
-
 #[derive(Deserialize)]
 struct ImportQuery {
     #[serde(default)]
@@ -194,7 +165,8 @@ async fn compare_pointers(
 }
 
 /// `/files/<kind>`: list (GET) and `save`, `/load`, then delete, download and upload of
-/// one list.
+/// one file. Content is streamed both ways, since a results file can be gigabytes;
+/// `Kind::upload_limit` bounds an upload.
 fn kind_routes(kind: Kind, save: MethodRouter<App>, load: MethodRouter<App>) -> Router<App> {
     let base = format!("/files/{}", kind.folder());
     Router::new()
@@ -221,9 +193,8 @@ fn kind_routes(kind: Kind, save: MethodRouter<App>, load: MethodRouter<App>) -> 
             .put(
                 move |State(app): State<App>,
                       UrlPath(name): UrlPath<String>,
-                      body: axum::body::Bytes| upload(app, kind, name, body),
-            )
-            .layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
+                      body: axum::body::Body| upload(app, kind, name, body),
+            ),
         )
 }
 
@@ -267,31 +238,6 @@ async fn load_pointers(
 
 async fn delete_file(app: App, kind: Kind, name: String) -> ApiResult<StatusCode> {
     app.run(move |e| e.delete_saved_file(kind, &name))
-        .await
-        .map(no_content)
-}
-
-async fn download(app: App, kind: Kind, name: String) -> ApiResult<impl IntoResponse> {
-    let n = name.clone();
-    let (bytes, game) = app.run(move |e| e.read_saved(kind, &n)).await?;
-    // The name passed check_name, so it needs no quoting beyond the quotes.
-    let disposition = format!("attachment; filename=\"{}\"", kind.file_name(&game, &name));
-    Ok((
-        [
-            (header::CONTENT_TYPE, kind.content_type().to_string()),
-            (header::CONTENT_DISPOSITION, disposition),
-        ],
-        bytes,
-    ))
-}
-
-async fn upload(
-    app: App,
-    kind: Kind,
-    name: String,
-    body: axum::body::Bytes,
-) -> ApiResult<StatusCode> {
-    app.run(move |e| e.upload_saved(kind, &name, &body))
         .await
         .map(no_content)
 }

@@ -1,7 +1,11 @@
 //! Find owners: what holds a pointer found in memory, named as a
 //! static field, an array element or an object's field, so a path can be built upwards.
 
-use super::{Held, Il2cpp, read, read_u64, u32_at, u64_at};
+use std::sync::Arc;
+
+use super::{
+    ARRAY_DATA, ARRAY_LEN, ClassInfo, FieldInfo, Held, Il2cpp, read, read_u64, u32_at, u64_at,
+};
 use crate::memory::Memory;
 
 /// How far before a pointer its object's start is looked for.
@@ -42,21 +46,43 @@ impl Il2cpp {
         out
     }
 
-    /// The fields of class `k` and its parents that are not static: name, offset, type.
-    pub fn instance_fields(&self, mem: &dyn Memory, k: u64) -> Vec<super::Field> {
+    /// Class `k` and its parents, `k` first; with `stop_at_roots`, not the runtime's root
+    /// classes (`System.Object`, `System.ValueType`, `UnityEngine.Object`).
+    pub fn class_chain(
+        &self,
+        mem: &dyn Memory,
+        k: u64,
+        stop_at_roots: bool,
+    ) -> Vec<Arc<ClassInfo>> {
         let mut chain = Vec::new();
         let mut c = k;
         while c != 0 && chain.len() < 16 {
-            chain.push(c);
-            c = read_u64(mem, c + self.layout.parent).unwrap_or(0);
+            let Some(info) = self.info(mem, c) else {
+                break;
+            };
+            if stop_at_roots
+                && matches!(
+                    info.name.full().as_str(),
+                    "System.Object" | "System.ValueType" | "UnityEngine.Object"
+                )
+            {
+                break;
+            }
+            c = info.parent;
+            chain.push(info);
         }
-        // The root class's fields first, as C# lays them out.
         chain
+    }
+
+    /// The fields of class `k` and its parents that are not static, the root class's
+    /// first, as C# lays them out.
+    pub fn instance_fields(&self, mem: &dyn Memory, k: u64) -> Vec<FieldInfo> {
+        self.class_chain(mem, k, false)
             .iter()
             .rev()
-            .filter_map(|&c| self.class_at(mem, c))
-            .flat_map(|c| c.fields)
+            .flat_map(|c| c.fields.iter())
             .filter(|f| !f.is_static && !f.literal)
+            .cloned()
             .collect()
     }
 
@@ -86,7 +112,7 @@ impl Il2cpp {
         if read_u64(mem, obj + 8).is_some_and(|m| m != 0 && self.is_class(mem, m)) {
             return false;
         }
-        let Some(size) = read(mem, k + l.instance_size, 4).map(|b| u32_at(&b, 0) as u64) else {
+        let Some(size) = self.info(mem, k).map(|c| c.instance_size) else {
             return false;
         };
         if size < 0x10 || read(mem, obj, size as usize).is_none() {
@@ -112,14 +138,14 @@ impl Il2cpp {
             let (s, e, k) = statics[i - 1];
             if at < e {
                 let off = (at - s) as i32;
-                let f = self
-                    .class_at(mem, k)?
+                let c = self.info(mem, k)?;
+                let f = c
                     .fields
-                    .into_iter()
+                    .iter()
                     .find(|f| f.is_static && !f.literal && f.offset == off)?;
                 return Some(Owner::Static {
                     class: k,
-                    field: f.name,
+                    field: f.name.clone(),
                 });
             }
         }
@@ -132,12 +158,11 @@ impl Il2cpp {
             if k == 0 || !k.is_multiple_of(8) || !self.is_class(mem, k) {
                 continue;
             }
-            let (_, name) = self.class_name_at(mem, k)?;
-            if name.ends_with("[]") {
-                let len = read_u64(mem, c + 0x18)?;
-                let size =
-                    read(mem, k + self.layout.element_size, 4).map(|b| u32_at(&b, 0) as u64)?;
-                let off = at.checked_sub(c + 0x20)?;
+            let info = self.info(mem, k)?;
+            if info.is_array() {
+                let len = read_u64(mem, c + ARRAY_LEN)?;
+                let size = info.element.1;
+                let off = at.checked_sub(c + ARRAY_DATA)?;
                 let index = (size > 0 && off % size == 0).then_some(off / size)?;
                 return (index < len).then_some(Owner::Element {
                     array: c,
@@ -145,8 +170,7 @@ impl Il2cpp {
                     index,
                 });
             }
-            let size = read(mem, k + self.layout.instance_size, 4).map(|b| u32_at(&b, 0) as u64)?;
-            if back >= size {
+            if back >= info.instance_size {
                 // Past the end of this object: the pointer is not in an object we know.
                 return None;
             }

@@ -20,6 +20,14 @@ pub enum Segment {
 }
 
 impl Segment {
+    /// The lowest address it covers; segments are kept in this order.
+    fn start(&self) -> u64 {
+        match self {
+            Self::Dense { base, .. } => *base,
+            Self::Sparse { addrs, .. } => addrs[0],
+        }
+    }
+
     pub(super) fn count(&self) -> u64 {
         match self {
             Self::Dense { count, .. } => *count,
@@ -94,13 +102,9 @@ impl Results {
     /// Value bytes stored for `addr`, if it is a candidate position of these results.
     pub(super) fn lookup(&self, addr: u64) -> Option<&[u8]> {
         let Layout { size, step } = self.layout();
-        let start = |s: &Segment| match s {
-            Segment::Dense { base, .. } => *base,
-            Segment::Sparse { addrs, .. } => addrs[0],
-        };
         let i = self
             .segments
-            .partition_point(|s| start(s) <= addr)
+            .partition_point(|s| s.start() <= addr)
             .checked_sub(1)?;
         match &self.segments[i] {
             Segment::Dense { base, bytes, .. } => {
@@ -116,10 +120,11 @@ impl Results {
     }
 
     pub(super) fn dense_bytes(&self, at: u64) -> Option<&[u8]> {
-        self.segments.iter().find_map(|s| match s {
+        let i = self.segments.partition_point(|s| s.start() < at);
+        match self.segments.get(i)? {
             Segment::Dense { base, bytes, .. } if *base == at => Some(bytes.as_slice()),
             _ => None,
-        })
+        }
     }
 
     pub(super) fn layout(&self) -> Layout {

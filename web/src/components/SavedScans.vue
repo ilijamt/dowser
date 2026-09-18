@@ -2,7 +2,6 @@
 import { computed } from 'vue'
 import Button from 'openvue/button'
 import Tag from 'openvue/tag'
-import { useDaemonStore } from '../stores/daemon'
 import { useScanStore } from '../stores/scan'
 import { ask } from '../composables/ask'
 import { useGuard } from '../composables/guard'
@@ -10,8 +9,7 @@ import { usePending } from '../composables/pending'
 
 // Copies of this tab's results a later scan can compare with ("Compare to").
 const scan = useScanStore()
-const daemon = useDaemonStore()
-const savedNames = computed(() => daemon.status?.saved ?? [])
+const savedNames = computed(() => scan.info?.saved ?? [])
 
 const { confirm } = useGuard()
 const { busy, run } = usePending()
@@ -22,7 +20,7 @@ async function save() {
     label: 'Name',
     ok: 'Save',
     hint: 'A later scan can compare with it (Compare to). The same name replaces the older copy.',
-    maxlength: 40,
+    maxlength: 32,
   })
   if (n) await run('save', () => scan.saveScan(n))
 }

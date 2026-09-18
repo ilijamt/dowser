@@ -97,6 +97,7 @@ Never run `git commit` or `git push` unless the user asks.
   on a live game asks first; anything else acts at once and offers Undo.
 - Full keyboard use, visible focus, WCAG AA contrast in light and dark, labelled controls, and
   state changes announced.
+- Cards reach each other only through `actions.ts`. Feature checks go through `can`.
 
 ## Commits
 

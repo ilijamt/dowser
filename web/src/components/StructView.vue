@@ -9,11 +9,10 @@ import Message from 'openvue/message'
 import Select from 'openvue/select'
 import type { MenuItem } from 'openvue/menuitem'
 import { api, type DissectField, type FieldType, type PointerTarget, type ValueType } from '../api'
-import { can, closeTool, findPointers, findWhat, viewMemory } from '../actions'
+import { addressActions, asMenu, closeTool, viewMemory } from '../actions'
 import { ask } from '../composables/ask'
 import { useGuard } from '../composables/guard'
-import { NUMBER_TYPES, TEXT_TYPES, TYPE_LABELS, isText, toHex, watchSize } from '../format'
-import { useDaemonStore } from '../stores/daemon'
+import { NUMBER_TYPES, TEXT_TYPES, TYPE_LABELS, count, isText, toHex } from '../format'
 import { LENGTHS, MAX_COLUMNS, MAX_DEPTH, nodeKey, useStructStore, type StructNode } from '../stores/structs'
 import { useWatchStore } from '../stores/watch'
 import ErrorNote from './ErrorNote.vue'
@@ -22,7 +21,6 @@ import HelpNote from './HelpNote.vue'
 // Cheat Engine's "Dissect data/structures": memory as fields with guessed types, a user
 // structure's fields where it names them, several addresses side by side.
 const s = useStructStore()
-const daemon = useDaemonStore()
 const watchStore = useWatchStore()
 const { confirm } = useGuard()
 
@@ -39,7 +37,7 @@ onUnmounted(s.stopPolling)
 const root = computed(() => s.root)
 const structOptions = computed(() => [
   { label: 'None (guess every field)', value: null },
-  ...s.defs.map((d) => ({ label: `${d.name} (${d.fields.length} ${d.fields.length === 1 ? 'field' : 'fields'})`, value: d.name })),
+  ...s.defs.map((d) => ({ label: `${d.name} (${count(d.fields.length, 'field')})`, value: d.name })),
 ])
 const lengthOptions = LENGTHS.map((n) => ({ label: `${n} bytes`, value: n }))
 
@@ -173,7 +171,6 @@ const menuItems = computed<MenuItem[]>(() => {
   const at = a === null ? null : toHex(a)
   const t = valueType(r.node, f)
   const target = f.cells[0]?.target
-  const traceOff = !at || !watchSize(t) || daemon.running
   const editOff = !s.editable(r.node)
   const items: MenuItem[] = []
   if (f.type === 'pointer')
@@ -183,14 +180,9 @@ const menuItems = computed<MenuItem[]>(() => {
       command: () => s.toggle(r.node, f),
     })
   items.push({ label: 'Add to list', disabled: !s.locationOf(r.node, f, 0), command: () => addToList(r) })
-  items.push({ label: 'View memory', disabled: !at, command: () => viewMemory(at!) })
+  items.push(...asMenu(addressActions(at, t, { only: ['view'] })))
   if (target) items.push({ label: 'View memory it points to', command: () => viewMemory(target.address) })
-  if (can.pointers) items.push({ label: 'Find pointers', disabled: !at || isText(t), command: () => findPointers(at!, t) })
-  if (can.trace)
-    items.push(
-      { label: 'Find what writes', disabled: traceOff, command: () => void findWhat(at!, t, 'write') },
-      { label: 'Find what accesses', disabled: traceOff, command: () => void findWhat(at!, t, 'access') },
-    )
+  items.push(...asMenu(addressActions(at, t, { only: ['pointers', 'writes', 'accesses'] })))
   items.push(
     { separator: true },
     { label: 'Set type…', disabled: editOff, command: () => openTypes(r) },
