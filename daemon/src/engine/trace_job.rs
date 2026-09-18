@@ -1,19 +1,19 @@
-//! Find what writes / accesses an address: a background job around `Memory::watch`.
+//! Find what writes / accesses an address: a background job around `Tracee::watch`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use super::job::{Job, JobGuard};
+use super::job::{Job, JobGuard, Outcome};
 use super::{Engine, Error, Result, fmt_addr};
-use crate::disasm::MAX_LEN;
-use crate::location::Location;
+use crate::disasm::{self, MAX_LEN};
 use crate::memory::Memory;
 use crate::regs::Regs;
 use crate::trace::{self, Callers, Hits, Kind, RawHit, Request};
+use crate::value::hex_bytes;
 
 /// Hits after which a trace stops by itself: "access" on a hot address can stop the
 /// game thousands of times a second.
@@ -25,8 +25,14 @@ pub(super) struct TraceState {
     seconds: u64,
     running: bool,
     limited: bool,
-    error: Option<String>,
-    hits: Hits,
+    outcome: Outcome,
+    /// Behind a lock of its own: hits are recorded while the hitting game thread is
+    /// stopped, which must not wait for the engine's lock.
+    hits: Arc<Mutex<Hits>>,
+}
+
+fn lock(hits: &Mutex<Hits>) -> MutexGuard<'_, Hits> {
+    hits.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[derive(Serialize)]
@@ -49,10 +55,17 @@ pub struct TraceItem {
     /// `module+offset` inside a module's image.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r#static: Option<String>,
+    /// Code a catcher's hook moved into its stub: the catcher and where the code is in
+    /// the game.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved: Option<MovedFrom>,
     pub count: u64,
     /// Intel syntax; null when the bytes before rip did not decode.
     pub instruction: Option<String>,
     pub bytes: Option<String>,
+    /// The register a catcher here most likely keeps, as the disassembly suggests it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub register: Option<&'static str>,
     /// `read`, `write` or `read-write`.
     pub access: Option<&'static str>,
     /// The memory operand's address, from the registers after the instruction.
@@ -61,6 +74,15 @@ pub struct TraceItem {
     pub latest: Vec<Reg>,
     /// Call stacks at the hits (return addresses found on the stack), most seen first.
     pub stacks: Vec<StackView>,
+}
+
+#[derive(Serialize)]
+pub struct MovedFrom {
+    /// The catcher variable, without `$`.
+    pub var: String,
+    pub address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#static: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -90,8 +112,19 @@ pub struct TraceView {
     pub hits: u64,
     /// Stopped at the hit limit.
     pub limited: bool,
-    pub error: Option<String>,
+    /// How it ended; `stopped` by the user before its time.
+    #[serde(flatten)]
+    pub outcome: Outcome,
     pub items: Vec<TraceItem>,
+}
+
+/// What the trace job's thread gets.
+struct Run {
+    mem: Arc<dyn Memory>,
+    req: Request,
+    seconds: u64,
+    ptr_size: usize,
+    hits: Arc<Mutex<Hits>>,
 }
 
 /// Up to 15 bytes that end at `rip`; fewer when the page before is unmapped.
@@ -127,41 +160,55 @@ impl Engine {
                 "watch for 1 to {MAX_SECONDS} seconds"
             )));
         }
-        let loc = Location::parse(address, &[]).map_err(Error::BadRequest)?;
+        let (r, addr) = self.address(address)?;
+        let (mem, ptr_size) = (r.mem.clone(), r.ptr_size());
         let mut st = self.lock();
         st.idle()?;
-        st.target()?.require_running()?;
-        let (mem, addr, _) = st.resolve_expr(&loc)?;
+        st.same_session(r.session)?.require_running()?;
         let req = Request {
             address: addr,
             size,
             kind,
         };
         req.check().map_err(Error::BadRequest)?;
+        let hits = Arc::new(Mutex::new(Hits::new(disasm::bitness(ptr_size))));
         st.trace = Some(TraceState {
             req,
             seconds,
             running: true,
             limited: false,
-            error: None,
-            hits: Hits::default(),
+            outcome: Outcome::default(),
+            hits: hits.clone(),
         });
         self.spawn_job(
             st,
             Job::Trace,
-            (mem, req, seconds),
+            Run {
+                mem,
+                req,
+                seconds,
+                ptr_size,
+                hits,
+            },
             Self::run_trace,
             |st, _| st.trace = None,
         )
     }
 
     /// Runs on its own thread: ptrace needs every call from the thread that attached.
-    fn run_trace(&self, (mem, req, seconds): (Arc<dyn Memory>, Request, u64), guard: JobGuard<'_>) {
+    fn run_trace(&self, run: Run, guard: JobGuard<'_>) {
+        let Run {
+            mem,
+            req,
+            seconds,
+            ptr_size,
+            hits,
+        } = run;
         let started = Instant::now();
         let limit = Duration::from_secs(seconds);
         self.progress.set_total(seconds * 1000);
         let total = AtomicU64::new(0);
-        let mut callers = Callers::new(&mem.regions().unwrap_or_default());
+        let mut callers = Callers::new(&mem.regions().unwrap_or_default(), ptr_size);
         let stop = || {
             let el = started.elapsed();
             self.progress
@@ -170,75 +217,84 @@ impl Engine {
         };
         let mut on_hit = |h: RawHit| {
             total.fetch_add(1, Relaxed);
-            let code = code_before(&*mem, h.regs.rip);
+            let rip = h.regs.rip;
+            // Read only for an instruction not seen yet: the game thread waits meanwhile.
+            let code = if lock(&hits).contains(rip) {
+                Vec::new()
+            } else {
+                code_before(&*mem, rip)
+            };
             // The thread is still stopped, so its stack is as the instruction left it.
             let stack = callers.at(&*mem, h.regs.gpr[4]);
-            if let Some(t) = self.lock().trace.as_mut() {
-                t.hits.add(&h, &code, stack, &req);
-            }
+            lock(&hits).add(&h, &code, stack, &req);
         };
         let res = trace::tracee(&*mem).and_then(|t| t.watch(&req, &stop, &mut on_hit));
         let mut st = guard.finish();
         if let Some(t) = st.trace.as_mut() {
             t.running = false;
             t.limited = total.load(Relaxed) >= MAX_HITS;
-            t.error = res.err().map(|e| e.to_string());
+            t.outcome = Outcome {
+                error: res.err().map(|e| e.to_string()),
+                stopped: self.progress.cancelled(),
+                duration_ms: started.elapsed().as_millis() as u64,
+            };
         }
     }
 
     /// The last watch's results, grouped by instruction, most hits first.
     pub fn trace(&self) -> Result<Option<TraceView>> {
-        let mut st = self.lock();
-        let Some(t) = st.trace.as_ref() else {
-            return Ok(None);
+        let (view, hits, mods, moved) = {
+            let mut st = self.lock();
+            let Some(t) = st.trace.as_ref() else {
+                return Ok(None);
+            };
+            let view = TraceView {
+                address: fmt_addr(t.req.address),
+                size: t.req.size,
+                kind: t.req.kind,
+                seconds: t.seconds,
+                running: t.running,
+                hits: 0,
+                limited: t.limited,
+                outcome: t.outcome.clone(),
+                items: Vec::new(),
+            };
+            let hits = t.hits.clone();
+            let mods = st
+                .target
+                .as_mut()
+                .map(|tg| tg.modules(std::iter::empty()).clone());
+            (view, hits, mods, st.catchers.moved())
         };
-        let keys: Vec<u64> = t
-            .hits
-            .items
-            .iter()
-            .map(|it| it.found.as_ref().map_or(it.next_ip, |f| f.start))
-            .collect();
-        let frames: Vec<u64> = t
-            .hits
+        let static_name = |a: u64| mods.as_ref().and_then(|m| m.static_name(a));
+        let hits = lock(&hits);
+        let frame_names: HashMap<u64, String> = hits
             .items
             .iter()
             .flat_map(|it| it.stacks.iter().flat_map(|s| s.frames.iter().copied()))
+            .filter_map(|a| Some((a, static_name(a)?)))
             .collect();
-        let (names, frame_names): (Vec<Option<String>>, HashMap<u64, String>) =
-            match st.target.as_mut() {
-                Some(tg) => {
-                    let mods = tg.modules(std::iter::empty());
-                    (
-                        keys.iter().map(|&a| mods.static_name(a)).collect(),
-                        frames
-                            .iter()
-                            .filter_map(|&a| Some((a, mods.static_name(a)?)))
-                            .collect(),
-                    )
-                }
-                None => (vec![None; keys.len()], HashMap::new()),
-            };
-        let t = st.trace.as_ref().expect("checked above");
-        let mut items: Vec<TraceItem> = t
-            .hits
+        let mut items: Vec<TraceItem> = hits
             .items
             .iter()
-            .zip(keys)
-            .zip(names)
-            .map(|((it, key), name)| {
+            .map(|it| {
                 let f = it.found.as_ref();
+                let key = f.map_or(it.next_ip, |f| f.start);
                 TraceItem {
                     address: fmt_addr(key),
-                    r#static: name,
+                    r#static: static_name(key),
+                    moved: moved.iter().find_map(|m| {
+                        let o = m.origin(key)?;
+                        Some(MovedFrom {
+                            var: m.var.clone(),
+                            address: fmt_addr(o),
+                            r#static: static_name(o),
+                        })
+                    }),
                     count: it.count,
                     instruction: f.map(|f| f.text.clone()),
-                    bytes: f.map(|f| {
-                        f.bytes
-                            .iter()
-                            .map(|b| format!("{b:02x}"))
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    }),
+                    bytes: f.map(|f| hex_bytes(&f.bytes, " ")),
+                    register: f.and_then(|f| f.register),
                     access: f.map(|f| f.access),
                     effective: f.and_then(|f| f.effective).map(fmt_addr),
                     first: regs(&it.first),
@@ -273,15 +329,9 @@ impl Engine {
             .collect();
         items.sort_by_key(|it| std::cmp::Reverse(it.count));
         Ok(Some(TraceView {
-            address: fmt_addr(t.req.address),
-            size: t.req.size,
-            kind: t.req.kind,
-            seconds: t.seconds,
-            running: t.running,
-            hits: t.hits.total,
-            limited: t.limited,
-            error: t.error.clone(),
+            hits: hits.total,
             items,
+            ..view
         }))
     }
 

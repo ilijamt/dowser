@@ -9,11 +9,16 @@ use serde::Serialize;
 
 use crate::memory::{Memory, read_pages};
 use crate::modules::Modules;
-use crate::regs::Regs;
-use crate::value::fmt_addr;
+use crate::regs::{Gpr, Regs};
+use crate::value::{fmt_addr, hex_read};
 
 /// Longest x86 instruction.
 pub const MAX_LEN: usize = 15;
+
+/// Code bitness for a game whose pointers are `ptr_size` bytes (4: 32-bit, WoW64).
+pub fn bitness(ptr_size: usize) -> u32 {
+    if ptr_size == 4 { 32 } else { 64 }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
@@ -25,6 +30,8 @@ pub struct Found {
     pub access: &'static str,
     /// The memory operand's address, worked out from the registers.
     pub effective: Option<u64>,
+    /// The register a catcher here most likely keeps, as the disassembly suggests it.
+    pub register: Option<&'static str>,
 }
 
 /// A register's value from `r` (iced's register numbering), narrowed to its size.
@@ -37,9 +44,7 @@ fn reg_value(r: &Regs, reg: Register, next_ip: u64) -> Option<u64> {
         Register::ES | Register::CS | Register::SS | Register::DS => return Some(0),
         _ => {}
     }
-    let full = reg.full_register();
-    let i = (full as usize).checked_sub(Register::RAX as usize)?;
-    let v = *r.gpr.get(i)?;
+    let v = r.gpr[Gpr::from_iced(reg)?.index()];
     // AH, CH, DH, BH are bits 8..16 of their register.
     let high = matches!(
         reg,
@@ -71,13 +76,19 @@ fn access_name(a: OpAccess) -> Option<&'static str> {
 /// wins (a shorter tail of the same bytes, such as one without its REX prefix, can cover
 /// it too); otherwise the longest. Registers are read after the instruction, so one that changed
 /// its own base register (e.g. `pop rax` through `[rax]`) can still miss the watch.
-pub fn before(code: &[u8], next_ip: u64, regs: &Regs, watch: (u64, u64)) -> Option<Found> {
+pub fn before(
+    code: &[u8],
+    next_ip: u64,
+    regs: &Regs,
+    watch: (u64, u64),
+    bitness: u32,
+) -> Option<Found> {
     let mut factory = InstructionInfoFactory::new();
     let mut fallback = None;
     for len in (1..=code.len().min(MAX_LEN)).rev() {
         let start = next_ip.checked_sub(len as u64)?;
         let bytes = &code[code.len() - len..];
-        let mut dec = Decoder::with_ip(64, bytes, start, DecoderOptions::NONE);
+        let mut dec = Decoder::with_ip(bitness, bytes, start, DecoderOptions::NONE);
         let ins = dec.decode();
         if ins.is_invalid() || ins.len() != len {
             continue;
@@ -109,12 +120,13 @@ pub fn before(code: &[u8], next_ip: u64, regs: &Regs, watch: (u64, u64)) -> Opti
             text,
             access,
             effective,
+            register: catch_register(&ins),
         };
         if covers {
-            return Some(shed_prefixes(found, ins.code(), next_ip));
+            return Some(shed_prefixes(found, ins.code(), next_ip, bitness));
         }
         if fallback.is_none() {
-            fallback = Some(shed_prefixes(found, ins.code(), next_ip));
+            fallback = Some(shed_prefixes(found, ins.code(), next_ip, bitness));
         }
     }
     fallback
@@ -124,11 +136,11 @@ pub fn before(code: &[u8], next_ip: u64, regs: &Regs, watch: (u64, u64)) -> Opti
 /// change nothing (`40 ff 00` is `ff 00`, `inc dword ptr [rax]`) are far more likely the
 /// end of the instruction before, as compilers do not emit an empty REX; a pointer
 /// catcher placed one byte early would corrupt that instruction.
-fn shed_prefixes(found: Found, code: Code, next_ip: u64) -> Found {
+fn shed_prefixes(found: Found, code: Code, next_ip: u64, bitness: u32) -> Found {
     for len in 1..found.bytes.len() {
         let bytes = &found.bytes[found.bytes.len() - len..];
         let start = next_ip - len as u64;
-        let ins = Decoder::with_ip(64, bytes, start, DecoderOptions::NONE).decode();
+        let ins = Decoder::with_ip(bitness, bytes, start, DecoderOptions::NONE).decode();
         if ins.is_invalid() || ins.len() != len || ins.code() != code {
             continue;
         }
@@ -148,48 +160,34 @@ fn shed_prefixes(found: Found, code: Code, next_ip: u64) -> Found {
 /// Whether the bytes just before `ret` end in a call, so `ret` is a return address.
 /// `before` is up to 7 bytes ending at `ret` (the longest call: REX, FF, ModRM, SIB,
 /// disp32).
-pub fn call_before(before: &[u8], ret: u64) -> bool {
+pub fn call_before(before: &[u8], ret: u64, bitness: u32) -> bool {
     (2..=before.len().min(7)).any(|k| {
         let code = &before[before.len() - k..];
-        let ins = Decoder::with_ip(64, code, ret - k as u64, DecoderOptions::NONE).decode();
+        let ins = Decoder::with_ip(bitness, code, ret - k as u64, DecoderOptions::NONE).decode();
         !ins.is_invalid()
             && ins.len() == k
             && matches!(
                 ins.flow_control(),
-                iced_x86::FlowControl::Call | iced_x86::FlowControl::IndirectCall
+                FlowControl::Call | FlowControl::IndirectCall
             )
     })
 }
 
-/// One decoded instruction, for showing code.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct Line {
-    pub address: String,
-    /// Hex, space-separated.
-    pub bytes: String,
-    /// Intel syntax.
-    pub text: String,
-}
-
-/// `code`, placed at `ip`, as one line per instruction.
-pub fn listing(code: &[u8], ip: u64) -> Vec<Line> {
-    let mut dec = Decoder::with_ip(64, code, ip, DecoderOptions::NONE);
+/// `code`, placed at `ip`, as disassembly rows (a catcher's original code, patch and
+/// stub): the same rows as `disassemble`, without reading the code from memory.
+pub fn rows(mem: &dyn Memory, mods: &Modules, code: &[u8], ip: u64) -> Vec<Row> {
+    let w = Window {
+        bytes: code.iter().copied().map(Some).collect(),
+        lo: ip,
+        bitness: bitness(mods.ptr_size),
+    };
     let mut f = IntelFormatter::new();
     let mut out = Vec::new();
-    while dec.can_decode() {
-        let ins = dec.decode();
-        let start = (ins.ip() - ip) as usize;
-        let mut text = String::new();
-        f.format(&ins, &mut text);
-        out.push(Line {
-            address: crate::value::fmt_addr(ins.ip()),
-            bytes: code[start..start + ins.len()]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<Vec<_>>()
-                .join(" "),
-            text,
-        });
+    let mut i = 0;
+    while i < code.len() {
+        let row = w.row(i, mem, mods, &mut f);
+        i += row.len;
+        out.push(row);
     }
     out
 }
@@ -230,7 +228,7 @@ pub struct Row {
     /// The register a pointer catcher here most likely keeps: the memory operand's base,
     /// else the first register operand (64-bit name; never rsp or rip).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub register: Option<String>,
+    pub register: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -323,13 +321,7 @@ impl Window {
 
     fn row(&self, i: usize, mem: &dyn Memory, mods: &Modules, f: &mut IntelFormatter) -> Row {
         let addr = self.lo + i as u64;
-        let hex = |n: usize| {
-            self.bytes[i..i + n]
-                .iter()
-                .map(|b| b.map_or("??".to_string(), |b| format!("{b:02x}")))
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
+        let hex = |n: usize| hex_read(self.bytes[i..i + n].iter().copied(), " ");
         let base = |len: usize, text: &str| Row {
             address: fmt_addr(addr),
             static_name: mods.static_name(addr),
@@ -390,7 +382,7 @@ impl Window {
             row.target = Some(fmt_addr(t));
             row.target_static = mods.static_name(t);
         }
-        row.register = catch_register(&ins, &kinds);
+        row.register = catch_register(&ins);
         row
     }
 }
@@ -399,13 +391,10 @@ impl Window {
 /// store or load goes through (`rsi` for `mov [rsi+80h],r8d`), else the register it
 /// writes or reads (`r8` for `mov r8d,[rip+x]`). rsp is skipped: a stack slot's base
 /// is rarely the value wanted.
-fn catch_register(ins: &Instruction, kinds: &[OpKind]) -> Option<String> {
-    let usable = |r: Register| {
-        let full = r.full_register();
-        (r.is_gpr() && full != Register::RSP).then(|| format!("{full:?}").to_lowercase())
-    };
-    let base = kinds
-        .contains(&OpKind::Memory)
+fn catch_register(ins: &Instruction) -> Option<&'static str> {
+    let usable = |r: Register| Gpr::from_iced(r).filter(|&g| g != Gpr::RSP).map(Gpr::name);
+    let base = (0..ins.op_count())
+        .any(|k| ins.op_kind(k) == OpKind::Memory)
         .then(|| usable(ins.memory_base()))
         .flatten();
     base.or_else(|| {
@@ -425,7 +414,7 @@ pub fn disassemble(
     before: usize,
     count: usize,
 ) -> Disassembly {
-    let bitness = if mods.ptr_size == 4 { 32 } else { 64 };
+    let bitness = bitness(mods.ptr_size);
     let mut f = IntelFormatter::new();
     let lo = addr.saturating_sub((before * MAX_LEN) as u64);
     let back = Window {
@@ -499,16 +488,34 @@ mod tests {
     #[test]
     fn recognises_return_addresses() {
         // call rel32, call rax, call [rip+x], call qword [rbx+8]
-        assert!(call_before(&[0x90, 0x90, 0xe8, 1, 2, 3, 4], 0x1000));
-        assert!(call_before(&[0xff, 0xd0], 0x1000));
-        assert!(call_before(&[0x90, 0xff, 0x15, 0, 1, 0, 0], 0x1000));
+        assert!(call_before(&[0x90, 0x90, 0xe8, 1, 2, 3, 4], 0x1000, 64));
+        assert!(call_before(&[0xff, 0xd0], 0x1000, 64));
+        assert!(call_before(&[0x90, 0xff, 0x15, 0, 1, 0, 0], 0x1000, 64));
         assert!(call_before(
             &[0x90, 0x90, 0x90, 0x90, 0xff, 0x53, 0x08],
-            0x1000
+            0x1000,
+            64
         ));
         // mov eax,ebx; a jmp
-        assert!(!call_before(&[0x90, 0x89, 0xd8], 0x1000));
-        assert!(!call_before(&[0xe9, 1, 2, 3, 4], 0x1000));
+        assert!(!call_before(&[0x90, 0x89, 0xd8], 0x1000, 64));
+        assert!(!call_before(&[0xe9, 1, 2, 3, 4], 0x1000, 64));
+        // A far call exists only in 32-bit code.
+        let far = [0x9a, 1, 2, 3, 4, 5, 6];
+        assert!(call_before(&far, 0x1000, 32));
+        assert!(!call_before(&far, 0x1000, 64));
+    }
+
+    #[test]
+    fn decodes_32_bit_code() {
+        // 48 89 10: mov [rax],rdx in 64-bit code; in 32-bit code `dec eax` and then
+        // mov [eax],edx, the instruction that wrote.
+        let mut buf = vec![0xcc; MAX_LEN - 3];
+        buf.extend_from_slice(&[0x48, 0x89, 0x10]);
+        let next_ip = 0x1000 + buf.len() as u64;
+        let f = before(&buf, next_ip, &regs(&[(RAX, 0x5000)]), (0x5000, 0x5004), 32)
+            .expect("an instruction");
+        assert_eq!((f.text.as_str(), f.bytes.len()), ("mov [eax],edx", 2));
+        assert_eq!((f.effective, f.register), (Some(0x5000), Some("rax")));
     }
 
     const RAX: usize = 0;
@@ -528,7 +535,7 @@ mod tests {
         let mut buf = vec![0xcc; MAX_LEN - code.len()];
         buf.extend_from_slice(code);
         let next_ip = 0x1000 + buf.len() as u64;
-        before(&buf, next_ip, regs, (watch, watch + size)).expect("an instruction")
+        before(&buf, next_ip, regs, (watch, watch + size), 64).expect("an instruction")
     }
 
     #[test]
@@ -689,7 +696,7 @@ mod tests {
         ];
         let mem = FakeMemory::new().with_region(0x1000, code.to_vec());
         let d = disassemble(&mem, &Modules::default(), 0x1000, 0, 6);
-        let regs: Vec<_> = d.items.iter().map(|r| r.register.as_deref()).collect();
+        let regs: Vec<_> = d.items.iter().map(|r| r.register).collect();
         assert_eq!(
             regs,
             [

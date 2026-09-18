@@ -5,13 +5,16 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use super::job::{Job, JobGuard};
+use super::address_list::{Named, NamedList};
+use super::job::{Job, JobGuard, Outcome};
 use super::unity::BrowseEdit;
 use super::{Engine, Error, Result};
 use crate::location::{Base, Location};
+use crate::scan::ScanError;
 
 /// Most presets, and edits per preset.
 const MAX_PRESETS: usize = 64;
@@ -30,6 +33,14 @@ pub struct PresetEdit {
 pub struct Preset {
     pub name: String,
     pub edits: Vec<PresetEdit>,
+}
+
+impl Named for Preset {
+    const MAX: usize = MAX_PRESETS;
+    const WHAT: &'static str = "preset";
+    fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 /// A preset as listed: its inputs are the `{name}` placeholders its edits use.
@@ -120,11 +131,12 @@ pub struct Applied {
 pub struct PresetRun {
     pub name: String,
     pub running: bool,
-    /// Stopped before every edit was done; the edits done stay written.
-    pub stopped: bool,
     /// Edits in the preset; `items` has one per edit done.
     pub total: usize,
     pub items: Vec<Applied>,
+    /// How it ended; `stopped` before every edit was done (the edits done stay written).
+    #[serde(flatten)]
+    pub outcome: Outcome,
 }
 
 fn check_name(name: &str) -> std::result::Result<String, String> {
@@ -163,7 +175,7 @@ fn check_edits(edits: &[PresetEdit]) -> std::result::Result<(), String> {
 }
 
 /// Checks the presets of saved list `file`.
-pub(super) fn import_presets(list: Vec<Preset>, file: &str) -> Result<Vec<Preset>> {
+pub(super) fn import_presets(list: Vec<Preset>, file: &str) -> Result<NamedList<Preset>> {
     if list.len() > MAX_PRESETS {
         return Err(Error::BadRequest(format!(
             "{file:?} holds more than {MAX_PRESETS} presets"
@@ -182,12 +194,13 @@ pub(super) fn import_presets(list: Vec<Preset>, file: &str) -> Result<Vec<Preset
             edits: p.edits,
         });
     }
-    Ok(out)
+    Ok(NamedList::from_vec(out))
 }
 
 impl Engine {
     pub fn presets(&self) -> Vec<PresetView> {
         self.lock()
+            .list
             .presets
             .iter()
             .map(|p| PresetView {
@@ -204,26 +217,12 @@ impl Engine {
         check_edits(&edits).map_err(Error::BadRequest)?;
         let mut st = self.lock();
         st.target()?;
-        let full = st.presets.len() >= MAX_PRESETS;
-        match st.presets.iter_mut().find(|p| p.name == name) {
-            Some(p) => p.edits = edits,
-            None if full => {
-                return Err(Error::BadRequest(format!("at most {MAX_PRESETS} presets")));
-            }
-            None => st.presets.push(Preset { name, edits }),
-        }
-        Ok(())
+        st.list.presets.upsert(Preset { name, edits })
     }
 
     pub fn delete_preset(&self, name: &str) -> Result<()> {
         let name = check_name(name).map_err(Error::BadRequest)?;
-        let mut st = self.lock();
-        let n = st.presets.len();
-        st.presets.retain(|p| p.name != name);
-        if st.presets.len() == n {
-            return Err(Error::NotFound(format!("no preset {name:?}")));
-        }
-        Ok(())
+        self.lock().list.presets.remove(&name).map(|_| ())
     }
 
     /// Starts writing every edit of preset `name` in order, each as the browser would
@@ -237,15 +236,9 @@ impl Engine {
         inputs: &HashMap<String, String>,
     ) -> Result<()> {
         let mut st = self.lock();
-        let pid = st.target()?.pid;
+        let session = st.target()?.session;
         st.idle()?;
-        let edits = st
-            .presets
-            .iter()
-            .find(|p| p.name == name)
-            .ok_or_else(|| Error::NotFound(format!("no preset {name:?}")))?
-            .edits
-            .clone();
+        let edits = st.list.presets.find(name)?.edits.clone();
         let missing: Vec<String> = inputs_of(&edits)
             .into_iter()
             .filter(|n| inputs.get(n).is_none_or(|v| v.trim().is_empty()))
@@ -270,20 +263,25 @@ impl Engine {
         st.preset_run = Some(PresetRun {
             name: name.into(),
             running: true,
-            stopped: false,
             total: edits.len(),
             items: Vec::new(),
+            outcome: Outcome::default(),
         });
         self.spawn_job(
             st,
             Job::Preset,
-            (edits, pid, copies),
+            (edits, session, copies),
             Self::run_preset,
             |st, _| st.preset_run = None,
         )
     }
 
-    fn run_preset(&self, (edits, pid, copies): (Vec<PresetEdit>, i32, bool), guard: JobGuard<'_>) {
+    fn run_preset(
+        &self,
+        (edits, session, copies): (Vec<PresetEdit>, u64, bool),
+        guard: JobGuard<'_>,
+    ) {
+        let started = Instant::now();
         self.progress.set_total(edits.len() as u64);
         let mut stopped = false;
         for e in edits {
@@ -292,12 +290,12 @@ impl Engine {
                 break;
             }
             // Never carried over to another process attached meanwhile.
-            let a = if self.lock().target().ok().map(|t| t.pid) != Some(pid) {
+            let a = if let Err(err) = self.lock().same_session(session) {
                 Applied {
                     path: e.path,
                     changed: None,
                     previous: None,
-                    error: Some("the process changed".into()),
+                    error: Some(err.message()),
                 }
             } else {
                 let r = self.browse_write(
@@ -331,7 +329,7 @@ impl Engine {
         let mut st = guard.finish();
         if let Some(r) = st.preset_run.as_mut() {
             r.running = false;
-            r.stopped = stopped;
+            r.outcome = Outcome::ended(started, stopped.then_some(ScanError::Cancelled), None);
         }
     }
 

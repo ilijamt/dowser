@@ -5,10 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::vars::Catches;
 use super::{Engine, Error, Result, State};
 use crate::location::{Base, Location, check_var_name};
-use crate::regs::gpr_index;
+use crate::regs::{Gpr, Operand};
 
 #[cfg(feature = "debugger")]
 mod install;
@@ -36,19 +35,10 @@ pub struct CatchWhen {
     pub value: String,
 }
 
-/// What a condition compares.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Compared {
-    /// A register's index (`regs::gpr_index`).
-    Reg(usize),
-    /// `[rsp+offset]`.
-    Stack(u32),
-}
-
 /// Stack slots further up than this are not a caller's return address.
 const MAX_STACK: u32 = 0x1000;
 
-pub(super) fn compared(what: &str) -> std::result::Result<Compared, String> {
+pub(super) fn compared(what: &str) -> std::result::Result<Operand, String> {
     let w: String = what
         .chars()
         .filter(|c| !c.is_whitespace())
@@ -74,10 +64,10 @@ pub(super) fn compared(what: &str) -> std::result::Result<Compared, String> {
                 "{what:?}: the offset must be a multiple of 8, at most {MAX_STACK:#x}"
             ));
         }
-        return Ok(Compared::Stack(off));
+        return Ok(Operand::Stack(off));
     }
-    match gpr_index(&w) {
-        Some(i) if w != "rsp" => Ok(Compared::Reg(i)),
+    match Gpr::parse(&w) {
+        Some(r) if r != Gpr::RSP => Ok(Operand::Reg(r)),
         Some(_) => {
             Err("rsp moves while the hook runs; compare a stack slot ([rsp+0x8]) instead".into())
         }
@@ -91,8 +81,6 @@ pub(super) fn compared(what: &str) -> std::result::Result<Compared, String> {
 /// the old process first (`release`).
 #[derive(Default)]
 pub(super) struct Catchers {
-    /// Variables that are catchers: their definition.
-    pub(super) defs: Catches,
     /// Installed hooks, by variable name.
     #[cfg(feature = "debugger")]
     hooks: std::collections::BTreeMap<String, install::Installed>,
@@ -126,7 +114,7 @@ fn slot_at(at: u64) -> Location {
 }
 
 pub(super) fn check_def(def: &CatchDef) -> Result<Location> {
-    gpr_index(&def.register).ok_or_else(|| {
+    Gpr::parse(&def.register).ok_or_else(|| {
         Error::BadRequest(format!(
             "{:?} is not a 64-bit register (rax..r15)",
             def.register
@@ -164,15 +152,22 @@ impl Engine {
         st.target()?;
         st.reserve_var(name)?;
         st.drop_catch(name)?;
-        st.catchers.defs.insert(name.into(), def);
-        st.vars.insert(name.into(), unset());
+        st.list.catches.insert(name.into(), def);
+        st.list.vars.insert(name.into(), unset());
         Ok(())
     }
 }
 
 impl State {
-    /// Removes `name`'s hook from the game, if it has one.
+    /// Removes `name`'s hook from the game, if it has one; refused while the user has the
+    /// game paused, as installing is (only releasing the process resumes it first).
     fn unhook(&mut self, name: &str) -> Result<()> {
+        #[cfg(feature = "debugger")]
+        if self.catchers.installed(name)
+            && let Some(t) = &self.target
+        {
+            t.require_running()?;
+        }
         let State {
             target, catchers, ..
         } = self;
@@ -181,10 +176,10 @@ impl State {
 
     /// Forgets `name` as a catcher, removing its hook first.
     pub(super) fn drop_catch(&mut self, name: &str) -> Result<()> {
-        if self.catchers.defs.contains_key(name) {
+        if self.list.catches.contains_key(name) {
             self.idle()?;
             self.unhook(name)?;
-            self.catchers.defs.remove(name);
+            self.list.catches.remove(name);
         }
         Ok(())
     }

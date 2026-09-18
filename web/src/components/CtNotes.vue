@@ -3,29 +3,28 @@ import { computed } from 'vue'
 import Button from 'openvue/button'
 import { useWatchStore } from '../stores/watch'
 import { useGuard } from '../composables/guard'
+import { count } from '../format'
 
 // The last Cheat Engine table import's or export's report, and the Auto Assembler scripts kept
 // from imported tables: text only, never run.
 const w = useWatchStore()
 const { confirm } = useGuard()
 
-const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
-
 const summary = computed(() => {
   const r = w.ctReport
   if (!r) return ''
   const parts = [
     r.imported !== undefined
-      ? `Imported ${plural(r.imported, 'entry', 'entries')}`
-      : `Exported ${plural(r.exported ?? 0, 'entry', 'entries')}`,
+      ? `Imported ${count(r.imported, 'entry', 'entries')}`
+      : `Exported ${count(r.exported ?? 0, 'entry', 'entries')}`,
   ]
-  if (r.scripts) parts.push(plural(r.scripts, 'script', 'scripts') + (r.imported !== undefined ? ' kept as text' : ''))
+  if (r.scripts) parts.push(count(r.scripts, 'script', 'scripts') + (r.imported !== undefined ? ' kept as text' : ''))
   if (r.skipped.length) parts.push(`${r.skipped.length} skipped`)
   return parts.join(', ') + '.'
 })
 
 function clear(e: Event) {
-  confirm(e, `Remove the ${plural(w.scripts.length, 'script', 'scripts')} kept from Cheat Engine tables?`, 'Remove', () =>
+  confirm(e, `Remove the ${count(w.scripts.length, 'script', 'scripts')} kept from Cheat Engine tables?`, 'Remove', () =>
     w.clearScripts(),
   )
 }

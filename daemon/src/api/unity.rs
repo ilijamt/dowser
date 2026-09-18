@@ -7,9 +7,9 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::Deserialize;
 
-use super::{ApiResult, App, Body, accepted, no_content};
+use super::{ApiResult, App, Body, Paging, accepted, no_content};
 use crate::engine::presets::PresetEdit;
-use crate::engine::unity::{BrowseEdit, DictEdit, DictPage, ListEdit, MAX_INSTANCES};
+use crate::engine::unity::{BrowseEdit, DictEdit, DictPage, ListEdit, MAX_INSTANCES, MAX_OWNERS};
 
 /// Most classes one page lists.
 const MAX_PAGE: usize = 500;
@@ -18,7 +18,7 @@ pub fn routes() -> Router<App> {
     Router::new()
         .route("/unity", get(info))
         .route("/unity/classes", get(classes))
-        .route("/unity/classes/{index}", get(class))
+        .route("/unity/classes/{class}", get(class))
         .route("/unity/dict", get(dict).post(edit_dict))
         .route("/unity/browse", get(browse).post(edit_browse))
         .route("/unity/list", axum::routing::post(edit_list))
@@ -34,8 +34,9 @@ pub fn routes() -> Router<App> {
         )
         .route(
             "/unity/presets/{name}/apply",
-            get(preset_run).post(preset_apply),
+            axum::routing::post(preset_apply),
         )
+        .route("/unity/presets/{name}/run", get(preset_run))
 }
 
 async fn presets(State(app): State<App>) -> ApiResult<impl IntoResponse> {
@@ -102,52 +103,47 @@ struct ClassQuery {
     /// Also classes the game has not used yet.
     #[serde(default)]
     all: bool,
-    #[serde(default)]
-    offset: usize,
-    #[serde(default = "default_limit")]
-    limit: usize,
-}
-
-fn default_limit() -> usize {
-    100
 }
 
 async fn classes(
     State(app): State<App>,
     Query(q): Query<ClassQuery>,
+    Query(p): Query<Paging>,
 ) -> ApiResult<impl IntoResponse> {
-    let limit = q.limit.min(MAX_PAGE);
+    let (offset, limit) = (p.offset as usize, p.limit(100, MAX_PAGE));
     Ok(Json(
-        app.run(move |e| e.unity_classes(&q.q, q.all, q.offset, limit))
+        app.run(move |e| e.unity_classes(&q.q, q.all, offset, limit))
             .await?,
     ))
 }
 
 async fn class(
     State(app): State<App>,
-    UrlPath(index): UrlPath<usize>,
+    UrlPath(class): UrlPath<String>,
 ) -> ApiResult<impl IntoResponse> {
-    Ok(Json(app.run(move |e| e.unity_class(index)).await?))
+    Ok(Json(app.run(move |e| e.unity_class(&class)).await?))
 }
 
 #[derive(Deserialize)]
 struct DictQuery {
-    at: String,
-    // Not a flattened `DictPage`: a query string flattened reads every value as text.
-    #[serde(default)]
-    offset: usize,
-    limit: Option<usize>,
+    /// The field holding the dictionary, or a path to it (`at` is the older name).
+    #[serde(alias = "at")]
+    path: String,
     #[serde(default)]
     q: String,
 }
 
-async fn dict(State(app): State<App>, Query(q): Query<DictQuery>) -> ApiResult<impl IntoResponse> {
+async fn dict(
+    State(app): State<App>,
+    Query(q): Query<DictQuery>,
+    Query(p): Query<Paging>,
+) -> ApiResult<impl IntoResponse> {
     let page = DictPage {
-        offset: q.offset,
-        limit: q.limit,
+        offset: p.offset as usize,
+        limit: p.limit,
         q: q.q,
     };
-    Ok(Json(app.run(move |e| e.unity_dict(&q.at, &page)).await?))
+    Ok(Json(app.run(move |e| e.unity_dict(&q.path, &page)).await?))
 }
 
 async fn edit_dict(
@@ -178,25 +174,22 @@ async fn copies(
 
 #[derive(Deserialize)]
 struct InstancesQuery {
-    class: usize,
+    /// A table index, or `Namespace.Name`.
+    class: String,
     /// Field names, separated by commas.
     #[serde(default)]
     fields: String,
     /// Also objects of the classes deriving from it.
     #[serde(default)]
     sub: bool,
-    #[serde(default = "max_instances")]
-    limit: usize,
-}
-
-fn max_instances() -> usize {
-    MAX_INSTANCES
 }
 
 async fn instances(
     State(app): State<App>,
     Query(q): Query<InstancesQuery>,
+    Query(p): Query<Paging>,
 ) -> ApiResult<impl IntoResponse> {
+    let (offset, limit) = (p.offset as usize, p.limit(MAX_INSTANCES, MAX_INSTANCES));
     let fields: Vec<String> = q
         .fields
         .split(',')
@@ -205,21 +198,28 @@ async fn instances(
         .map(String::from)
         .collect();
     Ok(Json(
-        app.run(move |e| e.unity_instances(q.class, &fields, q.sub, q.limit))
+        app.run(move |e| e.unity_instances(&q.class, &fields, q.sub, offset, limit))
             .await?,
     ))
 }
 
 #[derive(Deserialize)]
 struct OwnersQuery {
-    address: String,
+    /// A path to the object, or its address (`address` is the older name).
+    #[serde(alias = "address")]
+    path: String,
 }
 
 async fn owners(
     State(app): State<App>,
     Query(q): Query<OwnersQuery>,
+    Query(p): Query<Paging>,
 ) -> ApiResult<impl IntoResponse> {
-    Ok(Json(app.run(move |e| e.unity_owners(&q.address)).await?))
+    let (offset, limit) = (p.offset as usize, p.limit(MAX_OWNERS, MAX_OWNERS));
+    Ok(Json(
+        app.run(move |e| e.unity_owners(&q.path, offset, limit))
+            .await?,
+    ))
 }
 
 async fn edit_browse(
@@ -242,12 +242,6 @@ struct AssetQuery {
     kind: String,
     #[serde(default)]
     q: String,
-    #[serde(default = "default_assets")]
-    limit: usize,
-}
-
-fn default_assets() -> usize {
-    500
 }
 
 async fn asset_kinds(State(app): State<App>) -> ApiResult<impl IntoResponse> {
@@ -257,9 +251,12 @@ async fn asset_kinds(State(app): State<App>) -> ApiResult<impl IntoResponse> {
 async fn assets(
     State(app): State<App>,
     Query(q): Query<AssetQuery>,
+    Query(p): Query<Paging>,
 ) -> ApiResult<impl IntoResponse> {
+    // The engine caps it (MAX_ASSETS).
+    let (offset, limit) = (p.offset as usize, p.limit(500, usize::MAX));
     Ok(Json(
-        app.run(move |e| e.unity_assets(&q.kind, &q.q, q.limit))
+        app.run(move |e| e.unity_assets(&q.kind, &q.q, offset, limit))
             .await?,
     ))
 }

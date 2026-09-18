@@ -5,7 +5,7 @@ import Checkbox from 'openvue/checkbox'
 import InputNumber from 'openvue/inputnumber'
 import InputText from 'openvue/inputtext'
 import Select from 'openvue/select'
-import { parseHex, typeOptions } from '../format'
+import { count, parseHex, typeOptions } from '../format'
 import { useDaemonStore } from '../stores/daemon'
 import { useModulesStore } from '../stores/modules'
 import { usePointerStore } from '../stores/pointers'
@@ -43,7 +43,7 @@ const { confirm } = useGuard()
 const { busy, run } = usePending()
 function clear(e: Event) {
   const n = p.result?.count ?? 0
-  confirm(e, `Clear this tab's ${n.toLocaleString()} ${n === 1 ? 'path' : 'paths'}?`, 'Clear', () => p.clear(), n > 0)
+  confirm(e, `Clear this tab's ${count(n, 'path')}?`, 'Clear', () => p.clear(), n > 0)
 }
 
 function submit() {
@@ -126,7 +126,7 @@ function submit() {
     </div>
     <div class="row">
       <Button type="submit" label="Scan for pointers" :disabled="!daemon.proc || daemon.running || busy('start')" />
-      <Button v-if="p.running" type="button" label="Stop" severity="danger" outlined @click="p.stop()" />
+      <Button v-if="p.running" type="button" label="Stop" severity="danger" outlined @click="daemon.stopJob('pointers')" />
       <Button
         v-if="p.result"
         type="button"

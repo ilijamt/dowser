@@ -5,6 +5,7 @@ import Checkbox from 'openvue/checkbox'
 import { useWatchStore } from '../stores/watch'
 import { useGuard } from '../composables/guard'
 import { usePending } from '../composables/pending'
+import { count } from '../format'
 
 // Cheat Engine tables in the address list's Saved lists popover. Auto Assembler scripts in a
 // table are kept as text only: dowser never runs them.
@@ -17,7 +18,7 @@ const append = ref(false)
 
 const lost = computed(() => {
   const n = w.items.length
-  return n ? `${n} ${n === 1 ? 'entry' : 'entries'}` : ''
+  return n ? count(n, 'entry', 'entries') : ''
 })
 
 function picked(e: Event) {

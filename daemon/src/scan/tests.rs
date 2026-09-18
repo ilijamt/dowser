@@ -810,6 +810,7 @@ mod files {
             u64::MAX,
             &Progress::default(),
         )
+        .map_err(|e| e.to_string())
     }
 
     fn same(a: &ScanSet, b: &ScanSet) {
@@ -930,6 +931,11 @@ mod files {
             10,
             &Progress::default(),
         );
-        assert!(r.err().unwrap().contains("not enough free memory"));
+        assert!(
+            r.err()
+                .unwrap()
+                .to_string()
+                .contains("not enough free memory")
+        );
     }
 }

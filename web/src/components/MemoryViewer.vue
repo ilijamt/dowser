@@ -8,6 +8,7 @@ import type { ValueType } from '../api'
 import { closeTool } from '../actions'
 import { TYPE_SIZE, decodeLE } from '../format'
 import { CODE_ROWS, useViewerStore, type ViewMode } from '../stores/viewer'
+import { useInlineEdit } from '../composables/inlineEdit'
 import ByteInspector from './ByteInspector.vue'
 import CodeView from './CodeView.vue'
 import HelpNote from './HelpNote.vue'
@@ -67,9 +68,17 @@ const num = computed<ValueType | null>(() => (v.mode === 'hex' || v.mode === 'co
 const modeLabel = computed(() => MODES.find((m) => m.value === v.mode)?.label ?? '')
 const cellCh = computed(() => ({ hex: 2, int32: 11, float32: 14, int64: 20, code: 2 })[v.mode])
 const cellAt = (r: number, c: number) => (r - 1) * row.value + (c - 1) * width.value
-// The number cell being edited (its first byte) and the text typed into it.
-const editing = ref<number | null>(null)
-const editText = ref('')
+// The number cell being edited (its first byte) and the text typed into it; Enter writes it,
+// and the focus goes back to the grid.
+const numEdit = useInlineEdit<number>({
+  root: () => grid.value,
+  back: () => grid.value?.focus(),
+  commit(i, text) {
+    const t = text.trim()
+    if (t && num.value) void v.writeValue(i, num.value, t)
+  },
+})
+const editing = numEdit.editing
 
 watch(
   () => v.mode,
@@ -88,22 +97,15 @@ function select(i: number) {
   grid.value?.focus()
 }
 
-function startEdit(text: string) {
-  editing.value = v.selected
-  editText.value = text
-  void nextTick(() => grid.value?.querySelector<HTMLInputElement>('input.num-edit')?.focus())
-}
-
-function endEdit() {
-  editing.value = null
-  grid.value?.focus()
-}
-
-function commitEdit() {
-  const i = editing.value
-  const text = editText.value.trim()
-  endEdit()
-  if (i !== null && text && num.value) void v.writeValue(i, num.value, text)
+// Enter selects the value to type over it; a typed first character keeps the caret after it.
+function startEdit(text: string, select: boolean) {
+  numEdit.start(v.selected, text)
+  void nextTick(() => {
+    const input = grid.value?.querySelector<HTMLInputElement>('input.num-edit')
+    input?.focus()
+    if (select) input?.select()
+    else input?.setSelectionRange(text.length, text.length)
+  })
 }
 
 function cellChanged(i: number) {
@@ -135,10 +137,10 @@ function onKey(e: KeyboardEvent) {
     if (decodeAt(v.selected, num.value) === null) return
     if (e.key === 'Enter') {
       e.preventDefault()
-      startEdit(decodeAt(v.selected, num.value) ?? '')
+      startEdit(decodeAt(v.selected, num.value) ?? '', true)
     } else if (/^[-+.0-9]$/.test(e.key)) {
       e.preventDefault()
-      startEdit(e.key)
+      startEdit(e.key, false)
     }
   } else if (/^[0-9a-fA-F]$/.test(e.key)) {
     e.preventDefault()
@@ -229,14 +231,13 @@ function pageBy(dir: 1 | -1) {
             <template v-for="c in cols" :key="c">
               <input
                 v-if="editing === cellAt(r, c)"
-                v-model="editText"
+                v-model="numEdit.draft.value"
                 class="num-edit mono"
                 :style="{ width: `${cellCh + 1}ch` }"
                 :aria-label="`New ${modeLabel} value`"
                 @keydown.stop
-                @keydown.enter.prevent="commitEdit"
-                @keydown.esc.prevent="endEdit"
-                @blur="editing === cellAt(r, c) && (editing = null)"
+                @keydown="numEdit.onKeydown"
+                @blur="numEdit.onBlur(cellAt(r, c))"
               />
               <span
                 v-else

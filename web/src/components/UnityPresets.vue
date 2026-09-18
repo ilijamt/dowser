@@ -6,20 +6,25 @@ import Menu from 'openvue/menu'
 import type { MenuItem } from 'openvue/menuitem'
 import Message from 'openvue/message'
 import ProgressBar from 'openvue/progressbar'
-import { api, errorText, type AssetRef, type GameAsset, type Preset } from '../api'
+import { api, errorText, type Preset } from '../api'
+import { unityApi, type AssetRef, type GameAsset } from '../api/unity'
 import { ask } from '../composables/ask'
 import { everyCopy } from '../composables/copies'
 import { useGuard } from '../composables/guard'
 import { usePending } from '../composables/pending'
 import { useDaemonStore } from '../stores/daemon'
+import { useUnityStore } from '../stores/unity'
 import { useWatchStore } from '../stores/watch'
+import ErrorNote from './ErrorNote.vue'
 import UnityAssetPicker from './UnityAssetPicker.vue'
+import { count } from '../format'
 
 // Edit presets: browser writes recorded under a name and applied together, so a loadout or
 // a set of values goes back in one click after a restart. Kept with the address list.
 const emit = defineEmits<{ browse: [path: string] }>()
 const w = useWatchStore()
 const daemon = useDaemonStore()
+const unity = useUnityStore()
 const { busy, run } = usePending()
 const { confirm, undoable } = useGuard()
 
@@ -29,7 +34,6 @@ const FOLD_KEY = 'dowser.presetsFolded'
 const folded = ref(localStorage.getItem(FOLD_KEY) === '1')
 watch(folded, (f) => localStorage.setItem(FOLD_KEY, f ? '1' : '0'))
 const result = ref<{ name: string; text: string; failed: { path: string; error: string }[] } | null>(null)
-const error = ref('')
 /** Input values typed before, offered again next time. */
 const lastInputs: Record<string, string> = {}
 const editing = ref<{ name: string; i: number; path: string; value: string } | null>(null)
@@ -74,7 +78,7 @@ async function assetKind(p: Preset, name: string, known: Record<string, string>)
     parent = parent.slice(0, -m[1].length)
     if (!tail[0].startsWith('.')) continue
     try {
-      const v = await api.unityBrowse(parent)
+      const v = await unityApi.browse(parent)
       const f = v.fields.find((x) => x.name === tail[0].slice(1) || x.name === `<${tail[0].slice(1)}>k__BackingField`)
       if (f?.asset && f.asset.steps === tail.slice(1).join('')) return f.asset
     } catch {
@@ -104,7 +108,6 @@ watch(pickerOpen, (o) => {
 })
 
 async function apply(p: Preset) {
-  error.value = ''
   result.value = null
   const copies = everyCopy.value
   // One question per input; Cancel anywhere aborts before anything is written.
@@ -130,15 +133,10 @@ async function apply(p: Preset) {
   }
   Object.assign(lastInputs, inputs)
   await run(`apply${p.name}`, async () => {
-    try {
-      await api.applyPreset(p.name, copies, inputs)
-      applying.value = { name: p.name, total: p.edits.length, copies }
-      await daemon.pollNow()
-      // Short presets can end before status ever shows the job.
-      if (daemon.job !== 'preset') await finish()
-    } catch (e) {
-      error.value = errorText(e)
-    }
+    if (!(await unity.applyPreset(p.name, copies, inputs))) return
+    applying.value = { name: p.name, total: p.edits.length, copies }
+    // Short presets can end before status ever shows the job.
+    if (daemon.job !== 'preset') await finish()
   })
 }
 
@@ -157,24 +155,18 @@ async function finish() {
   const a = applying.value
   if (!a) return
   applying.value = null
-  let r
-  try {
-    r = await api.presetRun(a.name)
-  } catch (e) {
-    error.value = errorText(e)
-    return
-  }
+  const r = await unity.call(() => unityApi.presetRun(a.name), 'presets')
   if (!r) return
   const ok = r.items.filter((x) => x.changed !== undefined)
   const objects = ok.reduce((n, x) => n + (x.changed ?? 0), 0)
   // Undo writes back what each edit replaced, last first.
   const back = ok.filter((x) => x.previous !== undefined).reverse()
   if (back.length) {
-    undoable(`Applied ${a.name}: ${back.length} ${back.length === 1 ? 'value' : 'values'} written.`, async () => {
+    undoable(`Applied ${a.name}: ${count(back.length, 'value')} written.`, async () => {
       const failed: { path: string; error: string }[] = []
       for (const x of back) {
         try {
-          await api.setUnityPath(x.path, x.previous!, a.copies)
+          await unityApi.write(x.path, x.previous!, a.copies)
         } catch (e) {
           failed.push({ path: x.path, error: errorText(e) })
         }
@@ -264,7 +256,7 @@ function tail(path: string) {
   return steps.length > 2 ? '…' + steps.slice(-2).join('.') : path
 }
 
-const editCount = (n: number) => (n === 1 ? '1 edit' : `${n} edits`)
+const editCount = (n: number) => count(n, 'edit')
 </script>
 
 <template>
@@ -411,7 +403,7 @@ const editCount = (n: number) => (n === 1 ? '1 edit' : `${n} edits`)
         <li v-for="f in result.failed" :key="f.path"><span class="mono">{{ f.path }}</span>: {{ f.error }}</li>
       </ul>
     </div>
-    <Message v-if="error" severity="error" closable @close="error = ''">{{ error }}</Message>
+    <ErrorNote at="presets" />
     <Menu
       ref="menu"
       :model="menuItems"

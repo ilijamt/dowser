@@ -4,17 +4,17 @@ import Button from 'openvue/button'
 import Checkbox from 'openvue/checkbox'
 import InputText from 'openvue/inputtext'
 import Message from 'openvue/message'
-import ProgressBar from 'openvue/progressbar'
 import Select from 'openvue/select'
 import type { Op, Regions, Rounding, ValueType } from '../api'
 import {
-  explainScanError, formatDuration, hexInput, isFloat, isInt, isRelative, needsValue, opsFor, percent, sentence,
+  count, explainScanError, formatDuration, hexInput, isFloat, isInt, isRelative, needsValue, opsFor, percent, sentence,
   typeOptions, wireValue,
 } from '../format'
 import { useDaemonStore } from '../stores/daemon'
 import { useScanStore } from '../stores/scan'
 import { useSessionStore } from '../stores/session'
 import ErrorNote from './ErrorNote.vue'
+import JobBar from './JobBar.vue'
 import KeysHelp from './KeysHelp.vue'
 import ResultsTable from './ResultsTable.vue'
 import SavedScans from './SavedScans.vue'
@@ -58,14 +58,15 @@ const fast = ref<FastScan>('off')
 const fastValue = ref('')
 const optionsOpen = ref(false)
 
-const st = computed(() => daemon.status)
+const st = computed(() => scan.info)
 const firstScan = computed(() => scan.type === null)
 const type = computed(() => scan.type ?? pickedType.value)
 const ops = computed(() => opsFor(firstScan.value, type.value))
 const intType = computed(() => isInt(type.value))
 const hexOn = computed(() => scan.hex && intType.value)
-const attached = computed(() => !!st.value?.process)
-const otherScanning = computed(() => daemon.scanning && !scan.busy)
+const proc = computed(() => daemon.status?.process ?? null)
+const attached = computed(() => !!proc.value)
+const otherScanning = computed(() => scan.otherBusy)
 
 // After an unknown-value first scan the hunt goes on with changes, so Changed value takes
 // its place; a relative op stays for the next round.
@@ -100,12 +101,10 @@ const ROUNDING = [
 ]
 
 const pct = computed(() => percent(daemon.progress))
-// The daemon's words for a scan stopped with Stop or Esc: a first scan keeps nothing, a next
-// scan has filtered the chunks it finished and left the rest as they were.
-const stoppedFirst = computed(() => !scan.busy && firstScan.value && st.value?.error === 'stopped')
-const stoppedNext = computed(
-  () => !scan.busy && !firstScan.value && !!st.value?.error?.startsWith('stopped before the end'),
-)
+// A scan stopped with Stop or Esc: a first scan keeps nothing, a next scan has filtered the
+// chunks it finished and left the rest as they were.
+const stoppedFirst = computed(() => !scan.busy && firstScan.value && !!st.value?.stopped)
+const stoppedNext = computed(() => !scan.busy && !firstScan.value && !!st.value?.stopped)
 const summary = computed(() => {
   const s = st.value
   if (!s) return ''
@@ -115,7 +114,7 @@ const summary = computed(() => {
   }
   if (stoppedFirst.value) return 'Stopped. A stopped first scan keeps no results.'
   if (s.type === null) return otherScanning.value ? 'Another scan tab is scanning.' : 'No scan yet.'
-  return `${s.count.toLocaleString()} ${s.count === 1 ? 'match' : 'matches'} in ${formatDuration(s.durationMs)}`
+  return `${count(s.count, 'match', 'matches')} in ${formatDuration(s.durationMs)}`
 })
 
 // A few results that kept the same value through several scans are often copies (a
@@ -129,11 +128,7 @@ const copies = computed(() => {
 })
 
 // What the last load into this tab kept, until its next scan.
-const loadNote = computed(() => {
-  const n = scan.loadNote
-  const s = st.value
-  return n && s && !scan.busy && n.tab === s.tab && n.scans === s.scans ? n.text : ''
-})
+const loadNote = computed(() => (scan.busy ? '' : scan.loadNote))
 
 const noMatches = computed(() => attached.value && !scan.busy && !firstScan.value && st.value?.count === 0)
 
@@ -175,7 +170,7 @@ const { confirm } = useGuard()
 const { busy, run } = usePending()
 function reset(e: Event) {
   const n = st.value?.count ?? 0
-  const what = n === 1 ? '1 result is' : `${n.toLocaleString()} results are`
+  const what = count(n, 'result is', 'results are')
   confirm(e, `Reset this scan? Its ${what} dropped and cannot be undone.`, 'Reset', () => run('reset', scan.reset), n > 0)
 }
 
@@ -188,7 +183,8 @@ async function undo() {
 const undoNote = computed(() => {
   const s = st.value
   if (!s || firstScan.value || s.canUndo || scan.busy) return ''
-  if (s.scans <= 1) return 'Undo scan works after a next scan.'
+  // Loaded results start a fresh undo history.
+  if (s.scans <= 1 || scan.loadNote) return 'Undo scan works after a next scan.'
   if (s.scans === undoneAt.value) return 'Undo scan goes back one scan only.'
   return 'The last next scan cannot be undone: a copy of its results did not fit in free memory.'
 })
@@ -450,7 +446,7 @@ async function submit() {
           outlined
           aria-keyshortcuts="Escape"
           title="Stop the scan (Esc)"
-          @click="scan.stopScan()"
+          @click="daemon.stopJob('scan')"
         />
         <template v-if="!firstScan">
           <Button
@@ -484,14 +480,14 @@ async function submit() {
     <ErrorNote at="scan" :explain="explain" />
 
     <Message v-if="!attached" severity="secondary" variant="simple">Attach to a process to scan.</Message>
-    <Message v-else-if="st?.process?.alive === false" severity="error">
-      {{ st.process.name }} (PID {{ st.process.pid }}) is no longer running.
+    <Message v-else-if="proc?.alive === false" severity="error">
+      {{ proc.name }} (PID {{ proc.pid }}) is no longer running.
     </Message>
     <Message v-if="stoppedNext" severity="warn">
       Stopped before the end: only the part already scanned was filtered. Run the same search again to finish
       it{{ st?.canUndo ? ', or Undo scan to go back' : '' }}.
     </Message>
-    <Message v-else-if="st?.error && !stoppedFirst" severity="error">{{ sentence(st.error) }}</Message>
+    <Message v-else-if="st?.error && !st.stopped" severity="error">{{ sentence(st.error) }}</Message>
     <Message v-else-if="noMatches" severity="secondary" variant="simple">
       {{
         st?.canUndo
@@ -505,11 +501,9 @@ async function submit() {
       whether the game uses it.
     </Message>
 
-    <div class="progress">
-      <ProgressBar v-if="scan.busy" :value="pct" :show-value="false" class="bar" aria-label="Scan progress" />
-      <span role="status">{{ attached ? summary : '' }}</span>
+    <JobBar kind="scan" :tab="st?.id" label="Scan progress" :text="attached ? summary : ''" class="progress">
       <KeysHelp class="keys" />
-    </div>
+    </JobBar>
 
     <ResultsTable v-if="scan.total" />
   </div>
@@ -623,11 +617,6 @@ async function submit() {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.25rem 0.75rem;
-}
-.bar {
-  flex: none;
-  width: 12rem;
-  height: 0.5rem;
 }
 /* The keys line sits at the end of the progress row; opened, its list takes a line of its own
    under the row and the line itself stays put. */

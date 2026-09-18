@@ -7,12 +7,12 @@
 //! reach a static base within the depth left, so it never explores the dead ends that make
 //! a plain backwards walk explode on a large heap: its work grows with the paths found.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::location::{Base, Location};
 use crate::maps::{RangeSet, RegionFilter, Tri};
@@ -104,7 +104,8 @@ impl PointerMap {
 }
 
 /// Which step a pointer scan is in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Phase {
     Map,
     Paths,
@@ -115,7 +116,7 @@ pub enum Phase {
 pub enum Want {
     Address(u64),
     /// The value's bytes, compared exactly.
-    Value(usize, Vec<u8>),
+    Value(Vec<u8>),
 }
 
 /// Which of `paths` still lead to what is wanted, resolved now; None when stopped.
@@ -129,9 +130,9 @@ pub fn rescan(ctx: &Ctx, modules: &Modules, paths: &[Location], want: &Want) -> 
         };
         match want {
             Want::Address(w) => a == *w,
-            Want::Value(size, bytes) => {
-                buf.resize(*size, 0);
-                ctx.mem.read_at(a, buf) == *size && buf == bytes
+            Want::Value(bytes) => {
+                buf.resize(bytes.len(), 0);
+                ctx.mem.read_at(a, buf) == bytes.len() && buf == bytes
             }
         }
     });
@@ -290,17 +291,17 @@ pub fn build_map(ctx: &Ctx, ptr_size: usize) -> Result<PointerMap, ScanError> {
 }
 
 /// Module images a path may start in: (start, end, name), by start.
-fn bases(modules: &Modules, only: Option<&str>) -> Vec<(u64, u64, String)> {
+fn bases(modules: &Modules, only: Option<&str>) -> Vec<(u64, u64, Arc<str>)> {
     modules
         .images()
         .filter(|m| only.is_none_or(|n| m.name.eq_ignore_ascii_case(n)))
-        .map(|m| (m.start, m.end, m.name.clone()))
+        .map(|m| (m.start, m.end, Arc::from(m.name.as_str())))
         .collect()
 }
 
 /// Each entry's fewest hops from a static base (0: it lies in a module image), or
 /// UNREACHED when that is more than `max_depth - 1`.
-fn distances(map: &PointerMap, bases: &[(u64, u64, String)], o: &Options) -> Vec<u8> {
+fn distances(map: &PointerMap, bases: &[(u64, u64, Arc<str>)], o: &Options) -> Vec<u8> {
     let n = map.len();
     let mut dist = vec![UNREACHED; n];
     let images = RangeSet::merge(bases.iter().map(|&(s, e, _)| (s, e)));
@@ -354,7 +355,7 @@ fn distances(map: &PointerMap, bases: &[(u64, u64, String)], o: &Options) -> Vec
 struct Walk<'a> {
     map: &'a PointerMap,
     dist: &'a [u8],
-    bases: &'a [(u64, u64, String)],
+    bases: &'a [(u64, u64, Arc<str>)],
     o: &'a Options,
     found: AtomicUsize,
     progress: &'a Progress,

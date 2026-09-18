@@ -2,14 +2,30 @@
 //! what writes or applying an edit preset.
 
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
+use serde::Serialize;
+
+use super::tabs::TabKind;
 use super::{Engine, Error, Result, State};
+use crate::memory::Memory;
 use crate::pointers::Phase;
+use crate::scan::{Ctx, ScanError};
+
+/// What a search tab's job does with a results file instead of scanning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileOp {
+    Save,
+    Load,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Job {
+    /// A value scan, or saving or loading the tab's results (`file`).
     Scan {
         tab: u32,
+        file: Option<FileOp>,
     },
     Pointers {
         tab: u32,
@@ -23,7 +39,7 @@ pub(super) enum Job {
 impl Job {
     /// The refusal for anything this job excludes.
     pub(super) fn busy(self) -> Error {
-        Error::Conflict(
+        Error::Busy(
             match self {
                 Job::Scan { .. } => "a scan is running; stop it first",
                 Job::Pointers { .. } => "a pointer scan is running; stop it first",
@@ -35,7 +51,7 @@ impl Job {
         )
     }
 
-    /// Status `job`, also the job thread's name.
+    /// Status `job.kind`, also the job thread's name.
     pub(super) fn name(self) -> &'static str {
         match self {
             Job::Scan { .. } => "scan",
@@ -46,16 +62,11 @@ impl Job {
         }
     }
 
-    pub(super) fn scan_tab(self) -> Option<u32> {
-        match self {
-            Job::Scan { tab } => Some(tab),
-            _ => None,
-        }
-    }
-
-    pub(super) fn pointer_tab(self) -> Option<u32> {
-        match self {
-            Job::Pointers { tab, .. } => Some(tab),
+    /// The tab of kind `kind` this job works on.
+    pub(super) fn tab(self, kind: TabKind) -> Option<u32> {
+        match (self, kind) {
+            (Job::Scan { tab, .. }, TabKind::Search)
+            | (Job::Pointers { tab, .. }, TabKind::Pointer) => Some(tab),
             _ => None,
         }
     }
@@ -64,6 +75,67 @@ impl Job {
         match self {
             Job::Pointers { phase, .. } => Some(phase),
             _ => None,
+        }
+    }
+
+    pub(super) fn file_op(self) -> Option<FileOp> {
+        match self {
+            Job::Scan { file, .. } => file,
+            _ => None,
+        }
+    }
+}
+
+/// The running job, as status shows it.
+#[derive(Serialize)]
+pub struct JobStatus {
+    /// Numbers jobs, so a Stop names the one it means (`POST /api/stop {id}`).
+    pub id: u64,
+    /// `scan`, `pointers`, `trace` or `preset`.
+    pub kind: &'static str,
+    /// The search tab (`scan`) or pointer tab (`pointers`) it works on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab: Option<u32>,
+    /// A pointer job's step: `map` (reading memory), `paths` or `rescan`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<Phase>,
+    /// A scan job that saves or loads a results file instead: `save` or `load`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<FileOp>,
+    /// The preset being applied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    /// 0 to 1.
+    pub progress: f64,
+}
+
+/// How a job ended, kept with what it worked on (a search tab, a pointer tab).
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Outcome {
+    pub error: Option<String>,
+    /// Stopped by the user.
+    pub stopped: bool,
+    pub duration_ms: u64,
+}
+
+impl Outcome {
+    /// A job that started at `started` ended with `err`; a stop (`Cancelled`) is reported
+    /// as `stopped`, with `stop_message` as its error when given.
+    pub(super) fn ended(
+        started: Instant,
+        err: Option<ScanError>,
+        stop_message: Option<&str>,
+    ) -> Self {
+        let (error, stopped) = match err {
+            None => (None, false),
+            Some(ScanError::Cancelled) => (stop_message.map(Into::into), true),
+            Some(e) => (Some(e.to_string()), false),
+        };
+        Self {
+            error,
+            stopped,
+            duration_ms: started.elapsed().as_millis() as u64,
         }
     }
 }
@@ -93,7 +165,44 @@ impl Drop for JobGuard<'_> {
     }
 }
 
+impl State {
+    /// The running job, if any.
+    pub(super) fn job_status(&self, progress: f64) -> Option<JobStatus> {
+        let j = self.job?;
+        Some(JobStatus {
+            id: self.job_id,
+            kind: j.name(),
+            tab: j.tab(TabKind::Search).or(j.tab(TabKind::Pointer)),
+            phase: j.phase(),
+            file: j.file_op(),
+            preset: (j == Job::Preset)
+                .then(|| self.preset_run.as_ref().map(|r| r.name.clone()))
+                .flatten(),
+            progress,
+        })
+    }
+}
+
 impl Engine {
+    /// Stops the running job; with `id`, only when that is the job running (a job another
+    /// client started meanwhile goes on).
+    pub fn stop(&self, id: Option<u64>) {
+        let st = self.lock();
+        if id.is_none_or(|id| st.job.is_some() && st.job_id == id) {
+            self.progress.cancel();
+        }
+    }
+
+    /// What the scanner needs to run a job on `mem` within `budget` bytes.
+    pub(super) fn ctx<'a>(&'a self, mem: &'a dyn Memory, budget: u64) -> Ctx<'a> {
+        Ctx {
+            mem,
+            pool: &self.pool,
+            progress: &self.progress,
+            budget,
+        }
+    }
+
     /// Starts `job` on its own thread: `run` gets `data` and the guard that ends the job.
     /// `st` must have checked that no job runs. If the thread cannot start, the job is
     /// cleared and `restore` gets `data` back under the same lock.
@@ -106,6 +215,7 @@ impl Engine {
         restore: impl FnOnce(&mut State, D),
     ) -> Result<()> {
         st.job = Some(job);
+        st.job_id += 1;
         self.progress.start();
         drop(st);
         // Shared with the thread, so a failed spawn hands the data back.
@@ -130,10 +240,7 @@ impl Engine {
             if let Some(data) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 restore(&mut st, data);
             }
-            return Err(Error::BadRequest(format!(
-                "starting the {}: {e}",
-                job.name()
-            )));
+            return Err(Error::Failed(format!("starting the {}: {e}", job.name())));
         }
         Ok(())
     }
@@ -145,7 +252,11 @@ mod tests {
     use crate::process::FakeHost;
 
     fn engine() -> Arc<Engine> {
-        Engine::with_meminfo(Arc::new(FakeHost { procs: Vec::new() }), 1, 0, || None)
+        Engine::with_meminfo(
+            Arc::new(FakeHost { procs: Vec::new() }),
+            super::super::Config::with_workers(1),
+            || None,
+        )
     }
 
     fn wait_idle(e: &Engine) {
@@ -164,7 +275,7 @@ mod tests {
         let st = e.lock();
         e.spawn_job(
             st,
-            Job::Scan { tab: 1 },
+            Job::Scan { tab: 1, file: None },
             (),
             |_, (), _guard| panic!("job failed"),
             |_, ()| {},
@@ -180,24 +291,24 @@ mod tests {
         let st = e.lock();
         e.spawn_job(
             st,
-            Job::Scan { tab: 1 },
+            Job::Scan { tab: 1, file: None },
             (),
             |_, (), guard| {
                 let mut st = guard.finish();
                 assert_eq!(st.job, None);
                 // A job started once this one finished must stay.
-                st.job = Some(Job::Scan { tab: 2 });
+                st.job = Some(Job::Scan { tab: 2, file: None });
             },
             |_, ()| {},
         )
         .unwrap();
         for _ in 0..500 {
-            if e.lock().job == Some(Job::Scan { tab: 2 }) {
+            if e.lock().job == Some(Job::Scan { tab: 2, file: None }) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
-        assert_eq!(e.lock().job, Some(Job::Scan { tab: 2 }));
+        assert_eq!(e.lock().job, Some(Job::Scan { tab: 2, file: None }));
     }
 }

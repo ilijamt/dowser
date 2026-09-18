@@ -1,8 +1,10 @@
 // Actions that jump from one card to another ("View memory", "Find pointers", ...).
 import { nextTick } from 'vue'
+import type { MenuItem } from 'openvue/menuitem'
 import type { TraceKind, ValueType } from './api'
-import { watchSize } from './format'
+import { isText, watchSize } from './format'
 import { useDaemonStore } from './stores/daemon'
+import { useModulesStore } from './stores/modules'
 import { usePointerStore } from './stores/pointers'
 import { useStructStore } from './stores/structs'
 import { useToolsStore, type Tool } from './stores/tools'
@@ -20,9 +22,16 @@ export const SECTIONS: Record<Tool, string> = {
   assets: 'game-assets',
 }
 
-/** Which cross-card actions the daemon supports; buttons and actions check these. */
+/**
+ * What the daemon offers, the one place components ask (cards, buttons, actions); a feature
+ * that is off has its card and buttons hidden.
+ */
 export const can = {
   get viewMemory() {
+    return useDaemonStore().has('memory')
+  },
+  /** The structure dissector (part of the memory feature). */
+  get struct() {
     return useDaemonStore().has('memory')
   },
   get pointers() {
@@ -40,6 +49,14 @@ export const can = {
   },
   get catchers() {
     return useDaemonStore().has('catchers')
+  },
+  /** Saved lists on the Deck (the files feature, with a data folder). */
+  get files() {
+    return useDaemonStore().has('files')
+  },
+  /** The Unity cards: the feature, and a game whose engine they read (IL2CPP). */
+  get unityTools() {
+    return useDaemonStore().has('unity') && !!useModulesStore().engine?.tools
   },
 }
 
@@ -112,3 +129,83 @@ export function addToList(base: string, type: ValueType, offsets?: string[]) {
 export function addAllToList(entries: { base: string; type: ValueType }[]) {
   return useWatchStore().addMany(entries.map((e) => ({ ...e, label: '' })))
 }
+
+export type AddressActionId = 'view' | 'dissect' | 'pointers' | 'writes' | 'accesses'
+
+/** A cross-card action on one address, for a menu item or a button. */
+export interface AddressAction {
+  id: AddressActionId
+  label: string
+  /** A button's tooltip. */
+  title: string
+  disabled: boolean
+  run: () => void
+}
+
+export interface AddressActionOptions {
+  /** The actions wanted, in this order; all by default. */
+  only?: AddressActionId[]
+  /** What Dissect opens, when not the address: a location without offsets is followed as
+   * written, so a `$var` moves with it. */
+  dissectAt?: string
+  /** False when a watchpoint makes no sense there (an unreadable byte). */
+  watchable?: boolean
+}
+
+/**
+ * View memory, Dissect structure, Find pointers and Find what writes / accesses on an address
+ * (null: none now, so all disabled), each only when the daemon offers it, with one rule for
+ * when it is disabled. Cards add their own actions around these.
+ */
+export function addressActions(address: string | null, type: ValueType, o: AddressActionOptions = {}): AddressAction[] {
+  const none = !address
+  const traceOff = none || !watchSize(type) || o.watchable === false || useDaemonStore().running
+  const all: Record<AddressActionId, AddressAction & { offered: boolean }> = {
+    view: {
+      id: 'view',
+      label: 'View memory',
+      title: 'Show the bytes at this address in the memory viewer',
+      offered: can.viewMemory,
+      disabled: none,
+      run: () => viewMemory(address!),
+    },
+    dissect: {
+      id: 'dissect',
+      label: 'Dissect structure',
+      title: 'Open the memory from here as a structure: fields with guessed types',
+      offered: can.struct,
+      disabled: none,
+      run: () => dissect(o.dissectAt ?? address!),
+    },
+    pointers: {
+      id: 'pointers',
+      label: 'Find pointers',
+      title: 'Scan for pointer paths that lead to this address',
+      offered: can.pointers,
+      disabled: none || isText(type),
+      run: () => findPointers(address!, type),
+    },
+    writes: {
+      id: 'writes',
+      label: 'Find what writes',
+      title: 'Watch this address for a few seconds and list the instructions that write it',
+      offered: can.trace,
+      disabled: traceOff,
+      run: () => void findWhat(address!, type, 'write'),
+    },
+    accesses: {
+      id: 'accesses',
+      label: 'Find what accesses',
+      title: 'List the instructions that read or write this address',
+      offered: can.trace,
+      disabled: traceOff,
+      run: () => void findWhat(address!, type, 'access'),
+    },
+  }
+  const ids = o.only ?? (Object.keys(all) as AddressActionId[])
+  return ids.map((id) => all[id]).filter((a) => a.offered)
+}
+
+/** Address actions as menu items. */
+export const asMenu = (list: AddressAction[]): MenuItem[] =>
+  list.map((a) => ({ label: a.label, disabled: a.disabled, command: a.run }))

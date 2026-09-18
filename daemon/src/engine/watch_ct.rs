@@ -3,8 +3,9 @@
 
 use serde::Serialize;
 
+use super::watch::MAX_ENTRIES;
 use super::{Engine, Error, Result, Watch, fmt_addr};
-use crate::ct::{self, MAX_ENTRIES, MAX_SCRIPTS, Out, Report, Script};
+use crate::ct::{self, MAX_SCRIPTS, Out, Report, Script};
 use crate::files;
 use crate::location::{Base, Location};
 use crate::value::ValueType;
@@ -26,10 +27,10 @@ impl Engine {
         st.target()?;
         let mut report = table.report;
         if !append {
-            st.watch = st.watch.cleared();
-            st.scripts.clear();
+            st.list.entries = st.list.entries.cleared();
+            st.list.scripts.clear();
         }
-        let room = MAX_ENTRIES.saturating_sub(st.watch.len());
+        let room = MAX_ENTRIES.saturating_sub(st.list.entries.len());
         let n = table.entries.len();
         if n > room {
             report.notes.push(format!(
@@ -38,7 +39,7 @@ impl Engine {
             ));
         }
         for e in table.entries.into_iter().take(room) {
-            st.watch.push(Watch {
+            st.list.entries.push(Watch {
                 id: 0,
                 loc: e.loc,
                 ty: e.ty,
@@ -46,9 +47,9 @@ impl Engine {
                 label: e.label,
                 group: e.group,
                 frozen: None,
-            });
+            })?;
         }
-        let room_s = MAX_SCRIPTS.saturating_sub(st.scripts.len());
+        let room_s = MAX_SCRIPTS.saturating_sub(st.list.scripts.len());
         let s = table.scripts.len();
         if s > room_s {
             report.notes.push(format!(
@@ -56,7 +57,9 @@ impl Engine {
                 s - room_s
             ));
         }
-        st.scripts.extend(table.scripts.into_iter().take(room_s));
+        st.list
+            .scripts
+            .extend(table.scripts.into_iter().take(room_s));
         report.imported = Some(n.min(room));
         report.scripts = s.min(room_s);
         Ok(report)
@@ -70,7 +73,8 @@ impl Engine {
             let game = st.target()?.name.clone();
             let r = st.watch_resolver().ok_or_else(super::attach_first)?;
             let entries: Vec<(String, String, Location, ValueType, usize, bool)> = st
-                .watch
+                .list
+                .entries
                 .iter()
                 .map(|w| {
                     let label = w.label.clone();
@@ -89,10 +93,10 @@ impl Engine {
                 r,
                 game,
                 entries,
-                st.scripts.clone(),
-                st.vars.len().saturating_sub(st.catchers.defs.len()),
-                st.catchers.defs.len(),
-                st.presets.len(),
+                st.list.scripts.clone(),
+                st.list.vars.len().saturating_sub(st.list.catches.len()),
+                st.list.catches.len(),
+                st.list.presets.len(),
             )
         };
         if entries
@@ -214,10 +218,10 @@ impl Engine {
 
     /// Scripts kept from imported tables (text, never run).
     pub fn ct_scripts(&self) -> Vec<Script> {
-        self.lock().scripts.clone()
+        self.lock().list.scripts.clone()
     }
 
     pub fn clear_ct_scripts(&self) {
-        self.lock().scripts.clear();
+        self.lock().list.scripts.clear();
     }
 }

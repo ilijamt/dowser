@@ -6,20 +6,23 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Choice, Unity, step_name};
+use super::copies::MAX_COPY_SIZE;
+use super::{Choice, Unity};
 use crate::engine::job::Job;
 use crate::engine::{Engine, Error, Result, fmt_addr};
 use crate::engines::{Asset, Assets, Fixed, Game, fixed_text};
-use crate::il2cpp::{Held, Il2cpp, ListParts, Slot, read_ptr};
+use crate::il2cpp::{
+    ARRAY_LEN, Held, Il2cpp, ListParts, MemExt, OBJECT_HEADER, Roots, Slot, WalkError, read_ptr,
+    step_name, string_at,
+};
 use crate::location::{Base, Location, NamePath, Root, Step};
 use crate::memory::{Memory, Paused};
+use crate::value::ValueType;
 
 /// Most elements of an array or list one browse lists.
 const MAX_ELEMENTS: u64 = 100;
 /// Fields an element's summary shows.
 const SUMMARY_PARTS: usize = 4;
-/// Larger objects are not compared for copies.
-const MAX_COPY_SIZE: u64 = 1 << 20;
 /// Most assets one list returns.
 const MAX_ASSETS: usize = 2000;
 
@@ -46,7 +49,7 @@ pub struct BrowseField {
     /// As a path step takes it (a property's backing field by the property's name).
     pub name: String,
     pub r#type: String,
-    pub value_type: Option<&'static str>,
+    pub value_type: Option<ValueType>,
     pub offset: String,
     pub address: String,
     /// A number's value (an enum's name).
@@ -83,7 +86,7 @@ pub struct BrowseView {
     /// The slot the path leads to.
     pub address: String,
     pub r#type: String,
-    pub value_type: Option<&'static str>,
+    pub value_type: Option<ValueType>,
     /// `value`, `null`, `object`, `struct`, `array`, `list` or `dictionary`.
     pub kind: &'static str,
     pub value: Option<String>,
@@ -132,13 +135,15 @@ pub struct ListEdit {
     pub copies: bool,
 }
 
+/// What every Unity edit returns.
 #[derive(Serialize)]
-pub struct Edited {
+pub struct Edited<P = String> {
     /// Objects written: the one browsed and its copies.
     pub changed: usize,
-    /// What a typed-in value replaced (as it would be typed), so it can be put back.
+    /// What the edit replaced, in the form it takes (as typed, or a dictionary value's
+    /// parts), so it can be put back.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub previous: Option<String>,
+    pub previous: Option<P>,
 }
 
 #[derive(Serialize)]
@@ -166,52 +171,61 @@ pub struct AssetKinds {
 #[derive(Serialize)]
 pub struct AssetPage {
     pub engine: &'static str,
-    pub total: usize,
-    pub items: Vec<Asset>,
+    #[serde(flatten)]
+    pub page: crate::engine::Page<Asset>,
 }
 
-/// Where a path got to: the slot, and the object it lies in (0 for static storage, which
-/// has no copies).
-struct Walked {
-    mem: Arc<dyn Memory>,
-    u: Arc<Unity>,
+/// Where a path got to: the slot, and the object it lies in (None for static storage,
+/// which has no copies).
+pub(super) struct Walked {
+    pub(super) mem: Arc<dyn Memory>,
+    pub(super) u: Arc<Unity>,
     path: String,
-    slot: Slot,
-    holder: u64,
+    pub(super) slot: Slot,
+    holder: Option<u64>,
     /// When the path went through an engine member (a Quantum frame's components), which
     /// live outside any object: the object it was taken on and the steps from there.
     /// Copies are then that member in every object of the same class.
-    member: Option<(u64, Vec<Step>)>,
+    pub(super) member: Option<(u64, Vec<Step>)>,
 }
 
 type Writes = Vec<(u64, Vec<u8>)>;
 
-fn value_of(mem: &dyn Memory, at: u64, ty: &str) -> Option<String> {
-    let t: crate::value::ValueType = serde_json::from_value(serde_json::json!(ty)).ok()?;
+fn value_of(mem: &dyn Memory, at: u64, t: ValueType) -> Option<String> {
     let mut b = vec![0u8; t.size()];
     (mem.read_at(at, &mut b) == b.len()).then(|| crate::value::format_bytes(t, &b))
 }
 
-fn read(mem: &dyn Memory, at: u64, n: u64) -> Option<Vec<u8>> {
-    let mut b = vec![0u8; n as usize];
-    (mem.read_at(at, &mut b) == b.len()).then_some(b)
+pub(super) fn read(mem: &dyn Memory, at: u64, n: u64) -> Option<Vec<u8>> {
+    mem.bytes(at, usize::try_from(n).ok()?)
 }
 
 impl Engine {
     /// The asset engine of the game, detected the first time (a scan of writable memory);
-    /// a failure is kept until the next attach.
+    /// a failure is kept until the next attach. The detection waits while a job other
+    /// than `own` runs (409), since it reads all of writable memory.
     pub(super) fn assets(
         &self,
         mem: &dyn Memory,
         u: &Unity,
-    ) -> std::result::Result<Arc<dyn Assets>, String> {
+        own: Option<Job>,
+    ) -> Result<Arc<Assets>> {
         let mut cell = u.assets.lock().unwrap();
         if let Some(r) = &*cell {
-            return r.clone();
+            return r.clone().map_err(Error::BadRequest);
         }
+        self.lock().idle_but(own)?;
         let engines = self.asset_engines.lock().unwrap().clone();
-        let find = |v: u64| self.find_u64(mem, v).unwrap_or_default();
         let class = |c: &str| u.class_index(c);
+        // Every class detection looks for, in one pass; `find` then reads the hits.
+        let wanted: Vec<u64> = engines
+            .iter()
+            .flat_map(|e| e.classes)
+            .chain([&crate::engines::localization::STRING_TABLE])
+            .filter_map(|c| u.il.class_ptr(mem, class(c)?))
+            .collect();
+        let _ = self.words(mem, u, &wanted);
+        let find = |v: &[u64]| self.words(mem, u, v).unwrap_or_default();
         let game = Game {
             mem,
             il: &u.il,
@@ -219,31 +233,40 @@ impl Engine {
             find: &find,
         };
         // Names from the game's own text, when it uses Unity's Localization package.
-        let r =
-            crate::engines::detect(&engines, &game).map(
-                |a| match crate::engines::localization::read(&game) {
-                    Ok(s) if !s.is_empty() => {
-                        Arc::new(crate::engines::Labeled::new(a, &s)) as Arc<dyn Assets>
-                    }
-                    _ => a,
-                },
-            );
+        let r = crate::engines::detect(&engines, &game).map(|a| {
+            Arc::new(match crate::engines::localization::read(&game) {
+                Ok(s) if !s.is_empty() => a.labeled(s),
+                _ => a,
+            })
+        });
         *cell = Some(r.clone());
-        r
+        r.map_err(Error::BadRequest)
+    }
+
+    /// The assets for a catalog: with the classes of those the game loaded since the last
+    /// look (only loaded assets have a kind).
+    fn catalog(&self, mem: &dyn Memory, u: &Unity) -> Result<Arc<Assets>> {
+        let a = self.assets(mem, u, None)?;
+        let Some(fresh) = a.refreshed(&u.il, mem) else {
+            return Ok(a);
+        };
+        let fresh = Arc::new(fresh);
+        *u.assets.lock().unwrap() = Some(Ok(fresh.clone()));
+        Ok(fresh)
     }
 
     /// Detects the asset engine (once per attach) before locations that start at an asset
     /// are resolved, so they resolve without the Unity card having been opened.
     pub(in crate::engine) fn ready_assets(&self) {
         if let Ok((mem, u, _)) = self.unity() {
-            let _ = self.assets(&*mem, &u);
+            let _ = self.assets(&*mem, &u, None);
         }
     }
 
     /// The kinds of asset the game has, for a catalog.
     pub fn unity_asset_kinds(&self) -> Result<AssetKinds> {
         let (mem, u, _) = self.unity()?;
-        let a = self.assets(&*mem, &u).map_err(Error::BadRequest)?;
+        let a = self.catalog(&*mem, &u)?;
         let all = a.list("");
         // Only loaded assets have a class; a base class all of them share says nothing.
         let loaded = all.iter().filter(|x| !x.kinds.is_empty()).count();
@@ -271,9 +294,15 @@ impl Engine {
     }
 
     /// The assets a field of `kind` takes, by name; `q` filters by name or path.
-    pub fn unity_assets(&self, kind: &str, q: &str, limit: usize) -> Result<AssetPage> {
+    pub fn unity_assets(
+        &self,
+        kind: &str,
+        q: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<AssetPage> {
         let (mem, u, _) = self.unity()?;
-        let a = self.assets(&*mem, &u).map_err(Error::BadRequest)?;
+        let a = self.catalog(&*mem, &u)?;
         let q = q.to_lowercase();
         let all: Vec<&Asset> = a
             .list(kind)
@@ -287,18 +316,14 @@ impl Engine {
                         .is_some_and(|t| t.to_lowercase().contains(&q))
             })
             .collect();
+        let all: Vec<Asset> = all.into_iter().cloned().collect();
         Ok(AssetPage {
             engine: a.engine(),
-            total: all.len(),
-            items: all
-                .into_iter()
-                .take(limit.min(MAX_ASSETS))
-                .cloned()
-                .collect(),
+            page: super::page_of(all, offset, limit.min(MAX_ASSETS)),
         })
     }
 
-    fn walk_path(&self, path: &str) -> Result<Walked> {
+    fn walk_path(&self, path: &str, own: Option<Job>) -> Result<Walked> {
         let loc = Location::parse(path, &[]).map_err(Error::BadRequest)?;
         let p = match &loc.base {
             Base::Named(p) if loc.offsets.is_empty() => p.clone(),
@@ -314,268 +339,78 @@ impl Engine {
         };
         let joined = {
             let st = self.lock();
-            p.joined(&st.vars)
+            p.joined(&st.list.vars)
         }
         .ok_or_else(|| {
             Error::BadRequest("the variable is missing or does not hold a named path".into())
         })?;
         let (mem, u, _) = self.unity()?;
-        let m = &*mem;
-        let il = &u.il;
-        let mut at = match &joined.root {
-            Root::Static { class, field } => {
-                let idx = u.class_index(class).ok_or_else(|| {
-                    Error::BadRequest(format!("no class {class:?} (or more than one)"))
-                })?;
-                let k = il
-                    .class_ptr(m, idx)
-                    .ok_or_else(|| Error::BadRequest(format!("{class} is not loaded yet")))?;
-                il.static_slot(m, k, field).ok_or_else(|| {
-                    Error::BadRequest(format!(
-                        "{class} has no static field {field} with storage yet"
-                    ))
-                })?
-            }
-            Root::Object(obj) => il
-                .object_slot(m, *obj)
-                .ok_or_else(|| Error::BadRequest(format!("no object at {}", fmt_addr(*obj))))?,
-            Root::Asset(key) => {
-                let a = self.assets(m, &u).map_err(Error::BadRequest)?;
-                let id = crate::engines::find(&*a, key).map_err(Error::BadRequest)?;
-                let (addr, ty) = a.slot(id).ok_or_else(|| {
-                    Error::BadRequest(format!("the asset {key} has no object to start at"))
-                })?;
-                Slot {
-                    addr,
-                    ty,
-                    ..Default::default()
-                }
-            }
-            Root::Var(_) => return Err(Error::BadRequest("the path has no start".into())),
+        let roots = BrowseRoots {
+            engine: self,
+            mem: &*mem,
+            u: &u,
+            own,
         };
-        let mut holder = 0;
-        let mut member = None;
-        let root_len = NamePath {
-            root: joined.root.clone(),
-            steps: Vec::new(),
-        }
-        .to_text()
-        .len();
-        let mut done = joined.to_text()[..root_len].to_string();
-        for (i, s) in joined.steps.iter().enumerate() {
-            if let Step::Field(name) = s
-                && il.held_at(m, at) == Held::Object
-                && let Some((obj, k)) = il.object_in(m, at)
-                && il.field_of(m, k, name).is_none()
-            {
-                member = Some((obj, joined.steps[i..].to_vec()));
-            }
-            let next = NamePath {
-                root: joined.root.clone(),
-                steps: vec![s.clone()],
-            }
-            .to_text();
-            let step = &next[root_len..];
-            let (slot, h) = il.step_in(m, at, s).ok_or_else(|| {
-                Error::BadRequest(format!(
-                    "{done} has no {step} (null, missing or past the end)"
-                ))
-            })?;
-            at = slot;
-            if let Some(h) = h {
-                holder = h;
-            }
-            done.push_str(step);
-        }
+        let w =
+            u.il.resolve_path(&*mem, &joined, &roots)
+                .map_err(|e| match e {
+                    WalkError::Root(m) => Error::BadRequest(m),
+                    WalkError::Step(i) => {
+                        let upto = |n: usize| {
+                            NamePath {
+                                root: joined.root.clone(),
+                                steps: joined.steps[..n].to_vec(),
+                            }
+                            .to_text()
+                        };
+                        let (done, next) = (upto(i), upto(i + 1));
+                        let step = &next[done.len()..];
+                        Error::BadRequest(format!(
+                            "{done} has no {step} (null, missing or past the end)"
+                        ))
+                    }
+                })?;
         Ok(Walked {
+            path: loc.base_string(),
+            slot: w.slot,
+            holder: w.holder,
+            member: w.member.map(|(obj, i)| (obj, joined.steps[i..].to_vec())),
             mem,
             u,
-            path: loc.base_string(),
-            slot: at,
-            holder,
-            member,
         })
     }
 
     /// The memory, the slot a named path leads to and the object it holds (for a path
     /// that starts at an object and goes no further, the object itself).
     pub(super) fn path_target(&self, path: &str) -> Result<(Arc<dyn Memory>, u64, Option<u64>)> {
-        let w = self.walk_path(path)?;
+        let w = self.walk_path(path, None)?;
         let obj = w.u.il.target(&*w.mem, w.slot);
         Ok((w.mem, w.slot.addr, obj))
     }
 
-    /// The slots a path's engine member leads to in every object of the class it was
-    /// taken on (the same entity's component in each frame) that hold the same `n` bytes
-    /// as the walked slot; the walked slot first. In a struct a word that is a pointer in
-    /// both counts as the same; a lone number must match exactly (a raw value can look
-    /// like an address). The class pointer also turns up in words that are not objects,
-    /// which the comparison leaves out.
-    fn member_copies(&self, w: &Walked, n: u64) -> Result<Vec<u64>> {
-        let mem = &*w.mem;
-        let me = read(mem, w.slot.addr, n).ok_or_else(|| Error::BadRequest("unreadable".into()))?;
-        let is_ptr = pointer_test(mem)?;
-        Ok(self
-            .member_slots(w)?
-            .into_iter()
-            .map(|s| s.addr)
-            .enumerate()
-            .filter(|&(i, a)| {
-                i == 0
-                    || read(mem, a, n).is_some_and(|b| {
-                        if n > 8 {
-                            same(&me, &b, &is_ptr)
-                        } else {
-                            b == me
-                        }
-                    })
-            })
-            .map(|(_, a)| a)
-            .collect())
-    }
-
-    /// The slots a path's engine member leads to, re-walked from every object of the class
-    /// it was taken on of the same size; the walked slot first, each address once.
-    fn member_slots(&self, w: &Walked) -> Result<Vec<Slot>> {
-        let (mem, il) = (&*w.mem, &w.u.il);
-        let Some((obj, steps)) = &w.member else {
-            return Ok(vec![w.slot]);
-        };
-        let (Some(k), Some(size)) = (read_ptr(mem, *obj), il.object_size(mem, *obj)) else {
-            return Ok(vec![w.slot]);
-        };
-        let (Some(Step::Field(name)), Some(ext)) = (steps.first(), il.ext()) else {
-            return Ok(vec![w.slot]);
-        };
-        let mut out = vec![w.slot];
-        for c in self.find_u64(mem, k)? {
-            if il.object_size(mem, c) != Some(size) {
-                continue;
-            }
-            let slot = ext.field(il, mem, 0, c, k, name).and_then(|first| {
-                steps[1..]
-                    .iter()
-                    .try_fold(first, |at, s| il.step(mem, at, s))
-            });
-            if let Some(s) = slot.filter(|s| out.iter().all(|o| o.addr != s.addr)) {
-                out.push(s);
-            }
-        }
-        Ok(out)
-    }
-
-    /// The copies of a list an engine owns: the same member in the other objects it was
-    /// taken on (the other frames), holding the same elements. The walked slot first.
-    fn engine_list_copies(&self, w: &Walked, parts: &ListParts) -> Result<Vec<Slot>> {
-        let (mem, il) = (&*w.mem, &w.u.il);
-        let Some(ext) = il.ext() else {
-            return Ok(vec![w.slot]);
-        };
-        let items = read(mem, parts.at(0), parts.count * parts.element).unwrap_or_default();
-        let is_ptr = pointer_test(mem)?;
-        Ok(self
-            .member_slots(w)?
-            .into_iter()
-            .enumerate()
-            .filter(|&(i, s)| {
-                i == 0
-                    || ext
-                        .list(il, mem, s)
-                        .is_some_and(|p| same_elements(mem, &items, parts, &p, &is_ptr))
-            })
-            .map(|(_, s)| s)
-            .collect())
-    }
-
     /// What a named path leads to, for the browser.
     pub fn unity_browse(&self, path: &str) -> Result<BrowseView> {
-        let w = self.walk_path(path)?;
-        let assets = self.assets(&*w.mem, &w.u).ok();
+        let w = self.walk_path(path, None)?;
+        let assets = self.assets(&*w.mem, &w.u, None).ok();
         browse_slot(&*w.mem, &w.u, assets.as_deref(), w.path, w.slot)
-    }
-
-    /// Other objects of `obj`'s class with the same contents: copies the game keeps (one
-    /// per frame, say). Pointers may differ between copies (each points at its own
-    /// copies), so a word that is a pointer in both counts as the same. `ignore` is the
-    /// offset of a 4-byte counter that may differ too (a list's `_version`). `obj` first.
-    fn object_copies(
-        &self,
-        mem: &dyn Memory,
-        u: &Unity,
-        obj: u64,
-        ignore: Option<u64>,
-    ) -> Result<Vec<u64>> {
-        let il = &u.il;
-        let k = read_ptr(mem, obj).ok_or_else(|| Error::BadRequest("unreadable object".into()))?;
-        let size = il
-            .object_size(mem, obj)
-            .filter(|&s| s <= MAX_COPY_SIZE)
-            .ok_or_else(|| {
-                Error::BadRequest("the object is too large to look for copies".into())
-            })?;
-        let mask = |mut b: Vec<u8>| {
-            if let Some(r) = ignore.map(|o| o as usize..o as usize + 4)
-                && r.end <= b.len()
-            {
-                b[r].fill(0);
-            }
-            b
-        };
-        let me = read(mem, obj, size)
-            .map(mask)
-            .ok_or_else(|| Error::BadRequest("unreadable object".into()))?;
-        let is_ptr = pointer_test(mem)?;
-        let mut out = vec![obj];
-        for c in self.find_u64(mem, k)? {
-            if c == obj || il.object_size(mem, c) != Some(size) {
-                continue;
-            }
-            if read(mem, c, size).is_some_and(|b| same(&me, &mask(b), &is_ptr)) {
-                out.push(c);
-            }
-        }
-        Ok(out)
-    }
-
-    /// The copies of a list: copies of the list object (its `_version` may differ) whose
-    /// elements match too. `obj` first.
-    fn list_copies(
-        &self,
-        mem: &dyn Memory,
-        u: &Unity,
-        obj: u64,
-        parts: &ListParts,
-    ) -> Result<Vec<u64>> {
-        let items = read(mem, parts.at(0), parts.count * parts.element).unwrap_or_default();
-        let is_ptr = pointer_test(mem)?;
-        let version = parts.version_at.map(|v| v - obj);
-        Ok(self
-            .object_copies(mem, u, obj, version)?
-            .into_iter()
-            .filter(|&c| {
-                c == obj
-                    || u.il
-                        .list_parts(mem, c)
-                        .is_some_and(|p| same_elements(mem, &items, parts, &p, &is_ptr))
-            })
-            .collect())
     }
 
     /// Runs `plan` with the game paused (unless the user paused it) and writes what it
     /// returns: one set of writes per object, all planned before any is written. `own` is
-    /// the job making the edit (a preset), which does not count as busy.
-    fn paused_writes(
+    /// the job making the edit (a preset), which does not count as busy. The objects
+    /// written.
+    pub(super) fn paused_writes(
         &self,
         mem: &Arc<dyn Memory>,
         u: &Unity,
         own: Option<Job>,
         plan: impl FnOnce(&dyn Memory) -> Result<Vec<Writes>>,
-    ) -> Result<Edited> {
+    ) -> Result<usize> {
         let st = self.lock();
         st.idle_but(own)?;
         let t = st.target()?;
         if t.pid != u.pid {
-            return Err(Error::Conflict("the process changed".into()));
+            return Err(Error::ProcessChanged);
         }
         let _paused = if t.paused {
             None
@@ -590,10 +425,7 @@ impl Engine {
             mem.write_at(*a, b)
                 .map_err(|e| Error::BadRequest(format!("writing {}: {e}", fmt_addr(*a))))?;
         }
-        Ok(Edited {
-            changed: plans.len(),
-            previous: None,
-        })
+        Ok(plans.len())
     }
 
     /// Writes the number (or enum name) a path leads to, and with `copies` the same place
@@ -608,7 +440,7 @@ impl Engine {
         e: &BrowseEdit,
         own: Option<Job>,
     ) -> Result<Edited> {
-        let w = self.walk_path(&e.path)?;
+        let w = self.walk_path(&e.path, own)?;
         let (mem, il) = (&*w.mem, &w.u.il);
         if il.held_at(mem, w.slot) != Held::Value {
             return Err(Error::BadRequest(
@@ -635,9 +467,9 @@ impl Engine {
             vec![slot]
         } else if w.member.is_some() {
             self.member_copies(&w, n)?
-        } else if w.holder != 0 {
-            let off = slot.wrapping_sub(w.holder);
-            self.object_copies(mem, &w.u, w.holder, None)?
+        } else if let Some(h) = w.holder {
+            let off = slot.wrapping_sub(h);
+            self.object_copies(mem, &w.u, h, None)?
                 .into_iter()
                 .map(|o| o.wrapping_add(off))
                 .collect()
@@ -645,7 +477,7 @@ impl Engine {
             vec![slot]
         };
         let mut previous = None;
-        let mut done = self.paused_writes(&w.mem, &w.u, own, |mem| {
+        let changed = self.paused_writes(&w.mem, &w.u, own, |mem| {
             let old = read(mem, slot, n).ok_or_else(|| Error::BadRequest("unreadable".into()))?;
             let plans = targets
                 .iter()
@@ -656,15 +488,15 @@ impl Engine {
             previous = Some(shape.text(&old));
             Ok(plans)
         })?;
-        done.previous = previous;
-        Ok(done)
+        Ok(Edited { changed, previous })
     }
 
     /// How many objects an edit with `copies` would write for what a path leads to: the
     /// object it holds (a list's, as a list edit finds them), or the object holding the
     /// value; 1 when it has no copies. A scan of writable memory, so asked on demand.
     pub fn unity_copies(&self, path: &str) -> Result<Copies> {
-        let w = self.walk_path(path)?;
+        let w = self.walk_path(path, None)?;
+        self.lock().idle()?;
         let (mem, il) = (&*w.mem, &w.u.il);
         let held = (il.held_at(mem, w.slot) == Held::Object)
             .then(|| il.target(mem, w.slot))
@@ -691,8 +523,10 @@ impl Engine {
                 .unwrap_or(8);
                 self.member_copies(&w, n)?.len()
             }
-            None if w.holder == 0 => 1,
-            None => self.object_copies(mem, &w.u, w.holder, None)?.len(),
+            None => match w.holder {
+                Some(h) => self.object_copies(mem, &w.u, h, None)?.len(),
+                None => 1,
+            },
         };
         Ok(Copies { count })
     }
@@ -701,7 +535,7 @@ impl Engine {
     /// an engine owns), in the list and with `copies` in every copy of it with the same
     /// elements.
     pub fn unity_list_edit(&self, e: &ListEdit) -> Result<Edited> {
-        let w = self.walk_path(&e.path)?;
+        let w = self.walk_path(&e.path, None)?;
         let (mem, il) = (&*w.mem, &w.u.il);
         let (at, parts) = list_at(mem, il, w.slot).ok_or_else(|| {
             Error::BadRequest(
@@ -723,7 +557,7 @@ impl Engine {
                 .collect(),
         };
         let u = w.u.clone();
-        self.paused_writes(&w.mem, &w.u, None, |mem| {
+        let changed = self.paused_writes(&w.mem, &w.u, None, |mem| {
             lists
                 .iter()
                 .enumerate()
@@ -737,7 +571,34 @@ impl Engine {
                     })
                 })
                 .collect()
+        })?;
+        Ok(Edited {
+            changed,
+            previous: None,
         })
+    }
+}
+
+/// A path's roots for the browser: assets once the engine is detected, which detects it.
+struct BrowseRoots<'a> {
+    engine: &'a Engine,
+    mem: &'a dyn Memory,
+    u: &'a Unity,
+    /// The job walking the path (a preset), which may detect the asset engine.
+    own: Option<Job>,
+}
+
+impl Roots for BrowseRoots<'_> {
+    fn class_index(&self, name: &str) -> Option<usize> {
+        self.u.class_index(name)
+    }
+
+    fn asset(&self, key: &str) -> std::result::Result<Slot, String> {
+        let a = self
+            .engine
+            .assets(self.mem, self.u, self.own)
+            .map_err(|e| e.message())?;
+        super::asset_slot(&a, key)
     }
 }
 
@@ -776,52 +637,6 @@ fn list_at(mem: &dyn Memory, il: &Il2cpp, at: Slot) -> Option<(ListAt, ListParts
             .map(ListAt::Object)?
     };
     Some((l, l.parts(mem, il)?))
-}
-
-/// Whether a value points into mapped memory.
-fn pointer_test(mem: &dyn Memory) -> Result<impl Fn(u64) -> bool> {
-    let regions = mem
-        .regions()
-        .map_err(|e| Error::BadRequest(format!("reading the memory map: {e}")))?;
-    Ok(move |v: u64| {
-        let i = regions.partition_point(|r| r.start <= v);
-        v != 0 && i > 0 && v < regions[i - 1].end
-    })
-}
-
-/// Two objects' bytes alike: equal words, or words that are pointers in both. The first
-/// 16 bytes (the class and the monitor) are not compared.
-fn same(a: &[u8], b: &[u8], is_ptr: &dyn Fn(u64) -> bool) -> bool {
-    same_from(a, b, is_ptr, 16)
-}
-
-/// Two lists with the same elements (`items`, read from `a`'s), as `same` compares bytes.
-fn same_elements(
-    mem: &dyn Memory,
-    items: &[u8],
-    a: &ListParts,
-    b: &ListParts,
-    is_ptr: &dyn Fn(u64) -> bool,
-) -> bool {
-    b.count == a.count
-        && b.element == a.element
-        && read(mem, b.at(0), b.count * b.element).is_some_and(|x| same_from(items, &x, is_ptr, 0))
-}
-
-fn same_from(a: &[u8], b: &[u8], is_ptr: &dyn Fn(u64) -> bool, start: usize) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let start = start.min(a.len());
-    let (wa, ra) = a[start..].as_chunks::<8>();
-    let (wb, rb) = b[start..].as_chunks::<8>();
-    ra == rb
-        && wa.iter().zip(wb).all(|(x, y)| {
-            x == y || {
-                let (x, y) = (u64::from_le_bytes(*x), u64::from_le_bytes(*y));
-                is_ptr(x) && is_ptr(y)
-            }
-        })
 }
 
 fn list_plan(
@@ -912,7 +727,7 @@ fn number(
     mem: &dyn Memory,
     u: &Unity,
     at: Slot,
-    ty: Option<&str>,
+    ty: Option<ValueType>,
 ) -> (Option<String>, Vec<Choice>) {
     let (c, part) = choices(mem, u, at.ty);
     let text = match part {
@@ -946,7 +761,7 @@ fn boolean_value(
     u: &Unity,
     steps: &str,
     at: Slot,
-) -> Option<(Slot, Option<&'static str>, Option<String>)> {
+) -> Option<(Slot, Option<ValueType>, Option<String>)> {
     let s = steps_slot(mem, u, steps, at)?;
     let ty = u.il.type_of(mem, s.ty).1;
     let text = ty
@@ -958,7 +773,7 @@ fn boolean_value(
 /// A fixed-point number's value, read through the engine's steps.
 fn fixed_value(mem: &dyn Memory, u: &Unity, fx: Fixed, at: Slot) -> Option<String> {
     let a = fixed_slot(mem, u, fx, at)?;
-    let raw = i64::from_le_bytes(read(mem, a, 8)?.try_into().ok()?);
+    let raw = mem.i64_at(a)?;
     Some(fixed_text(raw, fx.bits))
 }
 
@@ -966,7 +781,7 @@ fn fixed_value(mem: &dyn Memory, u: &Unity, fx: Fixed, at: Slot) -> Option<Strin
 fn asset_ref(
     mem: &dyn Memory,
     u: &Unity,
-    a: &dyn Assets,
+    a: &Assets,
     type_name: &str,
     at: Slot,
 ) -> Option<AssetRefView> {
@@ -976,7 +791,7 @@ fn asset_ref(
     for st in &steps {
         s = u.il.step(mem, s, st)?;
     }
-    let id = read(mem, s.addr, 8).map(|b| i64::from_le_bytes(b.try_into().unwrap()));
+    let id = mem.i64_at(s.addr);
     let found = id.and_then(|i| a.get(i));
     Some(AssetRefView {
         kind: r.kind,
@@ -992,7 +807,7 @@ fn asset_ref(
 pub(super) fn field_view(
     mem: &dyn Memory,
     u: &Unity,
-    assets: Option<&dyn Assets>,
+    assets: Option<&Assets>,
     name: String,
     offset: String,
     slot: Slot,
@@ -1010,7 +825,7 @@ pub(super) fn field_view(
             "{n} {}",
             if n == 1 { "element" } else { "elements" }
         )),
-        (Held::Struct(k), None) => struct_text(mem, u, assets, addr as i64 - 0x10, k, slot.ctx),
+        (Held::Struct(k), None) => struct_text(mem, u, assets, struct_base(addr), k, slot.ctx),
         _ => None,
     };
     let points = points.or_else(|| {
@@ -1043,7 +858,7 @@ pub(super) fn field_view(
     // the field, is added to the address list as that integer.
     let value_type = match (fixed, &inner) {
         (Some(fx), _) if fx.bits == 16 && fixed_slot(mem, u, fx, slot) == Some(addr) => {
-            Some("fixed")
+            Some(ValueType::Fixed)
         }
         (_, Some((s, ty, _))) if s.addr == addr => *ty,
         _ => value_type,
@@ -1070,7 +885,7 @@ pub(super) fn field_view(
 fn browse_slot(
     mem: &dyn Memory,
     u: &Unity,
-    assets: Option<&dyn Assets>,
+    assets: Option<&Assets>,
     path: String,
     at: Slot,
 ) -> Result<BrowseView> {
@@ -1107,7 +922,7 @@ fn browse_slot(
                     ctx,
                     direct: false,
                 };
-                field(step_name(&f.name), format!("0x{:x}", f.offset), slot)
+                field(step_name(&f.name).into(), format!("0x{:x}", f.offset), slot)
             })
             .collect()
     };
@@ -1176,7 +991,7 @@ fn browse_slot(
                     index: index.parse().ok()?,
                     address: fmt_addr(s.addr),
                     text: match il.held(mem, s.ty) {
-                        Held::Struct(k) => summary(&fields(s.addr as i64 - 0x10, k, s.ctx)),
+                        Held::Struct(k) => summary(&fields(struct_base(s.addr), k, s.ctx)),
                         _ => None,
                     }
                     .unwrap_or_else(|| il.type_of(mem, s.ty).0),
@@ -1210,9 +1025,9 @@ fn browse_slot(
                 return Ok(v);
             }
             v.kind = "struct";
-            let base = at.addr.wrapping_sub(0x10);
-            v.fields = fields(base as i64, k, at.ctx);
-            v.fields.extend(members(base, k));
+            let base = struct_base(at.addr);
+            v.fields = fields(base, k, at.ctx);
+            v.fields.extend(members(base as u64, k));
         }
         Held::Object => {
             let obj = il.target(mem, at).unwrap_or(0);
@@ -1254,7 +1069,7 @@ fn browse_slot(
                             .and_then(|p| read_ptr(mem, p))
                             .and_then(|k| il.class_name_at(mem, k))
                             .map_or("null".into(), |(_, n)| n),
-                        Held::Struct(k) => summary(&fields(e.addr as i64 - 0x10, k, e.ctx))
+                        Held::Struct(k) => summary(&fields(struct_base(e.addr), k, e.ctx))
                             .unwrap_or_else(|| il.type_of(mem, e.ty).0),
                         Held::Value => number(mem, u, e, il.type_of(mem, e.ty).1)
                             .0
@@ -1268,7 +1083,7 @@ fn browse_slot(
                     });
                 }
                 if array {
-                    v.length = read_ptr(mem, obj + 0x18);
+                    v.length = read_ptr(mem, obj + ARRAY_LEN);
                 } else {
                     let p = il.list_parts(mem, obj);
                     v.length = p.map(|p| p.count);
@@ -1286,6 +1101,12 @@ fn browse_slot(
     Ok(v)
 }
 
+/// Where a struct stored at `addr` would start as a boxed object: its field offsets count
+/// the header.
+fn struct_base(addr: u64) -> i64 {
+    addr as i64 - OBJECT_HEADER as i64
+}
+
 /// What a reference field shows: how many a collection holds, else the object's class
 /// without its generic arity (`HashSet`1` as `HashSet`).
 fn held_text(mem: &dyn Memory, il: &Il2cpp, obj: u64, k: u64, ns: &str, name: &str) -> String {
@@ -1298,7 +1119,7 @@ fn held_text(mem: &dyn Memory, il: &Il2cpp, obj: u64, k: u64, ns: &str, name: &s
         il.list_parts(mem, obj)
             .map(|p| count(p.count, "item", "items"))
     } else if name.ends_with("[]") {
-        read_ptr(mem, obj + 0x18).map(|n| count(n, "element", "elements"))
+        read_ptr(mem, obj + ARRAY_LEN).map(|n| count(n, "element", "elements"))
     } else {
         let dict = generic && name == "Dictionary`2";
         dict.then(|| il.dict(mem, obj).ok().map(|d| d.count as u64))
@@ -1318,25 +1139,13 @@ fn held_text(mem: &dyn Memory, il: &Il2cpp, obj: u64, k: u64, ns: &str, name: &s
 /// Most characters of a string shown.
 const STRING_SHOWN: usize = 80;
 
-/// A `System.String` as quoted text: its length at 0x10, UTF-16 from 0x14; a long one
-/// cut short with `…`.
+/// A `System.String` as quoted text; a long one cut short with `…`.
 fn string_text(mem: &dyn Memory, obj: u64) -> Option<String> {
-    let len = i32::from_le_bytes(read(mem, obj + 0x10, 4)?.try_into().ok()?);
-    let len = usize::try_from(len).ok()?;
-    let n = len.min(STRING_SHOWN);
-    let b = if n == 0 {
-        Vec::new()
-    } else {
-        read(mem, obj + 0x14, 2 * n as u64)?
-    };
-    let units: Vec<u16> = b
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| u16::from_le_bytes(*c))
-        .collect();
-    let s = String::from_utf16_lossy(&units);
-    Some(format!("\"{s}{}\"", if len > n { "…" } else { "" }))
+    let (s, len) = string_at(mem, obj, STRING_SHOWN)?;
+    Some(format!(
+        "\"{s}{}\"",
+        if len > STRING_SHOWN { "…" } else { "" }
+    ))
 }
 
 /// Sets and dictionaries hold entries; other collections items.
@@ -1366,9 +1175,8 @@ fn field_count(mem: &dyn Memory, il: &Il2cpp, obj: u64, k: u64) -> Option<u64> {
         let f = il
             .field_of(mem, k, name)
             .filter(|f| !f.is_static && f.offset >= 0)?;
-        (il.type_of(mem, f.ty).1 == Some("int32")).then_some(())?;
-        let b = read(mem, obj + f.offset as u64, 4)?;
-        Some(i32::from_le_bytes(b.try_into().ok()?))
+        (il.type_of(mem, f.ty).1 == Some(ValueType::Int32)).then_some(())?;
+        mem.i32_at(obj + f.offset as u64)
     };
     let n = ["_count", "count", "_size"].into_iter().find_map(int)?;
     u64::try_from(n - int("_freeCount").unwrap_or(0)).ok()
@@ -1378,7 +1186,7 @@ fn field_count(mem: &dyn Memory, il: &Il2cpp, obj: u64, k: u64) -> Option<u64> {
 fn struct_text(
     mem: &dyn Memory,
     u: &Unity,
-    assets: Option<&dyn Assets>,
+    assets: Option<&Assets>,
     base: i64,
     k: u64,
     ctx: u64,
@@ -1393,16 +1201,17 @@ fn struct_text(
                     ctx,
                     direct: false,
                 };
-                if let Some(a) = assets.and_then(|a| asset_ref(mem, u, a, &f.type_name, slot)) {
+                let (type_name, value_type) = u.il.type_of(mem, f.ty);
+                if let Some(a) = assets.and_then(|a| asset_ref(mem, u, a, &type_name, slot)) {
                     return a.title.or(a.name);
                 }
-                if let Some(st) = assets.and_then(|a| a.boolean(&f.type_name))
+                if let Some(st) = assets.and_then(|a| a.boolean(&type_name))
                     && let Some((_, _, Some(v))) = boolean_value(mem, u, st, slot)
                 {
                     return Some(format!("{} {v}", step_name(&f.name)));
                 }
                 let v = match u.il.held(mem, f.ty) {
-                    Held::Value => number(mem, u, slot, f.value_type).0,
+                    Held::Value => number(mem, u, slot, value_type).0,
                     _ => None,
                 }?;
                 Some(format!("{} {v}", step_name(&f.name)))

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import Button from 'openvue/button'
 import Checkbox from 'openvue/checkbox'
 import Column from 'openvue/column'
@@ -7,17 +7,17 @@ import DataTable, { type DataTablePageEvent, type DataTableRowDoubleClickEvent }
 import InputText from 'openvue/inputtext'
 import type { ResultItem, ValueType } from '../api'
 import { addAllToList, addToList } from '../actions'
-import { TYPE_LABELS, isInt, showValue, wireValue } from '../format'
+import { TYPE_LABELS, count, isInt, showValue, wireValue } from '../format'
 import { ask } from '../composables/ask'
 import { useGuard } from '../composables/guard'
-import { useDaemonStore } from '../stores/daemon'
 import { PAGE, useScanStore } from '../stores/scan'
 import { usePending } from '../composables/pending'
 import { coarse, pageLinks } from '../composables/pointer'
+import { vFocusSelect } from '../composables/focus'
+import { useInlineEdit } from '../composables/inlineEdit'
 
 // The active tab's results, a page at a time: one line each, Current edited in place.
 const scan = useScanStore()
-const daemon = useDaemonStore()
 const { confirm } = useGuard()
 const root = ref<HTMLElement | null>(null)
 const allTypes = computed(() => scan.type === 'all')
@@ -30,7 +30,7 @@ watch(
   () => pageStatic() && (anyStatic.value = true),
 )
 watch(
-  () => `${daemon.status?.tab}:${daemon.status?.scans}`,
+  () => `${scan.info?.id}:${scan.info?.scans}`,
   () => (anyStatic.value = pageStatic()),
 )
 
@@ -43,49 +43,26 @@ const key = (r: ResultItem) => `${r.type}:${r.address}`
 const onPage = (e: DataTablePageEvent) => scan.goto(e.first)
 
 // The one Current cell being edited. Writes reach the live game, so only Enter commits (as in
-// the address list); Esc or leaving the field drops the edit.
-const editing = ref<string | null>(null)
-const draft = ref('')
-const cell = (k: string) => root.value?.querySelector<HTMLElement>(`[data-cur="${k}"]`)
-
-async function edit(r: ResultItem) {
-  editing.value = key(r)
-  draft.value = r.value === null ? '' : shown(r)
-  await nextTick()
-  const input = root.value?.querySelector<HTMLInputElement>('input.edit')
-  input?.focus()
-  input?.select()
-}
-
-async function leave(refocus: boolean) {
-  const k = editing.value
-  editing.value = null
-  if (!refocus || !k) return
-  await nextTick()
-  cell(k)?.focus()
-}
-
-async function commit(r: ResultItem) {
-  const v = draft.value
-  if (v.trim() === '') return
-  let ok = false
-  await run(`w:${key(r)}`, async () => {
-    ok = await scan.write(r.address, r.type, wireValue(v, r.type, rowHex(r.type)))
-  })
-  // A failed write keeps the field open with what was typed; the error shows above the table.
-  // Once done, so the cell is enabled again and can take focus.
-  if (ok) await leave(true)
-}
-
-// Leaving the field cancels, except while its write is on the way.
-function blurred(r: ResultItem) {
-  if (!busy(`w:${key(r)}`)) editing.value = null
-}
+// the address list); Esc or leaving the field drops the edit. A failed write keeps the field
+// open with what was typed; the error shows above the table.
+const cur = useInlineEdit<string>({
+  root: () => root.value,
+  async commit(k, v) {
+    const r = scan.items.find((x) => key(x) === k)
+    if (!r || v.trim() === '') return false
+    let ok = false
+    await run(`w:${k}`, async () => {
+      ok = await scan.write(r.address, r.type, wireValue(v, r.type, rowHex(r.type)))
+    })
+    return ok
+  },
+})
+const edit = (r: ResultItem) => cur.start(key(r), r.value === null ? '' : shown(r))
 
 // Rows picked for the selection bar, across pages, until the next scan or another tab.
 const picked = reactive(new Map<string, { address: string; base: string; type: ValueType }>())
 watch(
-  () => `${daemon.status?.tab}:${daemon.status?.scans}`,
+  () => `${scan.info?.id}:${scan.info?.scans}`,
   () => {
     picked.clear()
     note.value = null
@@ -124,7 +101,7 @@ async function writePicked(e: Event) {
       const r = await scan.writeMany(list)
       note.value = r.failed
         ? { text: `Wrote ${r.written.toLocaleString()}; ${r.failed.toLocaleString()} failed: ${r.error}`, failed: true }
-        : { text: `Wrote ${v} to ${r.written.toLocaleString()} ${r.written === 1 ? 'address' : 'addresses'}.`, failed: false }
+        : { text: `Wrote ${v} to ${count(r.written, 'address', 'addresses')}.`, failed: false }
     })
   confirm(at, `Write ${v} to ${n.toLocaleString()} addresses in the game?`, 'Write', go, n > 50)
 }
@@ -205,8 +182,9 @@ function noWordSelect(e: MouseEvent) {
       <Column header="Current" header-class="c-cur" body-class="c-cur">
         <template #body="{ data }">
           <InputText
-            v-if="editing === key(data)"
-            v-model="draft"
+            v-if="cur.editing.value === key(data)"
+            v-model="cur.draft.value"
+            v-focus-select
             class="mono edit"
             size="small"
             :aria-label="`New value at ${data.address}`"
@@ -214,15 +192,14 @@ function noWordSelect(e: MouseEvent) {
             autocomplete="off"
             spellcheck="false"
             enterkeyhint="done"
-            @keydown.enter.prevent="commit(data)"
-            @keydown.esc.prevent.stop="leave(true)"
-            @blur="blurred(data)"
+            @keydown="cur.onKeydown"
+            @blur="cur.onBlur(key(data))"
           />
           <button
             v-else
             type="button"
             class="cur mono"
-            :data-cur="key(data)"
+            :data-edit="key(data)"
             :disabled="busy(`w:${key(data)}`)"
             :aria-label="`Edit value at ${data.address}: ${shown(data)}`"
             title="Click, Enter or F2 to write a new value"

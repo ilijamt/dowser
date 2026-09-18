@@ -5,7 +5,7 @@ import { api, ApiError, clearCredentials, errorText, configure, setUnauthorizedH
 const LAST_SERVER = 'dowser:last-server'
 
 /** Where an action's error is shown: next to its card's controls, or '' for the banner under the top bar. */
-export type ErrorPlace = '' | 'connect' | 'processes' | 'scan' | 'watch' | 'pointers' | 'trace' | 'unity' | 'struct'
+export type ErrorPlace = '' | 'connect' | 'processes' | 'scan' | 'watch' | 'pointers' | 'trace' | 'unity' | 'browse' | 'dict' | 'presets' | 'instances' | 'assets' | 'struct'
 
 export const useSessionStore = defineStore('session', () => {
   const saved = JSON.parse(localStorage.getItem(LAST_SERVER) ?? '{}')
@@ -41,7 +41,7 @@ export const useSessionStore = defineStore('session', () => {
 
   // Reports an API failure; 401 is already handled by the unauthorized handler.
   function report(e: unknown, at: ErrorPlace = '') {
-    if (e instanceof ApiError && e.status === 401) return
+    if (e instanceof ApiError && e.code === 'unauthorized') return
     error.value = errorText(e)
     errorAt.value = at
   }
@@ -70,7 +70,7 @@ export const useSessionStore = defineStore('session', () => {
       await loadProcesses()
     } catch (e) {
       clearCredentials()
-      const rejected = e instanceof ApiError && e.status === 401
+      const rejected = e instanceof ApiError && e.code === 'unauthorized'
       if (rejected) needsPassword.value = true
       if (quiet) return
       if (rejected) {

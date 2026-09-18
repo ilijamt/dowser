@@ -4,8 +4,8 @@ import Button from 'openvue/button'
 import Menu from 'openvue/menu'
 import type { MenuItem } from 'openvue/menuitem'
 import type { WatchItem } from '../api'
-import { can, dissect, findPointers, findWhat, viewMemory } from '../actions'
-import { isText, pointerExpr, watchSize } from '../format'
+import { addressActions, asMenu, can } from '../actions'
+import { count, pointerExpr } from '../format'
 import { useGroupedDrag } from '../composables/groups'
 import { useGuard } from '../composables/guard'
 import { ask } from '../composables/ask'
@@ -36,7 +36,7 @@ function openDialog(it: WatchItem | null) {
 
 const listLost = computed(() => {
   const n = w.items.length
-  return n ? `the address list (${n} ${n === 1 ? 'entry' : 'entries'})` : ''
+  return n ? `the address list (${count(n, 'entry', 'entries')})` : ''
 })
 
 // One menu for every entry's other actions (the row's button, or a right-click on the row).
@@ -69,7 +69,7 @@ async function setAll(name: string, entries: WatchItem[]) {
     label: 'Value',
     value: live[0]?.value ?? '',
     ok: n === 1 ? 'Write it' : `Write to all ${n}`,
-    hint: `Written to its ${n} ${n === 1 ? 'address' : 'addresses'}, each as its own type` +
+    hint: `Written to its ${count(n, 'address', 'addresses')}, each as its own type` +
       (n < entries.length ? `; ${entries.length - n} not resolved now are left out.` : '.'),
   })
   if (v?.trim()) await w.setAll(live, v.trim())
@@ -99,23 +99,11 @@ async function remove(it: WatchItem) {
 const menuItems = computed<MenuItem[]>(() => {
   const it = menuFor.value
   if (!it) return []
-  const a = it.address
-  const traceOff = !a || !watchSize(it.type) || daemon.running
   const name = it.label || pointerExpr(it.base, it.offsets)
-  const items: MenuItem[] = [{ label: 'Edit address', command: () => openDialog(it) }]
-  if (can.viewMemory)
-    items.push(
-      { label: 'View memory', disabled: !a, command: () => viewMemory(a!) },
-      // A location without offsets is followed as written (a $var moves with it).
-      { label: 'Dissect structure', disabled: !a, command: () => dissect(it.offsets.length ? a! : it.base) },
-    )
-  if (can.pointers)
-    items.push({ label: 'Find pointers', disabled: !a || isText(it.type), command: () => findPointers(a!, it.type) })
-  if (can.trace)
-    items.push(
-      { label: 'Find what writes', disabled: traceOff, command: () => void findWhat(a!, it.type, 'write') },
-      { label: 'Find what accesses', disabled: traceOff, command: () => void findWhat(a!, it.type, 'access') },
-    )
+  const items: MenuItem[] = [
+    { label: 'Edit address', command: () => openDialog(it) },
+    ...asMenu(addressActions(it.address, it.type, { dissectAt: it.offsets.length ? undefined : it.base })),
+  ]
   // Drag and drop's touch path; on a mouse they stand in for Alt+Up/Down too.
   items.push(
     { separator: true },
@@ -167,19 +155,13 @@ const {
       <Button label="Add address" size="small" severity="secondary" @click="openDialog(null)" />
       <Button label="New group" size="small" severity="secondary" text @click="newGroup" />
       <SavedLists
-        v-if="daemon.has('files')"
-        kind="watch"
-        :files="w.files"
-        :error="w.filesError"
+        v-if="can.files"
+        :lists="w.saved"
         :can-save="w.items.length > 0"
         save-label="Save this list as"
         load-label="Load"
         load-title="Replaces the address list; freezes are not restored"
         :replaces="listLost"
-        @save="w.save"
-        @load="w.loadFile"
-        @remove="w.deleteFile"
-        @uploaded="w.loadFiles"
       >
         <CtTable />
       </SavedLists>

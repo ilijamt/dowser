@@ -5,16 +5,23 @@
 //!
 //! Layouts are per metadata version and 64-bit only; each was measured on a real game.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use crate::maps::Region;
 use crate::memory::Memory;
 use crate::modules::{Format, Module};
+use crate::value::ValueType;
 
 mod dict;
 mod owners;
 mod path;
 pub use dict::{Change, Dict, Entry, Part, Shape};
 pub use owners::{Owner, StaticRange};
-pub use path::{Elements, FieldRef, Held, ListParts, Member, PathExt, Slot, parse_index};
+pub use path::{
+    Elements, FieldRef, Held, Holder, ListParts, Member, PathExt, Roots, Slot, Walk, WalkError,
+    parse_index,
+};
 
 pub const MAGIC: u32 = 0xFAB1_1BAF;
 
@@ -104,6 +111,88 @@ const THREAD_STATIC: i32 = -1;
 /// More than any real class has; a bad count must not read megabytes.
 const MAX_MEMBERS: usize = 8192;
 
+/// An object's header (class, monitor), which a boxed value type's field offsets count.
+pub const OBJECT_HEADER: u64 = 0x10;
+/// An array object's length and first element.
+pub const ARRAY_LEN: u64 = 0x18;
+pub const ARRAY_DATA: u64 = 0x20;
+/// A `System.String`'s length (i32) and its UTF-16 characters.
+const STRING_LEN: u64 = 0x10;
+const STRING_CHARS: u64 = 0x14;
+
+/// `Il2CppTypeEnum` (ECMA-335 `ELEMENT_TYPE_*`) values the readers branch on; the
+/// primitives are mapped in tables (`primitive`).
+pub mod et {
+    pub const BOOLEAN: u8 = 0x02;
+    pub const CHAR: u8 = 0x03;
+    pub const STRING: u8 = 0x0e;
+    pub const PTR: u8 = 0x0f;
+    pub const VALUETYPE: u8 = 0x11;
+    pub const CLASS: u8 = 0x12;
+    pub const VAR: u8 = 0x13;
+    pub const ARRAY: u8 = 0x14;
+    pub const GENERICINST: u8 = 0x15;
+    pub const OBJECT: u8 = 0x1c;
+    pub const SZARRAY: u8 = 0x1d;
+    pub const MVAR: u8 = 0x1e;
+}
+
+/// Little-endian reads that fail on a short read.
+pub trait MemExt {
+    fn bytes(&self, at: u64, n: usize) -> Option<Vec<u8>>;
+    fn u16_at(&self, at: u64) -> Option<u16>;
+    fn i32_at(&self, at: u64) -> Option<i32>;
+    fn u32_at(&self, at: u64) -> Option<u32>;
+    fn i64_at(&self, at: u64) -> Option<i64>;
+}
+
+impl<M: Memory + ?Sized> MemExt for M {
+    fn bytes(&self, at: u64, n: usize) -> Option<Vec<u8>> {
+        let mut b = vec![0u8; n];
+        (self.read_at(at, &mut b) == n).then_some(b)
+    }
+    fn u16_at(&self, at: u64) -> Option<u16> {
+        let mut b = [0u8; 2];
+        (self.read_at(at, &mut b) == 2).then(|| u16::from_le_bytes(b))
+    }
+    fn i32_at(&self, at: u64) -> Option<i32> {
+        self.u32_at(at).map(|v| v as i32)
+    }
+    fn u32_at(&self, at: u64) -> Option<u32> {
+        let mut b = [0u8; 4];
+        (self.read_at(at, &mut b) == 4).then(|| u32::from_le_bytes(b))
+    }
+    fn i64_at(&self, at: u64) -> Option<i64> {
+        let mut b = [0u8; 8];
+        (self.read_at(at, &mut b) == 8).then(|| i64::from_le_bytes(b))
+    }
+}
+
+/// The `System.String` at `obj`, at most `max` characters of it, and its whole length.
+pub fn string_at(mem: &dyn Memory, obj: u64, max: usize) -> Option<(String, usize)> {
+    if obj == 0 {
+        return None;
+    }
+    let len = usize::try_from(mem.i32_at(obj + STRING_LEN)?).ok()?;
+    let n = len.min(max);
+    let b = mem.bytes(obj + STRING_CHARS, 2 * n)?;
+    let units: Vec<u16> = b
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    Some((String::from_utf16_lossy(&units), len))
+}
+
+/// A field name as a path step: the compiler's `<Game>k__BackingField` reads `Game`.
+pub fn step_name(field: &str) -> &str {
+    field
+        .strip_prefix('<')
+        .and_then(|r| r.strip_suffix(">k__BackingField"))
+        .unwrap_or(field)
+}
+
 fn u16_at(b: &[u8], o: u64) -> u16 {
     u16::from_le_bytes(b[o as usize..o as usize + 2].try_into().unwrap())
 }
@@ -115,8 +204,7 @@ fn u64_at(b: &[u8], o: u64) -> u64 {
 }
 
 fn read(mem: &dyn Memory, at: u64, len: usize) -> Option<Vec<u8>> {
-    let mut b = vec![0u8; len];
-    (mem.read_at(at, &mut b) == len).then_some(b)
+    mem.bytes(at, len)
 }
 
 fn read_u64(mem: &dyn Memory, at: u64) -> Option<u64> {
@@ -147,14 +235,79 @@ pub struct Il2cpp {
     cache: std::sync::Arc<Cache>,
 }
 
-/// Lookups that hold for the process's life: classes do not change once set up.
+/// Lookups that hold for the process's life: classes and types do not change once set
+/// up, IL2CPP never frees them, and the metadata file is mapped read-only.
 #[derive(Debug, Default)]
 struct Cache {
-    fields: std::sync::Mutex<std::collections::HashMap<(u64, String), FieldRef>>,
+    /// Field lookups by class and name, misses too.
+    fields: Mutex<HashMap<(u64, String), Option<FieldRef>>>,
+    /// Classes by address, once set up.
+    classes: Mutex<HashMap<u64, Arc<ClassInfo>>>,
+    /// An `Il2CppType`'s data and its word of attrs and element type.
+    types: Mutex<HashMap<u64, (u64, u32)>>,
+    /// Type names (and dowser types) by `Il2CppType`.
+    type_names: Mutex<HashMap<u64, (String, Option<ValueType>)>>,
+    /// Enums' element type and named values by class; None for a class that is no enum.
+    enums: Mutex<HashMap<u64, Option<EnumValues>>>,
+    /// Key and value shapes by type and room.
+    shapes: Mutex<HashMap<(u64, usize), Shape>>,
+    /// The metadata's strings section, read once.
+    strings: OnceLock<Bytes>,
+    /// Field default values: the data index by field definition.
+    defaults: OnceLock<HashMap<u32, u32>>,
     /// Dictionary layouts by class (the per-object fields are read each time).
     dicts: std::sync::Mutex<std::collections::HashMap<u64, Dict>>,
     /// Path steps an engine adds (`PathExt`).
     ext: std::sync::OnceLock<std::sync::Arc<dyn PathExt>>,
+}
+
+/// An enum's element type and its named values, in declaration order.
+type EnumValues = (u8, Vec<(String, i64)>);
+
+/// Bytes kept from the game, not printed whole.
+#[derive(Default)]
+struct Bytes(Vec<u8>);
+
+impl std::fmt::Debug for Bytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes", self.0.len())
+    }
+}
+
+/// A class as named paths and the readers need it, kept once the class is set up.
+#[derive(Debug)]
+pub struct ClassInfo {
+    pub name: ClassName,
+    /// 0 for none.
+    pub parent: u64,
+    /// An object's size, header included.
+    pub instance_size: u64,
+    /// For an array class: its element class and element size.
+    pub element: (u64, u64),
+    /// Its own fields, not its parents'.
+    pub fields: Vec<FieldInfo>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldInfo {
+    pub name: String,
+    /// Its `Il2CppType`.
+    pub ty: u64,
+    pub offset: i32,
+    pub is_static: bool,
+    /// A `const`: no storage.
+    pub literal: bool,
+}
+
+impl ClassInfo {
+    pub fn is_array(&self) -> bool {
+        self.name.name.ends_with("[]")
+    }
+
+    /// A class of `System.Collections.Generic` by name (`List`1`).
+    pub fn is_generic(&self, name: &str) -> bool {
+        self.name.namespace == "System.Collections.Generic" && self.name.name == name
+    }
 }
 
 /// One class's name, from its type definition (also for a class not loaded yet).
@@ -179,7 +332,7 @@ pub struct Field {
     pub name: String,
     pub type_name: String,
     /// dowser's value type for the field, when it maps onto one (`uint64` for references).
-    pub value_type: Option<&'static str>,
+    pub value_type: Option<ValueType>,
     /// Its `Il2CppType`.
     pub ty: u64,
     pub offset: i32,
@@ -202,37 +355,36 @@ pub struct Method {
 
 #[derive(Clone, Debug)]
 pub struct Class {
-    /// In the class table; None for a class made from a generic (`List<int>`).
-    pub index: Option<usize>,
     pub address: u64,
     pub name: ClassName,
-    pub parent: Option<(usize, String)>,
+    pub parent: Option<u64>,
     pub static_fields: u64,
     pub fields: Vec<Field>,
     pub methods: Vec<Method>,
 }
 
 /// `ELEMENT_TYPE_*`: a primitive's C# name and dowser type.
-fn primitive(kind: u8) -> Option<(&'static str, Option<&'static str>)> {
+fn primitive(kind: u8) -> Option<(&'static str, Option<ValueType>)> {
+    use ValueType as V;
     Some(match kind {
         0x01 => ("void", None),
-        0x02 => ("bool", Some("uint8")),
-        0x03 => ("char", Some("uint16")),
-        0x04 => ("sbyte", Some("int8")),
-        0x05 => ("byte", Some("uint8")),
-        0x06 => ("short", Some("int16")),
-        0x07 => ("ushort", Some("uint16")),
-        0x08 => ("int", Some("int32")),
-        0x09 => ("uint", Some("uint32")),
-        0x0a => ("long", Some("int64")),
-        0x0b => ("ulong", Some("uint64")),
-        0x0c => ("float", Some("float32")),
-        0x0d => ("double", Some("float64")),
-        0x0e => ("string", Some("uint64")),
+        0x02 => ("bool", Some(V::Uint8)),
+        0x03 => ("char", Some(V::Uint16)),
+        0x04 => ("sbyte", Some(V::Int8)),
+        0x05 => ("byte", Some(V::Uint8)),
+        0x06 => ("short", Some(V::Int16)),
+        0x07 => ("ushort", Some(V::Uint16)),
+        0x08 => ("int", Some(V::Int32)),
+        0x09 => ("uint", Some(V::Uint32)),
+        0x0a => ("long", Some(V::Int64)),
+        0x0b => ("ulong", Some(V::Uint64)),
+        0x0c => ("float", Some(V::Float32)),
+        0x0d => ("double", Some(V::Float64)),
+        0x0e => ("string", Some(V::Uint64)),
         0x16 => ("TypedReference", None),
-        0x18 => ("IntPtr", Some("uint64")),
-        0x19 => ("UIntPtr", Some("uint64")),
-        0x1c => ("object", Some("uint64")),
+        0x18 => ("IntPtr", Some(V::Uint64)),
+        0x19 => ("UIntPtr", Some(V::Uint64)),
+        0x1c => ("object", Some(V::Uint64)),
         _ => return None,
     })
 }
@@ -304,7 +456,7 @@ impl Il2cpp {
                 u32_at(&b, 8) as u64,
             ))
         };
-        let (strings, _, _) =
+        let (strings, strings_size, _) =
             section(layout.strings_section).ok_or("the metadata header could not be read")?;
         let (typedefs, size, count) =
             section(layout.typedefs_section).ok_or("the metadata header could not be read")?;
@@ -323,6 +475,10 @@ impl Il2cpp {
             format: image.format,
             cache: Default::default(),
         };
+        // Every name in the metadata is read from this copy (megabytes at most).
+        if let Some(b) = read(mem, me.strings, strings_size as usize) {
+            let _ = me.cache.strings.set(Bytes(b));
+        }
         let writable: Vec<(u64, u64)> = image
             .writable
             .iter()
@@ -342,7 +498,7 @@ impl Il2cpp {
     /// Whether `k` points at an `Il2CppClass`: its names point into the metadata and its
     /// `klass` field points back at it.
     fn is_class(&self, mem: &dyn Memory, k: u64) -> bool {
-        self.is_class_in(mem, k, 1)
+        self.cache.classes.lock().unwrap().contains_key(&k) || self.is_class_in(mem, k, 1)
     }
 
     /// An array class's name (`Foo[]`) is made at run time, outside the metadata; its
@@ -425,10 +581,21 @@ impl Il2cpp {
             })
     }
 
+    /// A C string of at most 256 bytes: from the metadata's strings when it lies there.
     fn cstr(&self, mem: &dyn Memory, at: u64) -> String {
-        let mut b = [0u8; 256];
-        let n = mem.read_at(at, &mut b);
-        let s = &b[..n];
+        const MAX: usize = 256;
+        let kept = self.cache.strings.get().and_then(|b| {
+            let off = usize::try_from(at.checked_sub(self.strings)?).ok()?;
+            b.0.get(off..)
+        });
+        let mut b = [0u8; MAX];
+        let s = match kept {
+            Some(s) => &s[..s.len().min(MAX)],
+            None => {
+                let n = mem.read_at(at, &mut b);
+                &b[..n]
+            }
+        };
         let s = &s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())];
         String::from_utf8_lossy(s).into_owned()
     }
@@ -451,10 +618,86 @@ impl Il2cpp {
             return None;
         }
         let d = read(mem, self.typedefs + index as u64 * self.typedef_len, 8)?;
-        Some(ClassName {
-            name: self.cstr(mem, self.strings + u32_at(&d, 0) as u64),
-            namespace: self.cstr(mem, self.strings + u32_at(&d, 4) as u64),
-        })
+        Some(self.def_name(mem, &d))
+    }
+
+    fn def_name(&self, mem: &dyn Memory, d: &[u8]) -> ClassName {
+        ClassName {
+            name: self.cstr(mem, self.strings + u32_at(d, 0) as u64),
+            namespace: self.cstr(mem, self.strings + u32_at(d, 4) as u64),
+        }
+    }
+
+    /// Every type definition's name, in table order, from one read of the definitions.
+    pub fn names(&self, mem: &dyn Memory) -> Vec<ClassName> {
+        let all = read(mem, self.typedefs, self.count * self.typedef_len as usize);
+        (0..self.count)
+            .map(|i| {
+                let at = i * self.typedef_len as usize;
+                all.as_ref()
+                    .map(|b| self.def_name(mem, &b[at..at + 8]))
+                    .or_else(|| self.name(mem, i))
+                    .unwrap_or(ClassName {
+                        namespace: String::new(),
+                        name: "?".into(),
+                    })
+            })
+            .collect()
+    }
+
+    /// Class `k`, read once it is set up: its fields are kept only once the game has set
+    /// them up (a class is in the table before its first use fills them in).
+    pub fn info(&self, mem: &dyn Memory, k: u64) -> Option<Arc<ClassInfo>> {
+        if let Some(c) = self.cache.classes.lock().unwrap().get(&k) {
+            return Some(c.clone());
+        }
+        if !self.is_class_in(mem, k, 1) {
+            return None;
+        }
+        let l = self.layout;
+        let b = read(mem, k, l.class_len)?;
+        let fp = u64_at(&b, l.fields);
+        let fc = (u16_at(&b, l.field_count) as usize).min(MAX_MEMBERS);
+        let mut fields = Vec::new();
+        let mut complete = fc == 0;
+        if fp != 0
+            && fc > 0
+            && let Some(fb) = read(mem, fp, fc * FIELD_LEN)
+        {
+            complete = true;
+            for f in fb.as_chunks::<FIELD_LEN>().0 {
+                // Each field names its class; past the end something else starts.
+                if u64_at(f, 16) != k {
+                    break;
+                }
+                let ty = u64_at(f, 8);
+                let attrs = self.type_word(mem, ty).map_or(0, |(_, w)| w as u16);
+                fields.push(FieldInfo {
+                    name: self.cstr(mem, u64_at(f, 0)),
+                    ty,
+                    offset: u32_at(f, 24) as i32,
+                    is_static: attrs & FIELD_ATTRIBUTE_STATIC != 0,
+                    literal: attrs & FIELD_ATTRIBUTE_LITERAL != 0,
+                });
+            }
+        }
+        let c = Arc::new(ClassInfo {
+            name: ClassName {
+                name: self.cstr(mem, u64_at(&b, l.name)),
+                namespace: self.cstr(mem, u64_at(&b, l.namespace)),
+            },
+            parent: u64_at(&b, l.parent),
+            instance_size: u32_at(&b, l.instance_size) as u64,
+            element: (
+                u64_at(&b, l.element_class),
+                u32_at(&b, l.element_size) as u64,
+            ),
+            fields,
+        });
+        if complete {
+            self.cache.classes.lock().unwrap().insert(k, c.clone());
+        }
+        Some(c)
     }
 
     /// The index of the type definition at `def` (a pointer into the metadata).
@@ -464,29 +707,31 @@ impl Il2cpp {
             .then(|| (off / self.typedef_len) as usize)
     }
 
-    fn index_of(&self, mem: &dyn Memory, k: u64) -> Option<usize> {
-        self.entries(mem).iter().position(|&e| e == k)
-    }
-
     /// A type's C# name, and dowser's value type for a field of that type.
-    pub fn type_of(&self, mem: &dyn Memory, ty: u64) -> (String, Option<&'static str>) {
-        self.type_name(mem, ty, 0)
+    pub fn type_of(&self, mem: &dyn Memory, ty: u64) -> (String, Option<ValueType>) {
+        if let Some(t) = self.cache.type_names.lock().unwrap().get(&ty) {
+            return t.clone();
+        }
+        let t = self.type_name(mem, ty, 0);
+        if self.type_word(mem, ty).is_some() {
+            self.cache.type_names.lock().unwrap().insert(ty, t.clone());
+        }
+        t
     }
 
     /// The same, `depth` levels into a generic's arguments.
-    fn type_name(&self, mem: &dyn Memory, ty: u64, depth: u32) -> (String, Option<&'static str>) {
+    fn type_name(&self, mem: &dyn Memory, ty: u64, depth: u32) -> (String, Option<ValueType>) {
         let unknown = ("?".to_string(), None);
         if depth > 6 {
             return unknown;
         }
-        let Some(b) = read(mem, ty, 12) else {
+        let Some((kind, data)) = self.type_kind(mem, ty) else {
             return unknown;
         };
-        let data = u64_at(&b, 0);
-        let kind = (u32_at(&b, 8) >> 16) as u8;
         if let Some((n, t)) = primitive(kind) {
             return (n.into(), t);
         }
+        use et::*;
         let named = |def: u64| {
             self.def_index(def)
                 .and_then(|i| self.name(mem, i))
@@ -494,32 +739,32 @@ impl Il2cpp {
         };
         match kind {
             // ptr
-            0x0f => (
+            PTR => (
                 format!("{}*", self.type_name(mem, data, depth + 1).0),
-                Some("uint64"),
+                Some(ValueType::Uint64),
             ),
             // valuetype: an enum reads as its underlying integer, but which one is not
             // known here, so no dowser type
-            0x11 => (named(data), None),
+            VALUETYPE => (named(data), None),
             // class
-            0x12 => (named(data), Some("uint64")),
+            CLASS => (named(data), Some(ValueType::Uint64)),
             // var, mvar: a generic parameter
-            0x13 | 0x1e => ("T".into(), None),
+            VAR | MVAR => ("T".into(), None),
             // array, szarray
-            0x14 => (
+            ARRAY => (
                 format!(
                     "{}[,]",
                     self.type_name(mem, read_u64(mem, data).unwrap_or(0), depth + 1)
                         .0
                 ),
-                Some("uint64"),
+                Some(ValueType::Uint64),
             ),
-            0x1d => (
+            SZARRAY => (
                 format!("{}[]", self.type_name(mem, data, depth + 1).0),
-                Some("uint64"),
+                Some(ValueType::Uint64),
             ),
             // genericinst: Il2CppGenericClass {type, class_inst, ..}
-            0x15 => {
+            GENERICINST => {
                 let Some(g) = read(mem, data, 16) else {
                     return unknown;
                 };
@@ -547,62 +792,37 @@ impl Il2cpp {
 
     /// Class `index`, or None while it is not loaded.
     pub fn class(&self, mem: &dyn Memory, index: usize) -> Option<Class> {
-        let k = *self.entries(mem).get(index)?;
-        let mut c = self.class_at(mem, k)?;
-        c.index = Some(index);
-        Some(c)
+        self.class_at(mem, self.class_ptr(mem, index)?)
     }
 
-    /// The class at `k`, also one made from a generic.
+    /// The class at `k`, also one made from a generic, with its methods and what its
+    /// fields hold, for the class view.
     pub fn class_at(&self, mem: &dyn Memory, k: u64) -> Option<Class> {
         let l = self.layout;
-        if !self.is_class(mem, k) {
-            return None;
-        }
+        let info = self.info(mem, k)?;
         let b = read(mem, k, l.class_len)?;
-        let name = ClassName {
-            name: self.cstr(mem, u64_at(&b, l.name)),
-            namespace: self.cstr(mem, u64_at(&b, l.namespace)),
-        };
-        let parent = u64_at(&b, l.parent);
-        let parent = (parent != 0)
-            .then(|| {
-                let n = read_u64(mem, parent + l.name).map(|p| self.cstr(mem, p))?;
-                Some((self.index_of(mem, parent)?, n))
-            })
-            .flatten();
         let statics = u64_at(&b, l.static_fields);
-
-        let mut fields = Vec::new();
-        let fp = u64_at(&b, l.fields);
-        let fc = (u16_at(&b, l.field_count) as usize).min(MAX_MEMBERS);
-        if fp != 0
-            && let Some(fb) = read(mem, fp, fc * FIELD_LEN)
-        {
-            for f in fb.as_chunks::<FIELD_LEN>().0 {
-                // Each field names its class; past the end something else starts.
-                if u64_at(f, 16) != k {
-                    break;
-                }
-                let ty = u64_at(f, 8);
-                let attrs = read(mem, ty + 8, 4).map_or(0, |a| u32_at(&a, 0) as u16);
-                let (type_name, value_type) = self.type_name(mem, ty, 0);
-                let offset = u32_at(f, 24) as i32;
-                let is_static = attrs & FIELD_ATTRIBUTE_STATIC != 0;
-                let literal = attrs & FIELD_ATTRIBUTE_LITERAL != 0;
-                fields.push(Field {
-                    name: self.cstr(mem, u64_at(f, 0)),
+        let fields = info
+            .fields
+            .iter()
+            .map(|f| {
+                let (type_name, value_type) = self.type_of(mem, f.ty);
+                Field {
+                    name: f.name.clone(),
                     type_name,
                     value_type,
-                    ty,
-                    offset,
-                    is_static,
-                    literal,
-                    address: (is_static && !literal && statics != 0 && offset != THREAD_STATIC)
-                        .then(|| statics.wrapping_add(offset as u64)),
-                });
-            }
-        }
+                    ty: f.ty,
+                    offset: f.offset,
+                    is_static: f.is_static,
+                    literal: f.literal,
+                    address: (f.is_static
+                        && !f.literal
+                        && statics != 0
+                        && f.offset != THREAD_STATIC)
+                        .then(|| statics.wrapping_add(f.offset as u64)),
+                }
+            })
+            .collect();
 
         let mut methods = Vec::new();
         let mp = u64_at(&b, l.methods);
@@ -628,20 +848,31 @@ impl Il2cpp {
             }
         }
         Some(Class {
-            index: None,
             address: k,
-            name,
-            parent,
+            name: info.name.clone(),
+            parent: (info.parent != 0).then_some(info.parent),
             static_fields: statics,
             fields,
             methods,
         })
     }
 
+    /// An `Il2CppType`'s data, and the word holding its attrs (low 16 bits) and element
+    /// type (the next 8).
+    fn type_word(&self, mem: &dyn Memory, ty: u64) -> Option<(u64, u32)> {
+        if let Some(&t) = self.cache.types.lock().unwrap().get(&ty) {
+            return Some(t);
+        }
+        let b = read(mem, ty, 12)?;
+        let t = (u64_at(&b, 0), u32_at(&b, 8));
+        self.cache.types.lock().unwrap().insert(ty, t);
+        Some(t)
+    }
+
     /// An `Il2CppType`'s element type and data.
     fn type_kind(&self, mem: &dyn Memory, ty: u64) -> Option<(u8, u64)> {
-        let b = read(mem, ty, 12)?;
-        Some(((u32_at(&b, 8) >> 16) as u8, u64_at(&b, 0)))
+        self.type_word(mem, ty)
+            .map(|(data, w)| ((w >> 16) as u8, data))
     }
 
     /// A metadata header section: its address and size.
@@ -650,32 +881,51 @@ impl Il2cpp {
         Some((self.meta.0 + u32_at(&b, 0) as u64, u32_at(&b, 4) as u64))
     }
 
-    /// An enum's underlying element type and its named values, in declaration order; None
-    /// when `c` is not an enum.
-    fn enum_values(&self, mem: &dyn Memory, c: &Class) -> Option<(u8, Vec<(String, i64)>)> {
-        let parent = read_u64(mem, c.address + self.layout.parent)?;
-        let pn = read_u64(mem, parent + self.layout.name).map(|p| self.cstr(mem, p))?;
-        if pn != "Enum" {
+    /// Field default values: the data index by field definition, read once.
+    fn defaults(&self, mem: &dyn Memory) -> Option<&HashMap<u32, u32>> {
+        if let Some(d) = self.cache.defaults.get() {
+            return Some(d);
+        }
+        let (defaults, size) = self.section(mem, self.layout.defaults_section)?;
+        let table = read(mem, defaults, size as usize)?;
+        let lookup = table
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|e| (u32_at(e, 0), u32_at(e, 8)))
+            .collect();
+        Some(self.cache.defaults.get_or_init(|| lookup))
+    }
+
+    /// The enum `k` (type definition `index`): its element type and named values, in
+    /// declaration order; None when it is not an enum. Kept per class.
+    fn enum_values(&self, mem: &dyn Memory, k: u64, index: usize) -> Option<EnumValues> {
+        if let Some(e) = self.cache.enums.lock().unwrap().get(&k) {
+            return e.clone();
+        }
+        let c = self.info(mem, k)?;
+        let e = self.read_enum(mem, &c, index);
+        // A class whose fields are not set up yet may still turn out to be an enum.
+        if e.is_some() || self.cache.classes.lock().unwrap().contains_key(&k) {
+            self.cache.enums.lock().unwrap().insert(k, e.clone());
+        }
+        e
+    }
+
+    fn read_enum(&self, mem: &dyn Memory, c: &ClassInfo, index: usize) -> Option<EnumValues> {
+        if self.info(mem, c.parent)?.name.name != "Enum" {
             return None;
         }
         let first = c.fields.iter().find(|f| !f.is_static)?;
         let (kind, _) = self.type_kind(mem, first.ty)?;
-        let index = c.index?;
         let d = read(
             mem,
             self.typedefs + index as u64 * self.typedef_len + self.layout.typedef_field_start,
             4,
         )?;
         let start = u32_at(&d, 0) as u64;
-        let (defaults, size) = self.section(mem, self.layout.defaults_section)?;
         let (data, _) = self.section(mem, self.layout.default_data_section)?;
-        let table = read(mem, defaults, size as usize)?;
-        let lookup: std::collections::HashMap<u32, u32> = table
-            .as_chunks::<12>()
-            .0
-            .iter()
-            .map(|e| (u32_at(e, 0), u32_at(e, 8)))
-            .collect();
+        let lookup = self.defaults(mem)?;
         let values = c
             .fields
             .iter()
@@ -1066,6 +1316,11 @@ pub mod fake_dict {
         // IL2CPP makes an array class's name at run time, on the heap.
         h[0x3f00..0x3f09].copy_from_slice(b"Holder[]\0");
         put(&mut h, rel(holders) + V39.name, HEAP + 0x3f00);
+        h[0x3f20..0x3f28].copy_from_slice(b"Entry[]\0");
+        put(&mut h, rel(arr) + V39.name, HEAP + 0x3f20);
+        put(&mut h, rel(arr) + V39.this, arr);
+        h[0x3f30..0x3f36].copy_from_slice(b"Vec[]\0");
+        put(&mut h, rel(vecs) + V39.name, HEAP + 0x3f30);
         put32(&mut h, rel(holders) + V39.element_size, 8);
         put(&mut h, rel(vecs) + V39.element_class, vec);
         put32(&mut h, rel(vecs) + V39.element_size, 8);
@@ -1333,6 +1588,43 @@ pub mod fake_dict {
     }
 
     #[test]
+    fn walks_say_where_they_stop_and_what_holds_the_slot() {
+        use crate::location::{Base, Location};
+        struct R;
+        impl Roots for R {
+            fn class_index(&self, name: &str) -> Option<usize> {
+                (name == "Holder").then_some(4)
+            }
+            fn asset(&self, key: &str) -> Result<Slot, String> {
+                Err(format!("no asset {key}"))
+            }
+        }
+        let (mem, ga) = game();
+        let il = Il2cpp::detect(&mem, &mem.regions().unwrap(), &ga).unwrap();
+        let walk = |p: &str| {
+            let Base::Named(p) = Location::parse(p, &[]).unwrap().base else {
+                panic!("{p} is not a named path")
+            };
+            il.resolve_path(&mem, &p, &R)
+        };
+        let w = walk("Holder::Instance.Pos.y").unwrap();
+        assert_eq!(w.slot.addr, HOLDER + 0x24);
+        assert_eq!(w.holder, Some(HOLDER), "a struct field stays in its object");
+        assert_eq!(walk("Holder::Instance").unwrap().holder, None, "a static");
+        let w = walk("Holder::Instance.bag[C]").unwrap();
+        assert_eq!(w.holder, Some(HEAP + 0x1100), "in the entries array");
+        assert_eq!(
+            walk("Holder::Instance.bag[B].x").unwrap_err(),
+            WalkError::Step(1)
+        );
+        assert!(matches!(walk("Nope::Instance"), Err(WalkError::Root(_))));
+        assert_eq!(
+            walk("@hero.x").unwrap_err(),
+            WalkError::Root("no asset hero".into())
+        );
+    }
+
+    #[test]
     fn walks_named_paths_in_a_native_build() {
         use crate::location::{Base, Location};
         let (mem, ga) = game_on(true);
@@ -1457,6 +1749,24 @@ mod tests {
     }
 
     #[test]
+    fn keeps_classes_only_once_set_up() {
+        let (mem, regions, ga) = game();
+        let il = Il2cpp::detect(&mem, &regions, &ga).unwrap();
+        let k = il.class_ptr(&mem, 0).unwrap();
+        let fields = read_u64(&mem, k + V39.fields).unwrap();
+        // The class is in the table, its fields not set up yet.
+        mem.write_at(k + V39.fields, &0u64.to_le_bytes()).unwrap();
+        assert!(il.field_of(&mem, k, "hp").is_none());
+        mem.write_at(k + V39.fields, &fields.to_le_bytes()).unwrap();
+        assert_eq!(il.field_of(&mem, k, "hp").map(|f| f.offset), Some(0x50));
+        // Set up: kept, misses too.
+        assert!(il.field_of(&mem, k, "nope").is_none());
+        mem.write_at(k + V39.fields, &0u64.to_le_bytes()).unwrap();
+        assert_eq!(il.field_of(&mem, k, "hp").map(|f| f.offset), Some(0x50));
+        assert_eq!(il.info(&mem, k).unwrap().name.full(), "Game.Player");
+    }
+
+    #[test]
     fn needs_a_writable_segment() {
         let (mem, regions, ga) = game_on(true);
         // The data segment loses PF_W: there is no writable data to search.
@@ -1497,7 +1807,8 @@ mod tests {
         assert!(il.class(&mem, 1).is_none(), "not loaded");
         let c = il.class(&mem, 0).unwrap();
         assert_eq!(c.name.full(), "Game.Player");
-        assert_eq!(c.parent, Some((2, "Int32".into())));
+        let parent = il.info(&mem, c.parent.unwrap()).unwrap();
+        assert_eq!(parent.name.full(), "Int32");
         assert_eq!(c.fields.len(), 2);
         let hp = &c.fields[0];
         assert_eq!(
@@ -1508,7 +1819,7 @@ mod tests {
                 hp.offset,
                 hp.is_static
             ),
-            ("hp", "int", Some("int32"), 0x50, false)
+            ("hp", "int", Some(ValueType::Int32), 0x50, false)
         );
         let inst = &c.fields[1];
         assert_eq!(
@@ -1676,6 +1987,7 @@ pub mod fake_loc {
         let arr_name = h.cstr("Object[]");
         h.put(array_k + V39.name, arr_name);
         h.put(array_k + V39.this, array_k);
+        h.put(array_k + V39.element_class, entry_k);
         h.put32(array_k + V39.element_size, 8);
 
         let pair = |h: &mut Heap, k: u64, id: i64, text: &str| {

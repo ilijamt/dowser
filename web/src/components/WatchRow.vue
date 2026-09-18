@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, ref } from 'vue'
 import Button from 'openvue/button'
 import InputText from 'openvue/inputtext'
 import ToggleSwitch from 'openvue/toggleswitch'
@@ -7,6 +7,8 @@ import type { WatchItem } from '../api'
 import { TYPE_LABELS, isInt, pointerExpr, shortExpr, showValue, wireValue } from '../format'
 import { useScanStore } from '../stores/scan'
 import { useWatchStore } from '../stores/watch'
+import { vFocusSelect } from '../composables/focus'
+import { useInlineEdit } from '../composables/inlineEdit'
 
 // One address list entry. Drag and keyboard reordering are bound by the list on this row;
 // its other actions live in the list's one menu, opened from the row's button or by right-click.
@@ -18,9 +20,6 @@ const emit = defineEmits<{ edit: [item: WatchItem]; menu: [e: Event, item: Watch
 const w = useWatchStore()
 const scan = useScanStore()
 const row = ref<HTMLElement | null>(null)
-// Text being edited (null: not editing); keeps the 500 ms refresh from overwriting it.
-const value = ref<string | null>(null)
-const label = ref<string | null>(null)
 const more = ref<{ $el: HTMLElement } | null>(null)
 
 /** What screen readers call the entry: its description, else its address expression. */
@@ -37,51 +36,24 @@ const why = computed(() =>
 // "Fixed (8 Bytes)" keeps its size in the select and the tooltip; the column stays narrow.
 const typeLabel = computed(() => TYPE_LABELS[props.item.type].replace(' (8 Bytes)', ''))
 
-async function open(which: 'label' | 'value') {
-  if (which === 'label') label.value = props.item.label
-  else value.value = shown.value
-  await nextTick()
-  const input = row.value?.querySelector<HTMLInputElement>(`input.${which}`)
-  input?.focus()
-  input?.select()
-}
-
-async function back(which: 'label' | 'value') {
-  await nextTick()
-  row.value?.querySelector<HTMLElement>(`button.${which}`)?.focus()
-}
-
-// Writes reach the live game, so only Enter commits (as in Cheat Engine); Esc or leaving the
-// field drops the edit, and a stray keystroke followed by Tab writes nothing.
-function cancelValue(e: KeyboardEvent) {
-  e.stopPropagation()
-  value.value = null
-  void back('value')
-}
-
-async function commitValue() {
-  const v = value.value
-  value.value = null
-  void back('value')
-  const it = props.item
-  if (v === null || v === '') return
-  await w.patch(it.id, { value: wireValue(v, it.type, scan.hex && isInt(it.type)) })
-}
-
+// The field being edited keeps the 500 ms refresh from overwriting what is typed. Writes reach
+// the live game, so only Enter commits the value (as in Cheat Engine); Esc or leaving the field
+// drops it, and a stray keystroke followed by Tab writes nothing.
+const value = useInlineEdit<'value'>({
+  root: () => row.value,
+  async commit(_, v) {
+    const it = props.item
+    if (v !== '') await w.patch(it.id, { value: wireValue(v, it.type, scan.hex && isInt(it.type)) })
+  },
+})
 // A description is dowser's own: Enter or leaving the field keeps it, Esc drops it.
-async function commitLabel(refocus: boolean) {
-  const l = label.value
-  if (l === null) return
-  label.value = null
-  if (refocus) void back('label')
-  if (l !== props.item.label) await w.patch(props.item.id, { label: l })
-}
-
-function cancelLabel(e: KeyboardEvent) {
-  e.stopPropagation()
-  label.value = null
-  void back('label')
-}
+const label = useInlineEdit<'label'>({
+  root: () => row.value,
+  blur: 'commit',
+  async commit(_, l) {
+    if (l !== props.item.label) await w.patch(props.item.id, { label: l })
+  },
+})
 
 function openMenu(e: Event) {
   if (more.value) emit('menu', e, props.item, more.value.$el)
@@ -105,27 +77,28 @@ function onContext(e: MouseEvent) {
   >
     <td class="c-label">
       <InputText
-        v-if="label !== null"
-        v-model="label"
+        v-if="label.editing.value !== null"
+        v-model="label.draft.value"
+        v-focus-select
         class="fit label"
         size="small"
         maxlength="64"
         :aria-label="`Description of ${pointerExpr(item.base, item.offsets)}`"
         enterkeyhint="done"
-        @keydown.enter.exact.prevent="commitLabel(true)"
-        @keydown.esc="cancelLabel"
-        @blur="commitLabel(false)"
+        @keydown="label.onKeydown"
+        @blur="label.onBlur('label')"
       />
       <button
         v-else
         type="button"
         class="text label"
+        data-edit="label"
         data-drag
         :class="{ muted: !item.label }"
         :aria-label="item.label ? `Edit description: ${item.label}` : `Add a description to ${name}`"
         title="Click, Enter or F2 to edit the description"
-        @click="open('label')"
-        @keydown.f2.prevent="open('label')"
+        @click="label.start('label', item.label)"
+        @keydown.f2.prevent="label.start('label', item.label)"
       >
         {{ item.label || 'No description' }}
       </button>
@@ -147,8 +120,9 @@ function onContext(e: MouseEvent) {
     <td class="c-type" :title="TYPE_LABELS[item.type]">{{ typeLabel }}</td>
     <td class="c-value">
       <InputText
-        v-if="value !== null"
-        v-model="value"
+        v-if="value.editing.value !== null"
+        v-model="value.draft.value"
+        v-focus-select
         class="mono fit value"
         size="small"
         :aria-label="`Value of ${name}`"
@@ -156,9 +130,8 @@ function onContext(e: MouseEvent) {
         autocomplete="off"
         spellcheck="false"
         enterkeyhint="done"
-        @keydown.enter.exact.prevent="commitValue"
-        @keydown.esc="cancelValue"
-        @blur="value = null"
+        @keydown="value.onKeydown"
+        @blur="value.onBlur('value')"
       />
       <span v-else-if="item.value === null" class="mono gone" :title="why"
         >?<span class="visually-hidden">, {{ unresolved ? 'not resolved' : 'unreadable' }}</span></span
@@ -167,11 +140,12 @@ function onContext(e: MouseEvent) {
         v-else
         type="button"
         class="text value mono"
+        data-edit="value"
         data-drag
         :aria-label="`Value of ${name}: ${shown}`"
         title="Click, Enter or F2 to write a new value"
-        @click="open('value')"
-        @keydown.f2.prevent="open('value')"
+        @click="value.start('value', shown)"
+        @keydown.f2.prevent="value.start('value', shown)"
       >
         {{ shown }}
       </button>

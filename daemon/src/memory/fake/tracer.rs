@@ -4,8 +4,7 @@ use std::io;
 use std::sync::RwLock;
 
 use super::FakeMemory;
-use crate::memory::Memory;
-use crate::trace::{RawHit, Request, Tracee};
+use crate::trace::{Patch, RawHit, Request, Tracee, apply};
 
 #[derive(Default)]
 pub(super) struct Scripted {
@@ -53,10 +52,7 @@ impl Tracee for FakeMemory {
         Ok(spare.remove(0))
     }
 
-    fn patch_code(&self, writes: &[(u64, &[u8])], _avoid: &[(u64, u64)]) -> io::Result<()> {
-        for &(at, bytes) in writes {
-            self.write_at(at, bytes)?;
-        }
-        Ok(())
+    fn patch_code(&self, patches: &[Patch<'_>], _avoid: &[(u64, u64)]) -> io::Result<()> {
+        apply(self, patches)
     }
 }

@@ -18,6 +18,7 @@ const HEADER: &str = "# dowser pointer list";
 fn parse_list(r: impl BufRead, name: &str) -> Result<PointerScan> {
     let mut ps = PointerScan::new(None);
     let mut paths = Vec::new();
+    let mut modules: BTreeSet<Arc<str>> = BTreeSet::new();
     for (n, line) in r.lines().enumerate() {
         let line = line.map_err(|e| Error::BadRequest(format!("reading {name:?}: {e}")))?;
         let line = line.trim();
@@ -31,8 +32,24 @@ fn parse_list(r: impl BufRead, name: &str) -> Result<PointerScan> {
         let mut parts = line.split_ascii_whitespace();
         let base = parts.next().unwrap_or_default();
         let offsets: Vec<String> = parts.map(Into::into).collect();
-        let loc = Location::parse(base, &offsets)
+        let mut loc = Location::parse(base, &offsets)
             .map_err(|e| Error::BadRequest(format!("{name:?} line {}: {e}", n + 1)))?;
+        match &mut loc.base {
+            // One copy of each module name, as a pointer scan keeps them.
+            Base::Module { name, .. } => match modules.get(&**name) {
+                Some(m) => *name = Arc::clone(m),
+                None => {
+                    modules.insert(name.clone());
+                }
+            },
+            Base::Abs(_) => {}
+            _ => {
+                return Err(Error::BadRequest(format!(
+                    "{name:?} line {}: a pointer path starts at an address or module+offset",
+                    n + 1
+                )));
+            }
+        }
         if paths.len() >= pointers::MAX_RESULTS {
             return Err(Error::BadRequest(format!(
                 "{name:?} holds more than {} paths",
@@ -80,7 +97,7 @@ impl Engine {
             }
             Ok(())
         })
-        .map_err(|e| Error::BadRequest(format!("saving {name:?}: {e}")))?;
+        .map_err(|e| Error::Failed(format!("saving {name:?}: {e}")))?;
         // Named after the file only if the tab still holds the paths written.
         if let Ok(pt) = self.lock().pointers.tabs.get_mut(tab)
             && let Some(p) = pt.scan.as_mut()
@@ -121,7 +138,7 @@ impl Engine {
         let key = |l: &Location| {
             let mut l = l.clone();
             if let Base::Module { name, .. } = &mut l.base {
-                name.make_ascii_lowercase();
+                *name = name.to_ascii_lowercase().into();
             }
             l
         };

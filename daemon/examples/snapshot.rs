@@ -12,7 +12,6 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use dowserd::features::Features;
 use dowserd::maps::{Region, parse_maps};
 use dowserd::memory::Memory;
 use dowserd::process::{Host, ProcInfo};
@@ -155,10 +154,12 @@ async fn main() -> io::Result<()> {
         .to_string();
     let mem = Arc::new(Snapshot::open(&dir)?);
     let n = mem.files.iter().filter(|f| f.is_some()).count();
-    let engine = dowserd::engine::Engine::new(Arc::new(SnapshotHost { name, mem }), 8, 0);
-    let features = Features::new(&[], false);
+    let engine = dowserd::engine::Engine::new(
+        Arc::new(SnapshotHost { name, mem }),
+        dowserd::engine::Config::with_workers(8),
+    );
     let web = web.join("index.html").is_file().then_some(web);
-    let router = dowserd::api::router(engine, None, web.as_deref(), features);
+    let router = dowserd::api::router(engine, None, web.as_deref());
     eprintln!(
         "snapshot {} ({n} regions) on http://{listen}",
         dir.display()

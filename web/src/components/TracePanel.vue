@@ -6,12 +6,13 @@ import InputNumber from 'openvue/inputnumber'
 import Message from 'openvue/message'
 import SelectButton from 'openvue/selectbutton'
 import type { CatchWhen, Reg, TraceItem, TraceKind } from '../api'
-import { can, closeTool, findPointers, viewCode, viewMemory } from '../actions'
-import { isUserPointer, sentence } from '../format'
+import { addressActions, can, closeTool, viewCode } from '../actions'
+import { count, isUserPointer, sentence } from '../format'
 import { ask } from '../composables/ask'
 import { usePending } from '../composables/pending'
 import ErrorNote from './ErrorNote.vue'
 import HelpNote from './HelpNote.vue'
+import AddressButtons from './AddressButtons.vue'
 import { useTraceStore } from '../stores/trace'
 import { useWatchStore } from '../stores/watch'
 
@@ -75,7 +76,8 @@ const items = computed(() => {
 
 const looksLikePointer = (r: Reg) => isUserPointer(BigInt(r.value))
 
-const where = (it: TraceItem) => it.static ?? it.address
+/** Where the instruction is in the game: code a catcher's hook moved runs in its stub. */
+const where = (it: TraceItem) => (it.moved ? (it.moved.static ?? it.moved.address) : (it.static ?? it.address))
 </script>
 
 <template>
@@ -84,10 +86,14 @@ const where = (it: TraceItem) => it.static ?? it.address
       <h2>{{ tr.view?.kind === 'access' ? 'Find what accesses' : 'Find what writes' }}</h2>
       <span v-if="tr.view" class="mono muted">{{ tr.view.address }} ({{ tr.view.size }} bytes)</span>
       <span class="push"></span>
-      <template v-if="tr.running">
-        <span role="status">{{ tr.left }} s left, {{ tr.view?.hits.toLocaleString() ?? 0 }} hits</span>
-        <Button label="Stop" size="small" severity="danger" outlined @click="tr.stop()" />
-      </template>
+      <JobBar
+        v-if="tr.running"
+        kind="trace"
+        label="Find what writes progress"
+        :text="`${tr.left} s left, ${tr.view?.hits.toLocaleString() ?? 0} hits`"
+        stop="trace"
+        :bar="false"
+      />
       <Button v-else-if="tr.view" label="Clear" size="small" text severity="secondary" @click="tr.clear()" />
       <Button
         label="Close"
@@ -132,8 +138,7 @@ const where = (it: TraceItem) => it.static ?? it.address
     <template v-else>
       <Message v-if="tr.view.error" severity="error" size="small">{{ sentence(tr.view.error) }}</Message>
       <p v-else-if="!tr.running" role="status" class="muted">
-        {{ tr.view.hits.toLocaleString() }} {{ tr.view.hits === 1 ? 'hit' : 'hits' }} from {{ tr.view.items.length }}
-        {{ tr.view.items.length === 1 ? 'instruction' : 'instructions' }}.
+        {{ count(tr.view.hits, 'hit') }} from {{ count(tr.view.items.length, 'instruction') }}.
         <template v-if="tr.view.limited">Stopped at the hit limit.</template>
         <template v-if="!tr.view.hits">Nothing touched it; change the value in the game while it watches.</template>
       </p>
@@ -159,6 +164,7 @@ const where = (it: TraceItem) => it.static ?? it.address
                 <td>
                   <div class="mono">{{ it.instruction ?? '(could not decode)' }}</div>
                   <small class="mono muted">{{ where(it) }}<template v-if="it.bytes"> · {{ it.bytes }}</template></small>
+                  <div v-if="it.moved"><small class="muted">Ran in ${{ it.moved.var }}'s hook, at <span class="mono">{{ it.address }}</span></small></div>
                 </td>
                 <td>{{ it.access ?? '–' }}</td>
                 <td class="mono">{{ it.effective ?? '–' }}</td>
@@ -198,11 +204,10 @@ const where = (it: TraceItem) => it.static ?? it.address
                         </td>
                         <td>
                           <template v-if="looksLikePointer(r) && r.name !== 'rip' && r.name !== 'rflags'">
-                            <Button v-if="can.viewMemory" label="View memory" size="small" text @click="viewMemory(r.value)" />
-                            <Button v-if="can.pointers" label="Find pointers" size="small" text @click="findPointers(r.value, 'int32')" />
+                            <AddressButtons :actions="addressActions(r.value, 'int32', { only: ['view', 'pointers'] })" />
                             <Button
                               v-if="can.catch && it.instruction && !tr.running"
-                              label="Catch"
+                              :label="r.name === it.register ? 'Catch (likely)' : 'Catch'"
                               size="small"
                               text
                               :title="
@@ -225,7 +230,7 @@ const where = (it: TraceItem) => it.static ?? it.address
                       for code addresses right after a call, so a stale one can slip in further down.
                     </p>
                     <ol v-for="(s, i) in it.stacks" :key="i" class="stack mono">
-                      <li class="muted">{{ s.count.toLocaleString() }} {{ s.count === 1 ? 'hit' : 'hits' }}</li>
+                      <li class="muted">{{ count(s.count, 'hit') }}</li>
                       <li v-for="f in s.frames" :key="f.address">
                         {{ fromName(f) }}
                         <Button

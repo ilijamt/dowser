@@ -3,16 +3,18 @@
 //! `@0x7f12.field`), followed by pointer offsets.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::memory::Memory;
 use crate::modules::Modules;
-use crate::value::{fmt_addr, fmt_offset, has_0x, parse_hex, split_sign};
+use crate::value::{fmt_addr, fmt_offset, has_0x, parse_hex, parse_offset};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Base {
     Abs(u64),
     Module {
-        name: String,
+        /// Shared: a pointer scan names the same few modules in up to a million paths.
+        name: Arc<str>,
         offset: u64,
     },
     /// A user variable (`$hub+0x10c`): the variable's own location, plus `offset`.
@@ -337,12 +339,6 @@ impl Location {
 pub fn read_ptr(mem: &dyn Memory, addr: u64, size: usize) -> Option<u64> {
     let mut b = [0u8; 8];
     (mem.read_at(addr, &mut b[..size]) == size).then(|| u64::from_le_bytes(b))
-}
-
-fn parse_offset(s: &str) -> Option<i64> {
-    let (neg, t) = split_sign(s.trim());
-    let v = i64::try_from(parse_hex(t).ok()?).ok()?;
-    Some(if neg { -v } else { v })
 }
 
 #[cfg(test)]

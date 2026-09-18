@@ -32,15 +32,20 @@ impl Feature {
         Feature::Quantum,
     ];
 
-    pub fn name(self) -> &'static str {
+    /// Its name in `--disable` and status `features`.
+    pub fn name(self) -> String {
+        use clap::ValueEnum;
+        self.to_possible_value()
+            .expect("no feature is skipped")
+            .get_name()
+            .to_owned()
+    }
+
+    /// The features it cannot work without.
+    fn requires(self) -> &'static [Feature] {
         match self {
-            Feature::Memory => "memory",
-            Feature::Pointers => "pointers",
-            Feature::Files => "files",
-            Feature::Trace => "trace",
-            Feature::Catchers => "catchers",
-            Feature::Unity => "unity",
-            Feature::Quantum => "quantum",
+            Feature::Quantum => &[Feature::Unity],
+            _ => &[],
         }
     }
 
@@ -59,11 +64,17 @@ impl Feature {
 pub struct Features(u8);
 
 impl Features {
-    /// Every feature built in, except `disabled`; `files` only with a data folder.
+    /// Every feature built in, except `disabled` and those whose requirements are off;
+    /// `files` only with a data folder.
     pub fn new(disabled: &[Feature], data: bool) -> Self {
         let mut on = Self(0);
+        // In order, so a feature is checked after those it requires.
         for f in Feature::ALL {
-            if f.built() && !disabled.contains(&f) && (data || f != Feature::Files) {
+            if f.built()
+                && !disabled.contains(&f)
+                && (data || f != Feature::Files)
+                && on.has_all(f.requires())
+            {
                 on.0 |= f.bit();
             }
         }
@@ -80,7 +91,7 @@ impl Features {
     }
 
     /// Status `features`.
-    pub fn names(self) -> Vec<&'static str> {
+    pub fn names(self) -> Vec<String> {
         Feature::ALL
             .into_iter()
             .filter(|&f| self.has(f))
@@ -108,5 +119,12 @@ mod tests {
         let some = Features::new(&[Feature::Trace, Feature::Memory], true);
         assert!(!some.has(Feature::Trace) && !some.has(Feature::Memory));
         assert!(some.has_all(&[Feature::Files, Feature::Pointers]));
+    }
+
+    #[test]
+    fn quantum_needs_unity() {
+        let f = Features::new(&[Feature::Unity], true);
+        assert!(!f.has(Feature::Unity) && !f.has(Feature::Quantum));
+        assert!(Features::new(&[], true).has(Feature::Quantum));
     }
 }

@@ -501,6 +501,19 @@ pub fn parse_hex(s: &str) -> Result<u64, String> {
     u64::from_str_radix(strip_0x(t), 16).map_err(|_| format!("{t:?} is not a hex address"))
 }
 
+/// A pointer offset: hex with an optional sign and `0x` (`-0x8`, `+18`, `40`).
+pub fn parse_offset(s: &str) -> Option<i64> {
+    let (neg, t) = split_sign(s.trim());
+    let t = t.trim();
+    let digits = strip_0x(t);
+    // from_str_radix would also take a second sign after the 0x.
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = i64::try_from(u64::from_str_radix(digits, 16).ok()?).ok()?;
+    Some(if neg { -v } else { v })
+}
+
 /// An address as the API takes it: hex with a required `0x`, so a decimal number is
 /// never misread.
 pub fn parse_addr(s: &str) -> Result<u64, String> {
@@ -514,6 +527,26 @@ pub fn parse_addr(s: &str) -> Result<u64, String> {
 
 pub fn fmt_addr(a: u64) -> String {
     format!("0x{a:x}")
+}
+
+/// Two hex digits per byte, `sep` between them.
+pub fn hex_bytes(bytes: &[u8], sep: &str) -> String {
+    hex_read(bytes.iter().copied().map(Some), sep)
+}
+
+/// Like `hex_bytes`, with `??` for a byte that could not be read.
+pub fn hex_read(bytes: impl IntoIterator<Item = Option<u8>>, sep: &str) -> String {
+    let mut out = String::new();
+    for (i, b) in bytes.into_iter().enumerate() {
+        if i > 0 {
+            out.push_str(sep);
+        }
+        match b {
+            Some(b) => out.push_str(&format!("{b:02x}")),
+            None => out.push_str("??"),
+        }
+    }
+    out
 }
 
 /// A signed offset: `0x10`, `-0x8`.

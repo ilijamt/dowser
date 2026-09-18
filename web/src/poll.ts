@@ -1,4 +1,4 @@
-import { computed } from 'vue'
+import { computed, watch } from 'vue'
 
 /** Calls `fn` each time the browser tab is shown again. */
 export function onVisible(fn: () => void) {
@@ -10,8 +10,11 @@ export function onVisible(fn: () => void) {
 export interface PollOptions {
   /** Skip ticks while the browser tab is hidden. */
   visibleOnly?: boolean
-  /** Skip ticks while this is false (a disabled feature, nothing to watch). */
-  enabled?: () => boolean
+  /**
+   * Poll only while this is true (an open card, a running job). Watched: turning true
+   * refreshes at once, turning false stops the timer.
+   */
+  active?: () => boolean
 }
 
 /**
@@ -20,17 +23,19 @@ export interface PollOptions {
  */
 export function usePoll(fn: () => Promise<unknown> | void, ms: number | (() => number), opts: PollOptions = {}) {
   let timer: ReturnType<typeof setTimeout> | undefined
-  // Bumped by start and stop, so a call still running from before does not schedule again.
+  // Bumped by every restart and stop, so a call still running from before does not schedule again.
   let run = 0
-  let active = false
+  let started = false
   let calling = false
   // The last tick was skipped because the tab was hidden.
   let skipped = false
+  const on = () => opts.active?.() ?? true
+  const interval = () => (typeof ms === 'function' ? ms() : ms)
 
   async function tick(id: number) {
     const visible = !opts.visibleOnly || document.visibilityState === 'visible'
     skipped = !visible
-    if (visible && (opts.enabled?.() ?? true)) {
+    if (visible) {
       calling = true
       try {
         await fn()
@@ -38,31 +43,50 @@ export function usePoll(fn: () => Promise<unknown> | void, ms: number | (() => n
         calling = false
       }
     }
-    if (id === run) timer = setTimeout(() => void tick(id), typeof ms === 'function' ? ms() : ms)
+    if (id === run && started && on()) timer = setTimeout(() => void tick(id), interval())
+  }
+
+  function halt() {
+    run++
+    clearTimeout(timer)
   }
 
   // Back in view: refresh at once instead of after the rest of the interval.
   if (opts.visibleOnly)
     onVisible(() => {
-      if (!active || !skipped || calling) return
+      if (!started || !skipped || calling || !on()) return
       clearTimeout(timer)
       void tick(run)
     })
 
-  /** Calls `fn` now (resolves when it is done) and keeps polling. */
+  if (opts.active)
+    watch(opts.active, (a) => {
+      if (!started) return
+      halt()
+      if (a) void tick(run)
+    })
+
+  /** Calls `fn` now (resolves when it is done) and keeps polling while active. */
   function start() {
-    stop()
-    active = true
-    return tick(run)
+    halt()
+    started = true
+    return on() ? tick(run) : Promise.resolve()
   }
 
   function stop() {
-    run++
-    active = false
-    clearTimeout(timer)
+    halt()
+    started = false
   }
 
-  return { start, stop }
+  /** The next call comes a whole interval from now (`ms` changed, or `fn` was just called). */
+  function delay() {
+    if (!started || !on()) return
+    halt()
+    const id = run
+    timer = setTimeout(() => void tick(id), interval())
+  }
+
+  return { start, stop, delay }
 }
 
 const same = (a: unknown, b: unknown) =>

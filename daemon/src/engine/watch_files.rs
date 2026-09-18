@@ -2,19 +2,17 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::address_list::AddressList;
 use super::presets::{Preset, import_presets};
 use super::saved::{Kind, file_error};
 use super::structs::{StructDef, import_structs};
-use super::vars::{Catches, SavedVar, import_vars};
+use super::vars::{SavedVar, import_vars};
+use super::watch::MAX_ENTRIES;
 use super::{Engine, Error, Result, Watch};
 use crate::ct::{MAX_SCRIPTS, Script};
 use crate::files;
-use crate::location::{Location, Vars};
-
+use crate::location::Location;
 use crate::value::{MAX_PATTERN, ValueType, format_bytes, parse_bytes};
-
-/// Most entries a saved list may hold.
-const MAX_ENTRIES: usize = 10_000;
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -60,17 +58,9 @@ struct Entry {
     group: String,
 }
 
-/// Reads and checks a saved address list and its variables.
-type Parsed = (
-    Vec<Entry>,
-    Vars,
-    Catches,
-    Vec<Preset>,
-    Vec<Script>,
-    Vec<StructDef>,
-);
-
-fn parse_list(text: &[u8], name: &str) -> Result<Parsed> {
+/// Reads and checks a saved address list: its entries, and the rest as an address list
+/// without entries.
+fn parse_list(text: &[u8], name: &str) -> Result<(Vec<Entry>, AddressList)> {
     let file: File = serde_json::from_slice(text)
         .map_err(|e| Error::BadRequest(format!("{name:?} is not an address list: {e}")))?;
     let (saved_vars, list, presets, scripts, structs) = match file {
@@ -123,7 +113,46 @@ fn parse_list(text: &[u8], name: &str) -> Result<Parsed> {
             group,
         });
     }
-    Ok((entries, vars, catches, presets, scripts, structs))
+    Ok((
+        entries,
+        AddressList {
+            vars: vars.into(),
+            catches,
+            presets,
+            scripts,
+            structs,
+            ..AddressList::default()
+        },
+    ))
+}
+
+impl AddressList {
+    /// As a saved list: a bare array when it holds only entries (the older format).
+    fn to_file(&self) -> File {
+        let entries: Vec<Saved> = self
+            .entries
+            .iter()
+            .map(|w| Saved {
+                base: w.loc.base_string(),
+                offsets: w.loc.offset_strings(),
+                ty: w.ty,
+                length: w.size,
+                label: w.label.clone(),
+                group: w.group.clone(),
+                frozen: w.frozen.as_ref().map(|b| format_bytes(w.ty, b)),
+            })
+            .collect();
+        if self.has_entries_only() {
+            return File::Entries(entries);
+        }
+        File::WithVars {
+            vars: self.export_vars(),
+            entries,
+            presets: self.presets.to_vec(),
+            scripts: self.scripts.clone(),
+            structs: self.structs.to_vec(),
+        }
+    }
 }
 
 /// Checks an uploaded address list.
@@ -136,79 +165,40 @@ impl Engine {
     pub fn save_watch(&self, name: &str) -> Result<()> {
         let st = self.lock();
         let (path, name) = self.saved_path(&st, Kind::Watch, name)?;
-        if st.watch.is_empty()
-            && st.vars.is_empty()
-            && st.presets.is_empty()
-            && st.scripts.is_empty()
-            && st.structs.is_empty()
-        {
+        if st.list.is_empty() {
             return Err(Error::BadRequest("the watch list is empty".into()));
         }
-        let list: Vec<Saved> = st
-            .watch
-            .iter()
-            .map(|w| Saved {
-                base: w.loc.base_string(),
-                offsets: w.loc.offset_strings(),
-                ty: w.ty,
-                length: w.size,
-                label: w.label.clone(),
-                group: w.group.clone(),
-                frozen: w.frozen.as_ref().map(|b| format_bytes(w.ty, b)),
-            })
-            .collect();
-        let file = if st.vars.is_empty()
-            && st.presets.is_empty()
-            && st.scripts.is_empty()
-            && st.structs.is_empty()
-        {
-            File::Entries(list)
-        } else {
-            File::WithVars {
-                vars: st.export_vars(),
-                entries: list,
-                presets: st.presets.clone(),
-                scripts: st.scripts.clone(),
-                structs: st.structs.clone(),
-            }
-        };
+        let file = st.list.to_file();
         drop(st);
         files::write_private(&path, |w| {
             serde_json::to_writer_pretty(&mut *w, &file)?;
             writeln!(w)
         })
-        .map_err(|e| Error::BadRequest(format!("saving {name:?}: {e}")))
+        .map_err(|e| Error::Failed(format!("saving {name:?}: {e}")))
     }
 
     /// Replaces the watch list with the saved list `name`. Freezes are not restored:
     /// writing on load could change a game that is not where it was when saved.
     pub fn load_watch(&self, name: &str) -> Result<usize> {
-        let (path, name, mem) = {
+        let (path, name, session) = {
             let st = self.lock();
             let (path, name) = self.saved_path(&st, Kind::Watch, name)?;
-            (path, name, st.target()?.mem.clone())
+            (path, name, st.target()?.session)
         };
         let text = std::fs::read(&path).map_err(|e| file_error(name, "opening", e))?;
-        let (entries, vars, catches, presets, scripts, structs) = parse_list(&text, name)?;
+        let (entries, mut list) = parse_list(&text, name)?;
         let mut st = self.lock();
         // Read outside the lock: the game may have been switched meanwhile.
-        if !st
-            .target()
-            .is_ok_and(|t| std::sync::Arc::ptr_eq(&t.mem, &mem))
-        {
-            return Err(Error::Conflict(
-                "the process changed while loading; load again".into(),
-            ));
-        }
+        st.same_session(session)?;
         // The list replaces the variables, so take every hook out of the game first.
-        let hooked: Vec<String> = st.catchers.defs.keys().cloned().collect();
+        let hooked: Vec<String> = st.list.catches.keys().cloned().collect();
         for c in hooked {
             st.drop_catch(&c)?;
         }
         let n = entries.len();
-        let mut watch = st.watch.cleared();
+        list.entries = st.list.entries.cleared();
         for e in entries {
-            watch.push(Watch {
+            list.entries.push(Watch {
                 id: 0,
                 loc: e.loc,
                 ty: e.ty,
@@ -216,14 +206,9 @@ impl Engine {
                 label: e.label,
                 group: e.group,
                 frozen: None,
-            });
+            })?;
         }
-        st.watch = watch;
-        st.vars = vars;
-        st.catchers.defs = catches;
-        st.presets = presets;
-        st.scripts = scripts;
-        st.structs = structs;
+        st.list = list;
         Ok(n)
     }
 }

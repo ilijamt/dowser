@@ -8,7 +8,7 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 
-use super::{ApiResult, App, Body, Name, PageQuery, TabQuery, accepted, created, no_content};
+use super::{ApiResult, App, Body, Name, Paging, TabQuery, accepted, created, no_content};
 use crate::engine::{self, WatchPatch};
 use crate::scan;
 use crate::value::ValueType;
@@ -40,9 +40,8 @@ pub fn routes() -> Router<App> {
         .route("/vars/{name}", put(var_set).delete(var_delete))
 }
 
-async fn status(State(app): State<App>, Query(q): Query<TabQuery>) -> ApiResult<impl IntoResponse> {
-    let features = app.features;
-    Ok(Json(app.run(move |e| e.status(q.tab, features)).await?))
+async fn status(State(app): State<App>) -> ApiResult<impl IntoResponse> {
+    Ok(Json(app.run(|e| Ok(e.status())).await?))
 }
 
 async fn add_tab(State(app): State<App>) -> ApiResult<impl IntoResponse> {
@@ -91,10 +90,28 @@ async fn start_scan(
         .map(accepted)
 }
 
-/// Only raises the cancel flag, so it needs no blocking thread.
-async fn stop(State(app): State<App>) -> StatusCode {
-    app.engine.stop();
-    StatusCode::NO_CONTENT
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stop {
+    /// The job meant (status `job.id`); without it, whatever runs.
+    id: Option<u64>,
+}
+
+/// The body is optional.
+async fn stop(State(app): State<App>, body: axum::body::Bytes) -> ApiResult<StatusCode> {
+    let id = if body.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        serde_json::from_slice::<Stop>(&body)
+            .map_err(|e| super::ApiError::bad_request(e.to_string()))?
+            .id
+    };
+    app.run(move |e| {
+        e.stop(id);
+        Ok(())
+    })
+    .await
+    .map(no_content)
 }
 
 async fn undo(State(app): State<App>, Query(q): Query<TabQuery>) -> ApiResult<StatusCode> {
@@ -146,11 +163,12 @@ async fn reset(State(app): State<App>, Query(q): Query<TabQuery>) -> ApiResult<S
 
 async fn results(
     State(app): State<App>,
-    Query(q): Query<PageQuery>,
+    Query(q): Query<TabQuery>,
+    Query(p): Query<Paging>,
 ) -> ApiResult<impl IntoResponse> {
-    let limit = q.limit.min(1000);
+    let limit = p.limit(100, 1000);
     Ok(Json(
-        app.run(move |e| e.results(q.tab, q.offset, limit)).await?,
+        app.run(move |e| e.results(q.tab, p.offset, limit)).await?,
     ))
 }
 

@@ -6,15 +6,15 @@ use roxmltree::{Document, Node, ParsingOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::location::{Base, Location};
-use crate::value::{MAX_PATTERN, ValueType, has_0x, parse_hex, split_sign};
+use crate::value::{MAX_PATTERN, ValueType, has_0x, parse_hex, parse_offset};
 
 /// Largest table read.
 pub const MAX_SIZE: usize = 16 << 20;
 const MAX_NODES: u32 = 1_000_000;
 /// Deepest nesting of groups followed.
 const MAX_DEPTH: usize = 32;
-/// Most entries and scripts an address list takes from tables.
-pub const MAX_ENTRIES: usize = 10_000;
+use crate::engine::MAX_WATCH_ENTRIES as MAX_ENTRIES;
+/// Most scripts an address list takes from tables.
 pub const MAX_SCRIPTS: usize = 256;
 /// The address list's group names are at most this many characters.
 const GROUP_CHARS: usize = 32;
@@ -363,20 +363,6 @@ fn parse_address(a: &str) -> Result<(Base, bool), String> {
         },
         symbol,
     ))
-}
-
-fn parse_offset(s: &str) -> Option<i64> {
-    let (neg, t) = split_sign(s.trim());
-    let t = t.trim();
-    if t.is_empty()
-        || !(if has_0x(t) { &t[2..] } else { t })
-            .chars()
-            .all(|c| c.is_ascii_hexdigit())
-    {
-        return None;
-    }
-    let v = i64::try_from(parse_hex(t).ok()?).ok()?;
-    Some(if neg { -v } else { v })
 }
 
 /// An entry to write: its base is absolute or `module+offset`.

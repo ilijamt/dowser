@@ -11,7 +11,7 @@ use crate::inject::{PAGE, free_near};
 use crate::maps::Region;
 use crate::memory::{Memory, ProcMemory};
 use crate::regs::Regs;
-use crate::trace::{RawHit, Request, Tracee};
+use crate::trace::{Patch, RawHit, Request, Tracee, apply};
 
 // glibc declares the request as unsigned, musl as signed.
 #[cfg(target_env = "musl")]
@@ -146,29 +146,89 @@ fn threads(pid: i32) -> io::Result<Vec<i32>> {
         .collect())
 }
 
-/// The next `(tid, status)` of any tracee, without blocking; None when nothing happened.
-fn wait_any() -> io::Result<Option<(i32, i32)>> {
-    let mut status = 0;
-    // __WNOTHREAD: only this thread's tracees, never a stop meant for another tracer
-    // thread of dowserd.
-    // SAFETY: waitpid with WNOHANG on our tracees.
-    let tid = unsafe {
-        libc::waitpid(
-            -1,
-            &mut status,
-            libc::__WALL | libc::__WNOTHREAD | libc::WNOHANG,
-        )
-    };
-    match tid {
-        0 => Ok(None),
-        t if t < 0 => Err(io::Error::last_os_error()),
-        t => Ok(Some((t, status))),
+/// What one waitpid status of a tracee says. Every wait in this file goes through it, so
+/// the rules for each kind of stop are written once per caller, on the same events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Event {
+    /// The thread is gone.
+    Exited,
+    /// Not a stop (nothing to resume).
+    Running,
+    /// It started a thread (`PTRACE_EVENT_CLONE`), which is traced already and reports
+    /// its own first stop.
+    Clone(Option<i32>),
+    /// A `PTRACE_EVENT_STOP`: the stop `PTRACE_INTERRUPT` asked for, or a group stop
+    /// (someone stopped the game) when `group`.
+    Stop { group: bool },
+    /// SIGTRAP, with its `si_code`: a step, a watchpoint or the game's own breakpoint.
+    Trap(i32),
+    /// Any other signal, for the game.
+    Signal(i32),
+    /// Another ptrace event: resumed without a signal.
+    Other,
+}
+
+fn event(tid: i32, status: i32) -> Event {
+    if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+        return Event::Exited;
+    }
+    if !libc::WIFSTOPPED(status) {
+        return Event::Running;
+    }
+    let sig = libc::WSTOPSIG(status);
+    match status >> 16 {
+        libc::PTRACE_EVENT_CLONE => Event::Clone(new_thread(tid)),
+        PTRACE_EVENT_STOP => Event::Stop {
+            group: is_group_stop(sig),
+        },
+        0 if sig == libc::SIGTRAP => Event::Trap(si_code(tid).unwrap_or(0)),
+        0 => Event::Signal(sig),
+        _ => Event::Other,
     }
 }
 
-fn exited(status: i32) -> bool {
-    libc::WIFEXITED(status) || libc::WIFSIGNALED(status)
+/// The next event of `who` (-1: any tracee of this thread); with `block` false, None
+/// when nothing happened.
+fn wait(who: i32, block: bool) -> io::Result<Option<(i32, Event)>> {
+    let mut status = 0;
+    // __WNOTHREAD: only this thread's tracees, never a stop meant for another tracer
+    // thread of dowserd.
+    let flags = libc::__WALL | libc::__WNOTHREAD | if block { 0 } else { libc::WNOHANG };
+    // SAFETY: waitpid on our tracees.
+    let tid = unsafe { libc::waitpid(who, &mut status, flags) };
+    match tid {
+        0 => Ok(None),
+        t if t < 0 => Err(io::Error::last_os_error()),
+        t => Ok(Some((t, event(t, status)))),
+    }
 }
+
+/// The next event of `tid`; if none comes within `limit` it is interrupted, so a thread
+/// is never left running when a stop was expected. `true` with the event when it came
+/// after the interrupt. None when waiting failed.
+fn wait_for(tid: i32, limit: Duration) -> Option<(Event, bool)> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match wait(tid, false) {
+            Ok(Some((_, ev))) => return Some((ev, false)),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if Instant::now() > deadline {
+            // SAFETY: INTERRUPT stops a seized thread; then wait for that stop.
+            let _ = unsafe { ptrace(libc::PTRACE_INTERRUPT, tid, 0, 0) };
+            return match wait(tid, true) {
+                Ok(Some((_, ev))) => Some((ev, true)),
+                _ => None,
+            };
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+}
+
+/// How long one single step may take: it is one instruction (a system call among the
+/// code a hook moves is refused), so this only passes when something blocks it.
+const STEP_TIME: Duration = Duration::from_millis(500);
 
 /// Threads of a process traced by this thread. Dropping it detaches every one and sends
 /// again any signal that arrived while one was being stepped, so the game never loses one.
@@ -293,27 +353,25 @@ impl Stopped {
                     "the game's threads did not stop",
                 ));
             }
-            let Some((tid, status)) = wait_any()? else {
+            let Some((tid, ev)) = wait(-1, false)? else {
                 std::thread::sleep(Duration::from_micros(200));
                 continue;
             };
-            if exited(status) {
-                waiting.remove(&tid);
-                self.tids.retain(|&t| t != tid);
-                continue;
+            match ev {
+                Event::Exited => {
+                    waiting.remove(&tid);
+                    self.tids.retain(|&t| t != tid);
+                    continue;
+                }
+                Event::Running => continue,
+                _ => self.add(tid),
             }
-            if !libc::WIFSTOPPED(status) {
-                continue;
-            }
-            self.add(tid);
-            let sig = libc::WSTOPSIG(status);
-            match status >> 16 {
-                PTRACE_EVENT_STOP => {
+            match ev {
+                Event::Stop { .. } => {
                     waiting.remove(&tid);
                 }
-                libc::PTRACE_EVENT_CLONE => {
-                    // The child is traced already and reports its own stop.
-                    if let Some(child) = new_thread(tid)
+                Event::Clone(child) => {
+                    if let Some(child) = child
                         && !self.tids.contains(&child)
                     {
                         self.tids.push(child);
@@ -321,52 +379,55 @@ impl Stopped {
                     }
                     cont(tid, 0);
                 }
-                0 if sig == libc::SIGTRAP
-                    && matches!(si_code(tid), Ok(TRAP_BRKPT | TRAP_TRACE | TRAP_HWBKPT)) =>
-                {
-                    // A step or watchpoint trap of ours that was still on its way.
-                    cont(tid, 0);
-                }
-                0 => cont(tid, sig),
+                // A step or watchpoint trap of ours that was still on its way.
+                Event::Trap(code) if self.ours(tid, code) => cont(tid, 0),
+                Event::Trap(_) => cont(tid, libc::SIGTRAP),
+                Event::Signal(sig) => cont(tid, sig),
                 _ => cont(tid, 0),
             }
         }
         Ok(())
     }
 
-    /// One instruction of `tid`; a signal that interrupts it is kept for detach.
+    /// Whether a SIGTRAP with `code` comes from dowser: a watchpoint (no other tracer can
+    /// set one meanwhile), or a step of a thread this session stepped. Any other one (the
+    /// game's own `int3`) is the game's.
+    fn ours(&self, tid: i32, code: i32) -> bool {
+        code == TRAP_HWBKPT
+            || (self.stepped.contains(&tid) && matches!(code, TRAP_BRKPT | TRAP_TRACE))
+    }
+
+    /// One instruction of `tid`; a signal that interrupts it is kept for detach. Fails
+    /// when the instruction does not finish within `STEP_TIME` (the thread is stopped
+    /// again then, never left running).
     fn step(&mut self, tid: i32) -> io::Result<()> {
         self.stepped.insert(tid);
         let start = raw_regs(tid)?.rip;
         for _ in 0..16 {
             // SAFETY: SINGLESTEP runs one instruction of a stopped tracee.
             unsafe { ptrace(libc::PTRACE_SINGLESTEP, tid, 0, 0) }?;
-            let mut status = 0;
-            // SAFETY: wait for that thread's next stop.
-            if unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::__WNOTHREAD) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if !libc::WIFSTOPPED(status) {
-                self.tids.retain(|&t| t != tid);
-                return Err(io::Error::new(io::ErrorKind::NotFound, "the thread exited"));
-            }
-            let sig = libc::WSTOPSIG(status);
-            match status >> 16 {
+            let (ev, late) = wait_for(tid, STEP_TIME)
+                .ok_or_else(|| io::Error::other("waiting for a stepped thread failed"))?;
+            match ev {
+                Event::Exited => {
+                    self.tids.retain(|&t| t != tid);
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "the thread exited"));
+                }
                 // The step trap. (Stepping over `syscall` reports TRAP_BRKPT, other
                 // instructions TRAP_TRACE, so si_code does not tell them apart.)
-                0 if sig == libc::SIGTRAP => return Ok(()),
+                Event::Trap(_) => return Ok(()),
                 // A signal for the game: kept, and sent again after detach. When the
                 // instruction ran already (it may have raised the signal, as a blocked
                 // syscall does), the step is over: stepping again would run the next one.
-                0 => {
+                Event::Signal(sig) => {
                     self.pending.insert(tid, sig);
                     if raw_regs(tid)?.rip != start {
                         return Ok(());
                     }
                 }
-                libc::PTRACE_EVENT_CLONE => {
+                Event::Clone(child) => {
                     // The instruction started a thread: stop that one too, then finish.
-                    if let Some(child) = new_thread(tid)
+                    if let Some(child) = child
                         && !self.tids.contains(&child)
                     {
                         self.tids.push(child);
@@ -375,6 +436,12 @@ impl Stopped {
                 }
                 // Any other stop (an interrupt or group-stop) came before the step ran.
                 _ => {}
+            }
+            if late {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "a game thread did not finish one instruction",
+                ));
             }
         }
         Err(io::Error::other("the thread kept receiving signals"))
@@ -479,14 +546,16 @@ impl Stopped {
             // With one of them queued and not blocked, the resumed thread stops to take
             // it before it runs an instruction.
             cont(tid, 0);
-            let Some(status) = wait_for(tid) else { return };
-            if !libc::WIFSTOPPED(status) {
-                self.tids.retain(|&t| t != tid);
-                return;
-            }
-            let sig = libc::WSTOPSIG(status);
-            if status >> 16 == 0 && sig != libc::SIGTRAP && sig != libc::SIGSYS {
-                self.pending.insert(tid, sig);
+            match wait_for(tid, Duration::from_millis(100)) {
+                None => return,
+                Some((Event::Exited, _)) => {
+                    self.tids.retain(|&t| t != tid);
+                    return;
+                }
+                Some((Event::Signal(sig), _)) if sig != libc::SIGSYS => {
+                    self.pending.insert(tid, sig);
+                }
+                _ => {}
             }
         }
     }
@@ -505,36 +574,6 @@ fn deliverable_signals(pid: i32, tid: i32) -> u64 {
             .unwrap_or(0)
     };
     field("SigPnd:") & !field("SigBlk:")
-}
-
-/// The next status of `tid`; if it does not stop within 100 ms it is interrupted, so a
-/// thread is never left running when a stop was expected.
-fn wait_for(tid: i32) -> Option<i32> {
-    let deadline = Instant::now() + Duration::from_millis(100);
-    let mut status = 0;
-    loop {
-        // SAFETY: waitpid on one of our tracees.
-        let r = unsafe {
-            libc::waitpid(
-                tid,
-                &mut status,
-                libc::__WALL | libc::__WNOTHREAD | libc::WNOHANG,
-            )
-        };
-        if r == tid {
-            return Some(status);
-        }
-        if r < 0 {
-            return None;
-        }
-        if Instant::now() > deadline {
-            // SAFETY: INTERRUPT stops a seized thread; then wait for that stop.
-            let _ = unsafe { ptrace(libc::PTRACE_INTERRUPT, tid, 0, 0) };
-            let r = unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::__WNOTHREAD) };
-            return (r == tid).then_some(status);
-        }
-        std::thread::sleep(Duration::from_micros(100));
-    }
 }
 
 /// A `syscall` instruction (0f 05) in Linux code of the process, to run an injected call
@@ -629,11 +668,21 @@ impl Drop for Watch {
         }
         // Threads that do not stop in time cannot be detached (detaching a running
         // tracee fails), but the kernel detaches everything when dowserd exits.
-        let _ = t.wait_stopped(t.tids.iter().copied().collect());
+        if let Err(e) = t.wait_stopped(t.tids.iter().copied().collect()) {
+            eprintln!("dowserd: ending find what writes: {e}");
+        }
+        let mut armed = Vec::new();
         for &tid in &t.tids {
-            let _ = poke_dr(tid, 7, 0);
+            if poke_dr(tid, 7, 0).is_err() {
+                armed.push(tid);
+            }
             let _ = poke_dr(tid, 0, 0);
             let _ = poke_dr(tid, 6, 0);
+        }
+        if !armed.is_empty() {
+            eprintln!(
+                "dowserd: the watchpoint could not be cleared in threads {armed:?}; they stay traced until dowserd lets the process go"
+            );
         }
         // Dropping `threads` detaches them.
     }
@@ -652,7 +701,7 @@ fn watch(
         armed: HashSet::new(),
     };
     while !stop() {
-        let (tid, status) = match wait_any() {
+        let (tid, ev) = match wait(-1, false) {
             Ok(Some(s)) => s,
             Ok(None) => {
                 std::thread::sleep(Duration::from_millis(1));
@@ -661,44 +710,41 @@ fn watch(
             Err(e) if e.raw_os_error() == Some(libc::ECHILD) => break, // every thread is gone
             Err(e) => return Err(e),
         };
-        if exited(status) {
-            w.threads.tids.retain(|&t| t != tid);
-            w.armed.remove(&tid);
-            continue;
-        }
-        if !libc::WIFSTOPPED(status) {
-            continue;
+        match ev {
+            Event::Exited => {
+                w.threads.tids.retain(|&t| t != tid);
+                w.armed.remove(&tid);
+                continue;
+            }
+            Event::Running => continue,
+            _ => {}
         }
         w.threads.add(tid);
         w.arm(tid, req);
-        let sig = libc::WSTOPSIG(status);
-        let event = status >> 16;
-        if event == libc::PTRACE_EVENT_CLONE {
-            // The new thread is traced already and reports its own first stop.
-            cont(tid, 0);
-        } else if event == PTRACE_EVENT_STOP {
-            if is_group_stop(sig) {
-                // Someone stopped the game: stay stopped until they continue it.
-                // SAFETY: LISTEN leaves a group-stopped tracee stopped.
+        match ev {
+            // Someone stopped the game: stay stopped until they continue it.
+            // SAFETY: LISTEN leaves a group-stopped tracee stopped.
+            Event::Stop { group: true } => {
                 let _ = unsafe { ptrace(libc::PTRACE_LISTEN, tid, 0, 0) };
-            } else {
+            }
+            // Every watchpoint trap is ours (no other tracer can set one meanwhile), so
+            // the game never gets one; only DR6 bit 0 (our slot) makes it a hit.
+            Event::Trap(TRAP_HWBKPT) => {
+                if peek_dr(tid, 6).is_ok_and(|dr6| dr6 & 1 != 0)
+                    && let Ok(r) = raw_regs(tid)
+                {
+                    on_hit(RawHit {
+                        tid,
+                        regs: Regs::from(&r),
+                    });
+                }
+                let _ = poke_dr(tid, 6, 0);
                 cont(tid, 0);
             }
-        } else if sig == libc::SIGTRAP
-            && si_code(tid).ok() == Some(TRAP_HWBKPT)
-            && peek_dr(tid, 6).is_ok_and(|dr6| dr6 & 1 != 0)
-        {
-            if let Ok(r) = raw_regs(tid) {
-                on_hit(RawHit {
-                    tid,
-                    regs: Regs::from(&r),
-                });
-            }
-            let _ = poke_dr(tid, 6, 0);
-            cont(tid, 0);
-        } else {
             // Not ours: deliver it as if nobody were watching.
-            cont(tid, sig);
+            Event::Trap(_) => cont(tid, libc::SIGTRAP),
+            Event::Signal(sig) => cont(tid, sig),
+            _ => cont(tid, 0),
         }
     }
     Ok(())
@@ -719,8 +765,8 @@ impl Tracee for ProcMemory {
         on_own_thread(|| self.alloc_near_here(near))
     }
 
-    fn patch_code(&self, writes: &[(u64, &[u8])], avoid: &[(u64, u64)]) -> io::Result<()> {
-        on_own_thread(|| self.patch_code_here(writes, avoid))
+    fn patch_code(&self, patches: &[Patch<'_>], avoid: &[(u64, u64)]) -> io::Result<()> {
+        on_own_thread(|| self.patch_code_here(patches, avoid))
     }
 }
 
@@ -756,13 +802,10 @@ impl ProcMemory {
         Err(io::Error::other("no free page within 2 GB of the code"))
     }
 
-    fn patch_code_here(&self, writes: &[(u64, &[u8])], avoid: &[(u64, u64)]) -> io::Result<()> {
+    fn patch_code_here(&self, patches: &[Patch<'_>], avoid: &[(u64, u64)]) -> io::Result<()> {
         self.ensure_alive()?;
         let mut st = Stopped::new(self.pid())?;
         st.leave(avoid)?;
-        for &(at, bytes) in writes {
-            self.write_at(at, bytes)?;
-        }
-        Ok(())
+        apply(self, patches)
     }
 }

@@ -15,7 +15,7 @@ use iced_x86::{
 };
 
 use crate::maps::RangeSet;
-use crate::regs::gpr_index;
+use crate::regs::{Gpr, Operand};
 
 /// Bytes of `jmp rel32`.
 pub const JMP_LEN: usize = 5;
@@ -25,20 +25,6 @@ pub const SLOT: u64 = 0;
 pub const STUB: u64 = 0x40;
 /// Bytes read at the hook address: enough for the longest run of stolen instructions.
 pub const READ: usize = JMP_LEN + 15;
-
-/// A 64-bit general register by name (`rax`..`r15`, any case).
-pub fn register(name: &str) -> Option<Register> {
-    // iced-x86 numbers RAX..R15 consecutively, in encoding order.
-    Register::try_from(Register::RAX as usize + gpr_index(name)?).ok()
-}
-
-/// What a conditional catcher compares.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Operand {
-    Reg(Register),
-    /// `[rsp+offset]` as the hooked instruction sees it.
-    Stack(u32),
-}
 
 /// Store only when `operand` holds `value`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +39,7 @@ const RED_ZONE: i64 = 128;
 /// The store, alone or behind its condition.
 fn store(
     page: u64,
-    reg: Register,
+    reg: Gpr,
     stub_at: u64,
     cond: Option<Cond>,
 ) -> Result<Vec<Instruction>, String> {
@@ -62,26 +48,27 @@ fn store(
         Code::Mov_rm64_r64,
         // RIP-relative: the block encoder turns the absolute target into a displacement.
         MemoryOperand::with_base_displ(Register::RIP, (page + SLOT) as i64),
-        reg,
+        reg.iced(),
     )
     .map_err(e)?;
     let Some(c) = cond else {
         return Ok(vec![store]);
     };
-    if reg == Register::RSP || c.operand == Operand::Reg(Register::RSP) {
+    if reg == Gpr::RSP || c.operand == Operand::Reg(Gpr::RSP) {
         return Err(
             "a catcher with a condition cannot use rsp; compare a stack slot instead".into(),
         );
     }
     // A scratch register that is neither caught nor compared, so both keep their values.
-    let scratch = [Register::RAX, Register::RCX, Register::RDX, Register::R11]
+    let scratch = [Gpr::RAX, Gpr::RCX, Gpr::RDX, Gpr::R11]
         .into_iter()
         .find(|&r| r != reg && c.operand != Operand::Reg(r))
-        .expect("four candidates, two excluded");
+        .expect("four candidates, two excluded")
+        .iced();
     // What the pushes moved rsp by: the gap, the flags and the scratch register.
     let pushed = RED_ZONE + 16;
     let operand = match c.operand {
-        Operand::Reg(r) => Instruction::with2(Code::Cmp_rm64_r64, r, scratch),
+        Operand::Reg(r) => Instruction::with2(Code::Cmp_rm64_r64, r.iced(), scratch),
         Operand::Stack(off) => Instruction::with2(
             Code::Cmp_rm64_r64,
             MemoryOperand::with_base_displ(Register::RSP, pushed + off as i64),
@@ -128,15 +115,18 @@ pub struct Hook {
     pub stub: Vec<u8>,
 }
 
-/// Builds the hook for the instruction at `at`, whose bytes start `code`, capturing
-/// `reg` into `page + SLOT` (when `cond` holds, if given).
-pub fn build(
-    code: &[u8],
+/// The instructions a hook at `at` moves into its stub, checked to be movable.
+pub struct Stolen {
     at: u64,
-    page: u64,
-    reg: Register,
-    cond: Option<Cond>,
-) -> Result<Hook, String> {
+    /// The original bytes.
+    bytes: Vec<u8>,
+    ins: Vec<Instruction>,
+}
+
+/// Decodes the whole instructions at `at` (64-bit code), whose bytes start `code`, that
+/// cover the 5 bytes of the jump, and refuses those that cannot be moved. Needs no page,
+/// so a refused hook leaves nothing behind in the game.
+pub fn steal(code: &[u8], at: u64) -> Result<Stolen, String> {
     let mut dec = Decoder::with_ip(64, code, at, DecoderOptions::NONE);
     let mut stolen: Vec<Instruction> = Vec::new();
     let mut len = 0usize;
@@ -153,6 +143,16 @@ pub fn build(
     }
     let end = at + len as u64;
     for (i, ins) in stolen.iter().enumerate() {
+        // A thread is stepped out of the moved bytes with every other thread stopped; a
+        // system call or interrupt there could block that step for good.
+        if ins.flow_control() == FlowControl::Interrupt
+            || matches!(ins.code(), Code::Syscall | Code::Sysenter)
+        {
+            return Err(format!(
+                "the instruction at 0x{:x} is a system call or interrupt, which a hook cannot move",
+                ins.ip()
+            ));
+        }
         // A thread inside the callee would return into the middle of the patch.
         if matches!(
             ins.flow_control(),
@@ -176,33 +176,58 @@ pub fn build(
             ));
         }
     }
-
-    let stub_at = page + STUB;
-    let back = Instruction::with_branch(Code::Jmp_rel32_64, end).map_err(|e| e.to_string())?;
-    let mut list = store(page, reg, stub_at, cond)?;
-    list.extend(stolen.iter().copied());
-    list.push(back);
-    let stub = BlockEncoder::encode(
-        64,
-        InstructionBlock::new(&list, stub_at),
-        BlockEncoderOptions::NONE,
-    )
-    .map_err(|e| format!("the moved instructions could not be relocated: {e}"))?
-    .code_buffer;
-    if stub.len() as u64 > PAGE - STUB {
-        return Err("the stub does not fit its page".into());
-    }
-
-    let rel = i32::try_from(stub_at as i64 - (at as i64 + JMP_LEN as i64))
-        .map_err(|_| "the stub is more than 2 GB from the hook".to_string())?;
-    let mut patch = vec![0xe9];
-    patch.extend_from_slice(&rel.to_le_bytes());
-    patch.resize(len, 0x90);
-    Ok(Hook {
-        stolen: code[..len].to_vec(),
-        patch,
-        stub,
+    Ok(Stolen {
+        at,
+        bytes: code[..len].to_vec(),
+        ins: stolen,
     })
+}
+
+impl Stolen {
+    /// The hook: the stub on `page`, capturing `reg` into `page + SLOT` (when `cond`
+    /// holds, if given), and the jump that replaces the stolen bytes.
+    pub fn encode(self, page: u64, reg: Gpr, cond: Option<Cond>) -> Result<Hook, String> {
+        let Stolen { at, bytes, ins } = self;
+        let len = bytes.len();
+        let end = at + len as u64;
+        let stub_at = page + STUB;
+        let back = Instruction::with_branch(Code::Jmp_rel32_64, end).map_err(|e| e.to_string())?;
+        let mut list = store(page, reg, stub_at, cond)?;
+        list.extend(ins);
+        list.push(back);
+        let stub = BlockEncoder::encode(
+            64,
+            InstructionBlock::new(&list, stub_at),
+            BlockEncoderOptions::NONE,
+        )
+        .map_err(|e| format!("the moved instructions could not be relocated: {e}"))?
+        .code_buffer;
+        if stub.len() as u64 > PAGE - STUB {
+            return Err("the stub does not fit its page".into());
+        }
+
+        let rel = i32::try_from(stub_at as i64 - (at as i64 + JMP_LEN as i64))
+            .map_err(|_| "the stub is more than 2 GB from the hook".to_string())?;
+        let mut patch = vec![0xe9];
+        patch.extend_from_slice(&rel.to_le_bytes());
+        patch.resize(len, 0x90);
+        Ok(Hook {
+            stolen: bytes,
+            patch,
+            stub,
+        })
+    }
+}
+
+/// `steal` and `encode` in one go.
+pub fn build(
+    code: &[u8],
+    at: u64,
+    page: u64,
+    reg: Gpr,
+    cond: Option<Cond>,
+) -> Result<Hook, String> {
+    steal(code, at)?.encode(page, reg, cond)
 }
 
 /// A page-aligned address near `at` (within ±2 GB, so `jmp rel32` reaches it) in a gap
@@ -259,7 +284,7 @@ mod tests {
     fn steals_until_five_bytes_and_jumps_back() {
         // mov [rax+44h],ebp (3 bytes), then mov eax,ebx (2 bytes), then ret.
         let code = [0x89, 0x68, 0x44, 0x89, 0xd8, 0xc3, 0xcc, 0xcc];
-        let h = build(&code, AT, PAGE_AT, Register::RAX, None).unwrap();
+        let h = build(&code, AT, PAGE_AT, Gpr::RAX, None).unwrap();
         assert_eq!(h.stolen, code[..5]);
         assert_eq!(h.patch.len(), 5);
         assert_eq!(h.patch[0], 0xe9);
@@ -285,7 +310,7 @@ mod tests {
             operand: Operand::Stack(8),
             value: 0x1_4000_2000,
         };
-        let h = build(&code, AT, PAGE_AT, Register::RAX, Some(cond)).unwrap();
+        let h = build(&code, AT, PAGE_AT, Gpr::RAX, Some(cond)).unwrap();
         let t = text(&h.stub, PAGE_AT + STUB);
         let skip = t
             .iter()
@@ -320,11 +345,11 @@ mod tests {
         );
         // Compared register rcx and caught rax: the scratch is rdx.
         let cond = Cond {
-            operand: Operand::Reg(Register::RCX),
+            operand: Operand::Reg(Gpr::RCX),
             value: 7,
         };
         let t = text(
-            &build(&code, AT, PAGE_AT, Register::RAX, Some(cond))
+            &build(&code, AT, PAGE_AT, Gpr::RAX, Some(cond))
                 .unwrap()
                 .stub,
             PAGE_AT + STUB,
@@ -332,11 +357,11 @@ mod tests {
         assert!(t.contains(&"cmp rcx,rdx".to_string()), "{t:?}");
         // rsp moves inside the stub, so it can be neither caught nor compared.
         let rsp = Cond {
-            operand: Operand::Reg(Register::RSP),
+            operand: Operand::Reg(Gpr::RSP),
             value: 0,
         };
-        assert!(build(&code, AT, PAGE_AT, Register::RAX, Some(rsp)).is_err());
-        assert!(build(&code, AT, PAGE_AT, Register::RSP, Some(cond)).is_err());
+        assert!(build(&code, AT, PAGE_AT, Gpr::RAX, Some(rsp)).is_err());
+        assert!(build(&code, AT, PAGE_AT, Gpr::RSP, Some(cond)).is_err());
     }
 
     /// Bytes from instruction `i` of `code` to its end.
@@ -353,7 +378,7 @@ mod tests {
     fn pads_with_nops_and_relocates_rip_relative() {
         // mov rax,[rip+100h] (7 bytes) reads AT+7+0x100; the stub must still read there.
         let code = [0x48, 0x8b, 0x05, 0x00, 0x01, 0x00, 0x00, 0xc3];
-        let h = build(&code, AT, PAGE_AT, Register::RBX, None).unwrap();
+        let h = build(&code, AT, PAGE_AT, Gpr::parse("rbx").unwrap(), None).unwrap();
         assert_eq!(h.patch.len(), 7);
         assert_eq!(&h.patch[5..], &[0x90, 0x90]);
         let t = text(&h.stub, PAGE_AT + STUB);
@@ -365,10 +390,10 @@ mod tests {
     fn refuses_what_cannot_be_moved() {
         // jmp short back to its own start: a branch into the replaced bytes.
         let loop_ = [0xeb, 0xfe, 0x90, 0x90, 0x90, 0x90];
-        assert!(build(&loop_, AT, PAGE_AT, Register::RAX, None).is_err());
+        assert!(build(&loop_, AT, PAGE_AT, Gpr::RAX, None).is_err());
         // Too far for jmp rel32.
         let code = [0x89, 0x68, 0x44, 0x89, 0xd8, 0xc3];
-        assert!(build(&code, AT, AT + 0x1_0000_0000, Register::RAX, None).is_err());
+        assert!(build(&code, AT, AT + 0x1_0000_0000, Gpr::RAX, None).is_err());
         // call rax (2 bytes) with more stolen after it: its return address would be
         // patched over. A call that ends the stolen run is fine.
         assert!(
@@ -376,7 +401,7 @@ mod tests {
                 &[0xff, 0xd0, 0x89, 0x68, 0x44, 0xc3],
                 AT,
                 PAGE_AT,
-                Register::RAX,
+                Gpr::RAX,
                 None
             )
             .is_err()
@@ -386,15 +411,22 @@ mod tests {
                 &[0x89, 0x68, 0x44, 0xff, 0xd0, 0xc3],
                 AT,
                 PAGE_AT,
-                Register::RAX,
+                Gpr::RAX,
                 None
             )
             .is_ok()
         );
         // Runs out of bytes.
-        assert!(build(&code[..3], AT, PAGE_AT, Register::RAX, None).is_err());
-        assert_eq!(register("R13"), Some(Register::R13));
-        assert_eq!(register("eax"), None);
+        assert!(build(&code[..3], AT, PAGE_AT, Gpr::RAX, None).is_err());
+        // A system call or an interrupt among the moved bytes, even last: stepping a
+        // thread out of it could block with the game stopped.
+        for code in [
+            [0x89, 0x68, 0x44, 0x0f, 0x05, 0xc3],
+            [0x89, 0x68, 0x44, 0xcd, 0x80, 0xc3],
+            [0xcc, 0x89, 0x68, 0x44, 0x90, 0xc3],
+        ] {
+            assert!(steal(&code, AT).is_err(), "{code:x?}");
+        }
     }
 
     #[test]

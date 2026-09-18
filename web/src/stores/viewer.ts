@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { api, errorText, type Disassembly, type MemoryView, type ValueType } from '../api'
 import { toHex } from '../format'
 import { usePoll } from '../poll'
@@ -167,7 +167,13 @@ export const useViewerStore = defineStore('viewer', () => {
     await load()
   }
 
-  const poll = usePoll(load, 500, { visibleOnly: true, enabled: () => daemon.has('memory') && tools.open.memory })
+  // Code rarely changes (a catcher's patch), so the disassembly is refreshed every 5 s.
+  const poll = usePoll(load, () => (mode.value === 'code' ? 5000 : 500), {
+    visibleOnly: true,
+    active: () => daemon.has('memory') && tools.open.memory,
+  })
+  // Switching modes loads at once; the next refresh comes at the new mode's pace.
+  watch(mode, () => poll.delay())
   const startPolling = () => void poll.start()
   const stopPolling = () => poll.stop()
 

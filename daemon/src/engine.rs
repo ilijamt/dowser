@@ -1,5 +1,7 @@
 //! Session state behind the HTTP API: attached process, scan lifecycle, writes, watch list.
 
+use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -9,10 +11,13 @@ use crate::features::{Feature, Features};
 use crate::location::{Location, Vars};
 use crate::memory::{Memory, Paused};
 use crate::modules::Modules;
-use crate::pointers::Phase;
+pub use job::{FileOp, JobStatus, Outcome};
 use job::{Job, JobGuard};
 
+mod address_list;
 mod catchers;
+#[cfg(feature = "debugger")]
+pub use catchers::HookCode;
 mod job;
 mod memory_view;
 mod pointer_files;
@@ -30,20 +35,19 @@ mod watch;
 mod watch_ct;
 mod watch_files;
 use crate::process::{Host, ProcInfo};
-use crate::scan::{self, Ctx, Progress, Request, ScanError, ScanSet};
+use crate::scan::{self, Progress, Request, ScanSet};
 pub use crate::value::fmt_addr;
 use crate::value::{self, ValueType, format_bytes, parse_bytes};
+use address_list::AddressList;
 pub use catchers::CatchDef;
 use catchers::Catchers;
 use pointer_tabs::Pointers;
-use tabs::{TabItem, Tabs};
-use watch::{Watch, WatchList};
-pub use watch::{WatchItem, WatchPatch};
+use tabs::{TabItem, TabKind, Tabs};
+use watch::Watch;
+pub use watch::{MAX_ENTRIES as MAX_WATCH_ENTRIES, WatchItem, WatchPatch};
 
-pub use pointer_tabs::{
-    ByAddress, ByValue, PathItem, PathPage, PointerStatus, PointersStatus, RescanBy,
-};
-pub use scan_files::{LoadedScan, UPLOAD_LIMIT as SCAN_UPLOAD_LIMIT};
+pub use pointer_tabs::{ByAddress, ByValue, PathItem, PointerStatus, RescanBy, Targets};
+pub use scan_files::FileOutcome;
 
 /// Most matches `write_all` will touch.
 pub const WRITE_ALL_MAX: u64 = 10_000;
@@ -53,16 +57,45 @@ const MODULES_REFRESH: Duration = Duration::from_secs(1);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
+    /// The request itself is wrong (a value, a name, a limit).
     BadRequest(String),
+    /// The request conflicts with the state (an entry in use, a full list).
     Conflict(String),
     NotFound(String),
+    /// A job runs that excludes this.
+    Busy(String),
+    /// Nothing is attached.
+    NotAttached,
+    /// The process was released or replaced while the request ran.
+    ProcessChanged,
+    /// Reading /proc or the data folder failed.
+    Failed(String),
 }
 
 impl Error {
+    /// A short, stable name for the kind, for clients to match on.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Error::BadRequest(_) => "bad_request",
+            Error::Conflict(_) => "conflict",
+            Error::NotFound(_) => "not_found",
+            Error::Busy(_) => "busy",
+            Error::NotAttached => "not_attached",
+            Error::ProcessChanged => "process_changed",
+            Error::Failed(_) => "failed",
+        }
+    }
+
     /// The message, whatever the kind.
     pub fn message(self) -> String {
         match self {
-            Error::BadRequest(m) | Error::Conflict(m) | Error::NotFound(m) => m,
+            Error::BadRequest(m)
+            | Error::Conflict(m)
+            | Error::NotFound(m)
+            | Error::Busy(m)
+            | Error::Failed(m) => m,
+            Error::NotAttached => "attach to a process first".into(),
+            Error::ProcessChanged => "the process changed meanwhile".into(),
         }
     }
 }
@@ -77,6 +110,8 @@ pub fn parse_addr(s: &str) -> Result<u64> {
 struct Target {
     pid: i32,
     name: String,
+    /// This attach's number (`State::same_session`).
+    session: u64,
     mem: Arc<dyn Memory>,
     /// Stopped by the user (Pause in the UI), until resumed or released.
     paused: bool,
@@ -134,6 +169,56 @@ impl Target {
     }
 }
 
+/// What resolving locations needs, taken from the state under the lock and used after it
+/// is released, so pointer reads (and finding a game's IL2CPP classes for a named path)
+/// never hold up the engine.
+struct Resolver {
+    mem: Arc<dyn Memory>,
+    mods: Arc<Modules>,
+    vars: Arc<Vars>,
+    /// The attach it was taken in, for writing back under the lock (`same_session`).
+    session: u64,
+}
+
+impl Resolver {
+    /// From the state's parts: the attached process, with its module list reloaded when
+    /// one that `locs` start in is missing.
+    fn take<'l>(
+        target: &mut Option<Target>,
+        vars: &vars::SharedVars,
+        locs: impl IntoIterator<Item = &'l Location>,
+    ) -> Result<Self> {
+        let t = target.as_mut().ok_or_else(attach_first)?;
+        let mods = t
+            .modules(locs.into_iter().filter_map(|l| l.needs_module_in(vars)))
+            .clone();
+        Ok(Self {
+            mem: t.mem.clone(),
+            mods,
+            vars: vars.share(),
+            session: t.session,
+        })
+    }
+
+    fn resolve(&self, loc: &Location) -> Option<u64> {
+        loc.resolve_in(&*self.mem, &self.mods, &self.vars)
+    }
+
+    /// The address `loc` leads to now, or why not.
+    fn address(&self, loc: &Location) -> Result<u64> {
+        self.resolve(loc).ok_or_else(|| {
+            Error::BadRequest(format!(
+                "{} does not resolve to an address now: a module is missing, or a pointer on the way is null or unreadable",
+                loc.base_string()
+            ))
+        })
+    }
+
+    fn ptr_size(&self) -> usize {
+        self.mods.ptr_size
+    }
+}
+
 impl Drop for Target {
     /// Releasing a process (detach, attaching another) never leaves it stopped.
     fn drop(&mut self) {
@@ -176,6 +261,15 @@ fn short_name(name: &str, what: &str) -> Result<String> {
     Ok(n.into())
 }
 
+/// Like `short_name`, for things that need a name (saved scans, structures).
+fn required_name(name: &str, what: &str) -> Result<String> {
+    let n = short_name(name, what)?;
+    if n.is_empty() {
+        return Err(Error::BadRequest(format!("a {what} needs a name")));
+    }
+    Ok(n)
+}
+
 /// One search (Cheat Engine's scan tab): its own results and history.
 #[derive(Default)]
 struct Tab {
@@ -190,8 +284,10 @@ struct Tab {
     first: Option<Arc<ScanSet>>,
     /// Named copies of earlier results to compare with (Cheat Engine's saved scans).
     saved: Vec<(String, Arc<ScanSet>)>,
-    error: Option<String>,
-    duration_ms: u64,
+    /// How the last scan ended.
+    outcome: Outcome,
+    /// The last save or load of a results file, until the next scan.
+    file: Option<FileOutcome>,
 }
 
 /// The session. Core state first, then one field per feature that keeps any; a feature
@@ -201,17 +297,12 @@ struct State {
     tabs: Tabs<Tab>,
     /// The background job; one runs at a time.
     job: Option<Job>,
-    watch: WatchList,
-    /// `$name` bases for watch entries; saved and loaded with the watch list.
-    vars: Vars,
-    /// Edit presets, kept like the variables.
-    presets: Vec<presets::Preset>,
+    /// The running (or last) job's number.
+    job_id: u64,
+    /// The address list, with the variables, presets and structures saved with it.
+    list: AddressList,
     /// The last preset applied: its outcome so far.
     preset_run: Option<presets::PresetRun>,
-    /// Auto Assembler scripts from imported Cheat Engine tables: text only, never run.
-    scripts: Vec<crate::ct::Script>,
-    /// Structure dissector definitions, kept like the presets.
-    structs: Vec<structs::StructDef>,
     pointers: Pointers,
     /// Find what writes / accesses: the last one's results.
     #[cfg(feature = "debugger")]
@@ -223,14 +314,11 @@ impl Default for State {
     fn default() -> Self {
         Self {
             target: None,
-            tabs: Tabs::new("search"),
+            tabs: Tabs::new(TabKind::Search),
             job: None,
-            watch: WatchList::default(),
-            vars: Vars::new(),
-            presets: Vec::new(),
+            job_id: 0,
+            list: AddressList::default(),
             preset_run: None,
-            scripts: Vec::new(),
-            structs: Vec::new(),
             pointers: Pointers::default(),
             #[cfg(feature = "debugger")]
             trace: None,
@@ -247,16 +335,40 @@ pub struct Engine {
     reserve: u64,
     mem_available: fn() -> Option<u64>,
     state: Mutex<State>,
-    /// `--data`: where saved lists go; unset, saving and loading are refused.
-    data: std::sync::OnceLock<std::path::PathBuf>,
-    /// The `unity` feature: named locations and the Unity routes.
-    unity_on: std::sync::atomic::AtomicBool,
-    /// Asset engines whose feature is on (`engines`).
+    features: Features,
+    /// `--data`: where saved lists go; None (or `files` off) refuses saving and loading.
+    data: Option<PathBuf>,
+    /// Asset engines whose feature is on (`engines`); tests put in their own.
     asset_engines: Mutex<Vec<&'static crate::engines::AssetEngine>>,
+    /// Numbers attaches, so work done outside the lock can tell the process is the same.
+    sessions: std::sync::atomic::AtomicU64,
+}
+
+/// How the daemon runs, fixed at start.
+pub struct Config {
+    /// Scan threads.
+    pub workers: usize,
+    /// Memory a first scan leaves free for the game.
+    pub reserve: u64,
+    pub features: Features,
+    /// The data folder; used only with the `files` feature.
+    pub data: Option<PathBuf>,
+}
+
+impl Config {
+    /// Every feature, no data folder: for tests and tools.
+    pub fn with_workers(workers: usize) -> Self {
+        Self {
+            workers,
+            reserve: 0,
+            features: Features::new(&[], false),
+            data: None,
+        }
+    }
 }
 
 fn attach_first() -> Error {
-    Error::BadRequest("attach to a process first".into())
+    Error::NotAttached
 }
 
 impl State {
@@ -268,17 +380,31 @@ impl State {
         self.target.as_mut().ok_or_else(attach_first)
     }
 
-    /// Resolves `loc`, which may start from a variable, in the attached process: its
-    /// memory, the address and the pointer size.
+    /// The attached process, if it is still the one of attach `session`: for work done
+    /// outside the lock that writes back under it.
+    fn same_session(&mut self, session: u64) -> Result<&mut Target> {
+        self.target
+            .as_mut()
+            .filter(|t| t.session == session)
+            .ok_or(Error::ProcessChanged)
+    }
+
+    /// A resolver for `locs` (the module list reloaded when one they start in is missing).
+    fn resolver_for<'l>(
+        &mut self,
+        locs: impl IntoIterator<Item = &'l Location>,
+    ) -> Result<Resolver> {
+        let State { target, list, .. } = self;
+        Resolver::take(target, &list.vars, locs)
+    }
+
+    /// Resolves `loc`, which may start from a variable, in the attached process, under
+    /// the lock: its memory, the address and the pointer size. Prefer
+    /// `Engine::resolve_expr`, which resolves without holding the lock.
     fn resolve_expr(&mut self, loc: &Location) -> Result<(Arc<dyn Memory>, u64, usize)> {
-        let State { target, vars, .. } = self;
-        let t = target.as_mut().ok_or_else(attach_first)?;
-        let mem = t.mem.clone();
-        let mods = t.modules(loc.needs_module_in(vars).into_iter());
-        let addr = loc
-            .resolve_in(&*mem, mods, vars)
-            .ok_or_else(|| Error::BadRequest(format!("no module for {:?}", loc.base_string())))?;
-        Ok((mem, addr, mods.ptr_size))
+        let r = self.resolver_for([loc])?;
+        let addr = r.address(loc)?;
+        Ok((r.mem.clone(), addr, r.ptr_size()))
     }
 
     /// Refuses while a job runs.
@@ -296,12 +422,7 @@ impl State {
 
     /// Search tab `id` (the first when None), unless its scan is running.
     fn idle_tab(&mut self, id: Option<u32>) -> Result<&mut Tab> {
-        let job = self.job;
-        let t = self.tabs.get_mut(id)?;
-        match job {
-            Some(j) if j.scan_tab() == Some(t.id) => Err(j.busy()),
-            _ => Ok(t),
-        }
+        self.tabs.idle_mut(id, self.job)
     }
 
     /// A fresh state for another process (or none): one empty tab, no watch list, no
@@ -314,7 +435,7 @@ impl State {
         }
         Self {
             target,
-            watch: self.watch.cleared(),
+            list: self.list.cleared(),
             pointers: std::mem::take(&mut self.pointers),
             ..Self::default()
         }
@@ -389,48 +510,62 @@ pub struct ProcessStatus {
     pub alive: bool,
 }
 
+/// A search tab, as status lists it.
 #[derive(Serialize)]
-pub struct TabInfo {
+#[serde(rename_all = "camelCase")]
+pub struct TabStatus {
     pub id: u32,
+    /// The user's label; empty shows the default.
     pub name: String,
     #[serde(rename = "type")]
     pub ty: Option<ValueType>,
     pub count: u64,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Status {
-    /// The tab the rest of the fields describe.
-    pub tab: u32,
-    pub tabs: Vec<TabInfo>,
-    /// The tab whose scan is running.
-    pub scanning_tab: Option<u32>,
-    pub process: Option<ProcessStatus>,
-    /// The attached process is stopped (Pause).
-    pub paused: bool,
-    pub scanning: bool,
-    pub progress: f64,
-    pub count: u64,
-    #[serde(rename = "type")]
-    pub ty: Option<ValueType>,
     pub aligned: bool,
     pub scans: u32,
     pub can_undo: bool,
     pub can_compare_first: bool,
     /// Names of the saved scans.
     pub saved: Vec<String>,
-    pub error: Option<String>,
-    pub duration_ms: u64,
-    /// The running job: `scan`, `pointers`, `trace` or `preset`.
-    pub job: Option<&'static str>,
-    /// The running pointer job's step: `map` (reading memory), `paths` or `rescan`.
-    pub phase: Option<&'static str>,
+    /// How the last scan ended.
+    #[serde(flatten)]
+    pub outcome: Outcome,
+    /// The last save or load of a results file, until the next scan.
+    pub file: Option<FileOutcome>,
+}
+
+#[derive(Serialize)]
+pub struct Status {
+    pub process: Option<ProcessStatus>,
+    /// The attached process is stopped (Pause).
+    pub paused: bool,
+    /// The running job; one runs at a time.
+    pub job: Option<JobStatus>,
+    /// Every search tab.
+    pub tabs: Vec<TabStatus>,
+    /// Every pointer tab; absent without the `pointers` feature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pointers: Option<Vec<PointerStatus>>,
     /// The enabled features, in a fixed order.
-    pub features: Vec<&'static str>,
-    /// Absent without the `pointers` feature.
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    pub pointers: Option<PointersStatus>,
+    pub features: Vec<String>,
+}
+
+impl Tab {
+    fn status(&self) -> TabStatus {
+        let s = self.summary;
+        TabStatus {
+            id: self.id,
+            name: self.name.clone(),
+            ty: s.map(|s| s.ty),
+            count: s.map_or(0, |s| s.count),
+            aligned: s.is_none_or(|s| s.aligned),
+            scans: s.map_or(0, |s| s.scans),
+            can_undo: self.undo.is_some(),
+            can_compare_first: self.first.is_some(),
+            saved: self.saved.iter().map(|(n, _)| n.clone()).collect(),
+            outcome: self.outcome.clone(),
+            file: self.file.clone(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -454,10 +589,22 @@ pub struct Item {
     pub previous: String,
 }
 
+/// A page of a list: `items` from place `offset` of `total`. Every paged route answers so.
 #[derive(Serialize)]
-pub struct Page {
+pub struct Page<T> {
     pub total: u64,
-    pub items: Vec<Item>,
+    pub offset: u64,
+    pub items: Vec<T>,
+}
+
+impl<T> Page<T> {
+    pub fn empty(offset: u64) -> Self {
+        Self {
+            total: 0,
+            offset,
+            items: Vec::new(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -472,16 +619,21 @@ fn read_value(mem: &dyn Memory, addr: u64, ty: ValueType, size: usize) -> Option
 }
 
 impl Engine {
-    pub fn new(host: Arc<dyn Host>, workers: usize, reserve: u64) -> Arc<Self> {
-        Self::with_meminfo(host, workers, reserve, mem_available)
+    pub fn new(host: Arc<dyn Host>, config: Config) -> Arc<Self> {
+        Self::with_meminfo(host, config, mem_available)
     }
 
     pub fn with_meminfo(
         host: Arc<dyn Host>,
-        workers: usize,
-        reserve: u64,
+        config: Config,
         mem_available: fn() -> Option<u64>,
     ) -> Arc<Self> {
+        let Config {
+            workers,
+            reserve,
+            features,
+            data,
+        } = config;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers.max(1))
             .thread_name(|i| format!("scan-{i}"))
@@ -494,24 +646,20 @@ impl Engine {
             reserve,
             mem_available,
             state: Mutex::default(),
-            data: std::sync::OnceLock::new(),
-            unity_on: std::sync::atomic::AtomicBool::new(true),
-            asset_engines: Mutex::new(crate::engines::ALL.iter().collect()),
+            features,
+            data: data.filter(|_| features.has(Feature::Files)),
+            asset_engines: Mutex::new(crate::engines::enabled(features)),
+            sessions: Default::default(),
         })
     }
 
-    pub fn set_data_dir(&self, dir: std::path::PathBuf) {
-        let _ = self.data.set(dir);
+    /// The features this daemon serves.
+    pub fn features(&self) -> Features {
+        self.features
     }
 
-    /// Switches named locations and IL2CPP detection on or off (the `unity` feature);
-    /// takes effect at the next attach.
-    pub fn set_unity(&self, on: bool) {
-        self.unity_on
-            .store(on, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// The asset engines to try on an IL2CPP game, by their features.
+    /// Replaces the asset engines tried on an IL2CPP game (tests' fake engines).
+    #[cfg(test)]
     pub fn set_asset_engines(&self, engines: Vec<&'static crate::engines::AssetEngine>) {
         *self.asset_engines.lock().unwrap() = engines;
     }
@@ -530,15 +678,30 @@ impl Engine {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Resolves `loc`, which may start from a variable or be a named path, in the
+    /// attached process; the lock is held only to take the resolver.
+    fn resolve_expr(&self, loc: &Location) -> Result<(Resolver, u64)> {
+        let r = self.lock().resolver_for([loc])?;
+        let addr = r.address(loc)?;
+        Ok((r, addr))
+    }
+
+    /// An address as a request gives it: `0x...`, `module+offset`, `$var+0x10` or a named
+    /// path, resolved now.
+    fn address(&self, expr: &str) -> Result<(Resolver, u64)> {
+        let loc = Location::parse(expr, &[]).map_err(Error::BadRequest)?;
+        self.resolve_expr(&loc)
+    }
+
     /// Mapped files of the attached process, with the address range each spans.
     pub fn modules(&self) -> Result<Vec<ModuleItem>> {
-        let (mem, name) = {
+        let (mem, name, session) = {
             let st = self.lock();
             let t = st.target()?;
-            (t.mem.clone(), t.name.clone())
+            (t.mem.clone(), t.name.clone(), t.session)
         };
         let mods = Modules::load(&*mem, &name)
-            .map_err(|e| Error::BadRequest(format!("reading the memory map: {e}")))?;
+            .map_err(|e| Error::Failed(format!("reading the memory map: {e}")))?;
         let items = mods
             .list
             .iter()
@@ -549,12 +712,7 @@ impl Engine {
                 end: fmt_addr(m.end),
             })
             .collect();
-        if let Some(t) = self
-            .lock()
-            .target
-            .as_mut()
-            .filter(|t| Arc::ptr_eq(&t.mem, &mem))
-        {
+        if let Ok(t) = self.lock().same_session(session) {
             t.cache_modules(mods);
         }
         Ok(items)
@@ -563,7 +721,7 @@ impl Engine {
     pub fn processes(&self) -> Result<Vec<ProcInfo>> {
         self.host
             .processes()
-            .map_err(|e| Error::BadRequest(format!("listing processes: {e}")))
+            .map_err(|e| Error::Failed(format!("listing processes: {e}")))
     }
 
     pub fn attach(&self, pid: i32) -> Result<(i32, String)> {
@@ -579,79 +737,46 @@ impl Engine {
             .ok()
             .and_then(|ps| ps.into_iter().find(|p| p.pid == pid))
             .map_or_else(|| pid.to_string(), |p| p.name);
+        let quantum = self
+            .asset_engines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.feature == Feature::Quantum);
+        let cell_mem = mem.clone();
         *st = st.released(Some(Target {
             pid,
             name: name.clone(),
+            session: self.sessions.fetch_add(1, Relaxed) + 1,
             mem,
             paused: false,
             modules: None,
             unity: self
-                .unity_on
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .then(|| {
-                    let quantum = self
-                        .asset_engines
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|e| e.feature == Feature::Quantum);
-                    Arc::new(unity::UnityCell::new(pid, quantum))
-                }),
+                .features
+                .has(Feature::Unity)
+                .then(|| Arc::new(unity::UnityCell::new(pid, cell_mem, quantum))),
         }));
         Ok((pid, name))
     }
 
-    /// The process, the scan in progress, and tab `tab`'s results; with the fields of
-    /// `features`.
-    pub fn status(&self, tab: Option<u32>, features: Features) -> Result<Status> {
+    /// The process, the running job, every tab; with the fields of the enabled features.
+    pub fn status(&self) -> Status {
+        let features = self.features;
         let st = self.lock();
-        let t = st.tabs.get(tab)?;
-        let s = t.summary;
-        Ok(Status {
-            tab: t.id,
-            tabs: st
-                .tabs
-                .iter()
-                .map(|t| TabInfo {
-                    id: t.id,
-                    name: t.name.clone(),
-                    ty: t.summary.map(|s| s.ty),
-                    count: t.summary.map_or(0, |s| s.count),
-                })
-                .collect(),
-            scanning_tab: st.job.and_then(Job::scan_tab),
+        Status {
             process: st.target.as_ref().map(|t| ProcessStatus {
                 pid: t.pid,
                 name: t.name.clone(),
                 alive: t.mem.alive(),
             }),
             paused: st.target.as_ref().is_some_and(|t| t.paused),
-            scanning: st.job.is_some_and(|j| j.scan_tab().is_some()),
-            progress: if st.job.is_some() {
-                self.progress.fraction()
-            } else {
-                0.0
-            },
-            count: s.map_or(0, |s| s.count),
-            ty: s.map(|s| s.ty),
-            aligned: s.is_none_or(|s| s.aligned),
-            scans: s.map_or(0, |s| s.scans),
-            can_undo: t.undo.is_some(),
-            can_compare_first: t.first.is_some(),
-            saved: t.saved.iter().map(|(n, _)| n.clone()).collect(),
-            error: t.error.clone(),
-            duration_ms: t.duration_ms,
-            job: st.job.map(Job::name),
-            phase: st.job.and_then(Job::phase).map(|p| match p {
-                Phase::Map => "map",
-                Phase::Paths => "paths",
-                Phase::Rescan => "rescan",
-            }),
-            features: features.names(),
+            job: st.job_status(self.progress.fraction()),
+            tabs: st.tabs.iter().map(Tab::status).collect(),
             pointers: features
                 .has(Feature::Pointers)
-                .then(|| st.pointers.status(st.job)),
-        })
+                .then(|| st.pointers.status()),
+            features: features.names(),
+        }
     }
 
     pub fn add_tab(&self) -> Result<u32> {
@@ -724,7 +849,8 @@ impl Engine {
         if prev.is_none() {
             t.first = None;
         }
-        t.error = None;
+        t.outcome = Outcome::default();
+        t.file = None;
         let job = ScanJob {
             first: t.first.clone(),
             tab: t.id,
@@ -737,7 +863,10 @@ impl Engine {
         };
         self.spawn_job(
             st,
-            Job::Scan { tab: job.tab },
+            Job::Scan {
+                tab: job.tab,
+                file: None,
+            },
             job,
             Self::run_scan,
             |st, job| {
@@ -755,7 +884,7 @@ impl Engine {
         if req.op == scan::Op::Any {
             let regions = mem
                 .regions()
-                .map_err(|e| Error::BadRequest(format!("reading the memory map: {e}")))?;
+                .map_err(|e| Error::Failed(format!("reading the memory map: {e}")))?;
             let need = scan::snapshot_cost(&regions, req);
             if need > budget {
                 return Err(Error::BadRequest(format!(
@@ -781,12 +910,7 @@ impl Engine {
             tab,
         } = job;
         let started = Instant::now();
-        let ctx = Ctx {
-            mem: &*mem,
-            pool: &self.pool,
-            progress: &self.progress,
-            budget,
-        };
+        let ctx = self.ctx(&*mem, budget);
         let paused = if req.pause {
             Some(Paused::new(&*mem))
         } else {
@@ -794,33 +918,33 @@ impl Engine {
         };
         let mut undo = None;
         let mut kept_first = first.clone();
-        let (results, error) = match prev {
+        let (results, err, stop_message) = match prev {
             None => match scan::first_scan_set(&ctx, &req) {
                 Ok(r) => {
                     kept_first = self.fits(r.cost()).then(|| Arc::new(r.clone()));
-                    (Some(r), None)
+                    (Some(r), None, "stopped")
                 }
-                Err(e) => (None, Some(e.to_string())),
+                Err(e) => (None, Some(e), "stopped"),
             },
             Some(mut r) => {
                 if keep_undo {
                     undo = Some(r.clone());
                 }
-                let err = scan::rescan_set(&ctx, &req, &mut r, base.as_deref())
-                    .err()
-                    .map(|e| match e {
-                        ScanError::Cancelled => {
-                            "stopped before the end; run the same search again to finish it".into()
-                        }
-                        e => e.to_string(),
-                    });
-                (Some(r), err)
+                let err = scan::rescan_set(&ctx, &req, &mut r, base.as_deref()).err();
+                (
+                    Some(r),
+                    err,
+                    "stopped before the end; run the same search again to finish it",
+                )
             }
         };
-        let error = match paused {
-            Some(Err(e)) => error.or(Some(format!(
-                "could not pause the game ({e}); it kept running during the scan"
-            ))),
+        let mut outcome = Outcome::ended(started, err, Some(stop_message));
+        match paused {
+            Some(Err(e)) => {
+                outcome.error.get_or_insert_with(|| {
+                    format!("could not pause the game ({e}); it kept running during the scan")
+                });
+            }
             // Resumes the game before the results are published, unless the user paused
             // it meanwhile.
             p => {
@@ -829,9 +953,8 @@ impl Engine {
                 } else {
                     drop(p);
                 }
-                error
             }
-        };
+        }
         let mut st = guard.finish();
         // The tab cannot be closed, nor the process changed, while its scan runs.
         let Ok(t) = st.idle_tab(Some(tab)) else {
@@ -841,12 +964,7 @@ impl Engine {
         t.results = results;
         t.undo = undo;
         t.first = kept_first;
-        t.error = error;
-        t.duration_ms = started.elapsed().as_millis() as u64;
-    }
-
-    pub fn stop(&self) {
-        self.progress.cancel();
+        t.outcome = outcome;
     }
 
     /// Drops tab `tab`'s results, history and saved scans; its label stays.
@@ -863,12 +981,7 @@ impl Engine {
 
     /// Keeps a named copy of the current results to compare later scans with.
     pub fn save_scan(&self, tab: Option<u32>, name: &str) -> Result<()> {
-        let name = name.trim();
-        if name.is_empty() || name.chars().count() > 40 {
-            return Err(Error::BadRequest(
-                "give the saved scan a name of 1 to 40 characters".into(),
-            ));
-        }
+        let name = required_name(name, "saved scan")?;
         let mut st = self.lock();
         let t = st.idle_tab(tab)?;
         let r = t
@@ -882,11 +995,12 @@ impl Engine {
             )));
         }
         let copy = Arc::new(r.clone());
-        t.saved.retain(|(n, _)| n != name);
-        t.saved.push((name.to_string(), copy));
+        t.saved.retain(|(n, _)| *n != name);
+        t.saved.push((name, copy));
         Ok(())
     }
 
+    /// Allowed while the tab's scan runs: a scan comparing with it holds its own reference.
     pub fn delete_saved(&self, tab: Option<u32>, name: &str) -> Result<()> {
         let mut st = self.lock();
         let t = st.tabs.get_mut(tab)?;
@@ -907,7 +1021,8 @@ impl Engine {
         })?;
         t.summary = Some(summarize(&prev));
         t.results = Some(prev);
-        t.error = None;
+        t.outcome = Outcome::default();
+        t.file = None;
         Ok(())
     }
 
@@ -916,12 +1031,17 @@ impl Engine {
     /// game and puts back the code catchers patched (a hook left behind keeps running
     /// stubs in the game, and a later install would hook the hook).
     pub fn shutdown(&self) {
-        self.stop();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        self.stop(None);
+        // Longer than find what writes may take to let go of the game's threads (2 s), so
+        // the catchers' removal below can attach; shorter than the 5 s the plugin waits.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while self.lock().job.is_some() && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let mut st = self.lock();
+        if let Some(j) = st.job {
+            eprintln!("dowserd: the {} job did not end in time", j.name());
+        }
         *st = st.released(None);
     }
 
@@ -932,16 +1052,13 @@ impl Engine {
         Ok(())
     }
 
-    pub fn results(&self, tab: Option<u32>, offset: u64, limit: usize) -> Result<Page> {
+    pub fn results(&self, tab: Option<u32>, offset: u64, limit: usize) -> Result<Page<Item>> {
         let (mem, mods, total, page) = {
             let mut st = self.lock();
             st.target()?;
             let t = st.idle_tab(tab)?;
             let Some(r) = &t.results else {
-                return Ok(Page {
-                    total: 0,
-                    items: Vec::new(),
-                });
+                return Ok(Page::empty(offset));
             };
             let (total, page) = (r.count(), r.page(offset, limit));
             let t = st.target_mut()?;
@@ -963,15 +1080,20 @@ impl Engine {
                 previous: format_bytes(ty, &prev),
             })
             .collect();
-        Ok(Page { total, items })
+        Ok(Page {
+            total,
+            offset,
+            items,
+        })
     }
 
+    /// Writes `value` at `address`: `0x...`, `module+offset`, `$var` or a named path.
     pub fn write(&self, address: &str, ty: ValueType, value: &str) -> Result<()> {
-        let addr = parse_addr(address)?;
         let bytes = parse_bytes(ty, value).map_err(Error::BadRequest)?;
+        let (r, addr) = self.address(address)?;
         // Under the lock, so a write racing a detach never reaches the released game.
-        let st = self.lock();
-        st.target()?
+        let mut st = self.lock();
+        st.same_session(r.session)?
             .mem
             .write_at(addr, &bytes)
             .map_err(|e| Error::BadRequest(format!("writing {}: {e}", fmt_addr(addr))))

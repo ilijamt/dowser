@@ -1,20 +1,19 @@
 //! Feature `unity`: the classes of an IL2CPP game (`il2cpp.rs`), by name.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Engine, Error, Result, fmt_addr};
-use crate::il2cpp::{Change, ClassName, Dict, Il2cpp, Shape};
+use super::{Engine, Error, Page, Result, fmt_addr};
+use crate::il2cpp::{Change, ClassName, Dict, Il2cpp, Shape, step_name};
 use crate::location::{Location, NamePath, Names};
-use crate::maps::RegionFilter;
-use crate::memory::{Memory, Paused};
+use crate::memory::Memory;
 use crate::modules::Modules;
-use crate::scan::{self, Ctx, Progress};
 
 mod browse;
+mod copies;
 mod instances;
 pub use browse::{BrowseEdit, ListAction, ListEdit};
 pub use instances::MAX_INSTANCES;
@@ -29,19 +28,14 @@ pub struct Unity {
     by_full: HashMap<String, usize>,
     by_name: HashMap<String, Option<usize>>,
     /// The asset engine (`engines`), detected on first use; its error otherwise.
-    assets: Mutex<Option<std::result::Result<Arc<dyn crate::engines::Assets>, String>>>,
+    assets: Mutex<Option<std::result::Result<Arc<crate::engines::Assets>, String>>>,
+    /// Recent scans of writable memory (`copies`).
+    hits: copies::Hits,
 }
 
 impl Unity {
     fn new(pid: i32, il: Il2cpp, mem: &dyn Memory, quantum: bool) -> Self {
-        let names: Vec<ClassName> = (0..il.count)
-            .map(|i| {
-                il.name(mem, i).unwrap_or(ClassName {
-                    namespace: String::new(),
-                    name: "?".into(),
-                })
-            })
-            .collect();
+        let names = il.names(mem);
         let mut by_full = HashMap::new();
         let mut by_name: HashMap<String, Option<usize>> = HashMap::new();
         for (i, n) in names.iter().enumerate() {
@@ -61,6 +55,7 @@ impl Unity {
             by_full,
             by_name,
             assets: Mutex::new(None),
+            hits: Default::default(),
         }
     }
 
@@ -79,6 +74,7 @@ const RETRY: Duration = Duration::from_secs(5);
 
 enum CellState {
     Empty,
+    Detecting,
     Found(Arc<Unity>),
     Failed(String, Instant),
 }
@@ -89,7 +85,9 @@ pub struct UnityCell {
     pid: i32,
     /// Photon Quantum's component steps in named paths (feature `quantum`).
     quantum: bool,
-    state: Mutex<CellState>,
+    mem: Arc<dyn Memory>,
+    /// The state, and a signal when a detection ends.
+    state: Arc<(Mutex<CellState>, Condvar)>,
 }
 
 impl std::fmt::Debug for UnityCell {
@@ -98,44 +96,109 @@ impl std::fmt::Debug for UnityCell {
     }
 }
 
+/// Reads the IL2CPP data of the game whose `GameAssembly` module is `ga`.
+fn detect_unity(
+    pid: i32,
+    quantum: bool,
+    mem: &dyn Memory,
+    ga: Option<&crate::modules::Module>,
+) -> std::result::Result<Arc<Unity>, String> {
+    let ga = ga.ok_or("not a Unity IL2CPP game (no GameAssembly.dll or GameAssembly.so)")?;
+    let regions = mem
+        .regions()
+        .map_err(|e| format!("reading the memory map: {e}"))?;
+    let il = Il2cpp::detect(mem, &regions, ga)?;
+    Ok(Arc::new(Unity::new(pid, il, mem, quantum)))
+}
+
 impl UnityCell {
-    pub(super) fn new(pid: i32, quantum: bool) -> Self {
+    pub(super) fn new(pid: i32, mem: Arc<dyn Memory>, quantum: bool) -> Self {
         Self {
             pid,
             quantum,
-            state: Mutex::new(CellState::Empty),
+            mem,
+            state: Arc::new((Mutex::new(CellState::Empty), Condvar::new())),
         }
     }
 
-    fn get(&self, mem: &dyn Memory, mods: &Modules) -> std::result::Result<Arc<Unity>, String> {
-        let mut st = self.state.lock().unwrap();
-        match &*st {
-            CellState::Found(u) => return Ok(u.clone()),
-            CellState::Failed(e, at) if at.elapsed() < RETRY => return Err(e.clone()),
-            _ => {}
+    /// Runs a detection and stores its outcome; the state is `Detecting` meanwhile.
+    fn run(
+        state: &(Mutex<CellState>, Condvar),
+        found: impl FnOnce() -> std::result::Result<Arc<Unity>, String>,
+    ) -> std::result::Result<Arc<Unity>, String> {
+        /// Wakes the waiters however the detection ends, so a panic leaves none waiting.
+        struct Done<'a>(&'a (Mutex<CellState>, Condvar));
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                let mut st = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*st, CellState::Detecting) {
+                    *st = CellState::Failed("the detection stopped".into(), Instant::now());
+                }
+                self.0.1.notify_all();
+            }
         }
-        let found = (|| {
-            let ga = mods
-                .game_assembly()
-                .ok_or("not a Unity IL2CPP game (no GameAssembly.dll or GameAssembly.so)")?;
-            let regions = mem
-                .regions()
-                .map_err(|e| format!("reading the memory map: {e}"))?;
-            let il = Il2cpp::detect(mem, &regions, ga)?;
-            Ok::<_, String>(Arc::new(Unity::new(self.pid, il, mem, self.quantum)))
-        })();
-        *st = match &found {
+        let _done = Done(state);
+        let found = found();
+        *state.0.lock().unwrap() = match &found {
             Ok(u) => CellState::Found(u.clone()),
             Err(e) => CellState::Failed(e.clone(), Instant::now()),
         };
         found
     }
+
+    /// For the Unity routes: detects (again, once the last failure is old enough), or
+    /// waits for the detection in progress.
+    fn get(&self, mods: &Modules) -> std::result::Result<Arc<Unity>, String> {
+        let (lock, done) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        loop {
+            match &*st {
+                CellState::Found(u) => return Ok(u.clone()),
+                CellState::Failed(e, at) if at.elapsed() < RETRY => return Err(e.clone()),
+                CellState::Detecting => st = done.wait(st).unwrap(),
+                _ => break,
+            }
+        }
+        *st = CellState::Detecting;
+        drop(st);
+        Self::run(&self.state, || {
+            detect_unity(self.pid, self.quantum, &*self.mem, mods.game_assembly())
+        })
+    }
+
+    /// For named locations, which the freezer resolves too: the first detection runs
+    /// here, a retry after a failure on a thread of its own, and a detection in progress
+    /// is never waited for (the location does not resolve meanwhile).
+    fn for_names(&self, mods: &Modules) -> Option<Arc<Unity>> {
+        let mut st = self.state.0.lock().unwrap();
+        match &*st {
+            CellState::Found(u) => return Some(u.clone()),
+            CellState::Empty => {
+                *st = CellState::Detecting;
+                drop(st);
+                return Self::run(&self.state, || {
+                    detect_unity(self.pid, self.quantum, &*self.mem, mods.game_assembly())
+                })
+                .ok();
+            }
+            CellState::Failed(_, at) if at.elapsed() >= RETRY => {}
+            _ => return None,
+        }
+        *st = CellState::Detecting;
+        drop(st);
+        let (pid, quantum, mem) = (self.pid, self.quantum, self.mem.clone());
+        let (state, ga) = (self.state.clone(), mods.game_assembly().cloned());
+        std::thread::spawn(move || {
+            Self::run(&state, || detect_unity(pid, quantum, &*mem, ga.as_ref())).ok();
+        });
+        None
+    }
 }
 
 impl UnityCell {
-    /// The IL2CPP data when already found; never detects, never waits.
+    /// The IL2CPP data when already found; never detects.
     pub(super) fn detected(&self) -> Option<Arc<Unity>> {
-        match &*self.state.try_lock().ok()? {
+        match &*self.state.0.lock().unwrap() {
             CellState::Found(u) => Some(u.clone()),
             _ => None,
         }
@@ -149,22 +212,21 @@ impl Unity {
         if let Some(n) = self.il.class_full_name(mem, a) {
             return Some((n, true));
         }
-        let k = crate::location::read_ptr(mem, a, 8)?;
+        let k = crate::il2cpp::read_ptr(mem, a)?;
         Some((self.il.class_full_name(mem, k)?, false))
     }
 }
 
 impl Names for UnityCell {
     fn resolve(&self, mem: &dyn Memory, modules: &Modules, path: &NamePath) -> Option<u64> {
-        let u = self.get(mem, modules).ok()?;
-        u.il.walk_with(mem, path, |c| u.class_index(c), &|key| u.asset_slot(key))
-            .map(|s| s.addr)
+        let u = self.for_names(modules)?;
+        u.il.resolve_path(mem, path, &*u).ok().map(|w| w.slot.addr)
     }
 }
 
 impl Unity {
     /// The asset engine, once detected; never waits for a detection in progress.
-    fn detected_assets(&self) -> Option<Arc<dyn crate::engines::Assets>> {
+    fn detected_assets(&self) -> Option<Arc<crate::engines::Assets>> {
         self.assets
             .try_lock()
             .ok()?
@@ -173,17 +235,35 @@ impl Unity {
             .ok()
             .cloned()
     }
+}
 
-    /// Where a path `@key` starts: the slot holding the asset's object.
-    fn asset_slot(&self, key: &str) -> Option<crate::il2cpp::Slot> {
-        let a = self.detected_assets()?;
-        let (addr, ty) = a.slot(crate::engines::find(&*a, key).ok()?)?;
-        Some(crate::il2cpp::Slot {
-            addr,
-            ty,
-            ..Default::default()
-        })
+/// Asset roots only once the asset engine is detected: resolving never waits for it.
+impl crate::il2cpp::Roots for Unity {
+    fn class_index(&self, name: &str) -> Option<usize> {
+        Unity::class_index(self, name)
     }
+
+    fn asset(&self, key: &str) -> std::result::Result<crate::il2cpp::Slot, String> {
+        let a = self
+            .detected_assets()
+            .ok_or("the asset engine is not detected yet")?;
+        asset_slot(&a, key)
+    }
+}
+
+/// Where a path `@key` starts: the slot holding the asset's object.
+fn asset_slot(
+    a: &crate::engines::Assets,
+    key: &str,
+) -> std::result::Result<crate::il2cpp::Slot, String> {
+    let (addr, ty) = a
+        .slot(a.find(key)?)
+        .ok_or_else(|| format!("the asset {key} has no object to start at"))?;
+    Ok(crate::il2cpp::Slot {
+        addr,
+        ty,
+        ..Default::default()
+    })
 }
 
 /// Whether a location starts at an engine asset (`@name`), also through a variable.
@@ -215,10 +295,13 @@ pub struct ClassItem {
     pub address: Option<String>,
 }
 
-#[derive(Serialize)]
-pub struct ClassPage {
-    pub total: usize,
-    pub items: Vec<ClassItem>,
+/// The page of `all` from `offset`, at most `limit` long.
+pub(crate) fn page_of<T>(all: Vec<T>, offset: usize, limit: usize) -> Page<T> {
+    Page {
+        total: all.len() as u64,
+        offset: offset as u64,
+        items: all.into_iter().skip(offset).take(limit).collect(),
+    }
 }
 
 #[derive(Serialize)]
@@ -227,7 +310,7 @@ pub struct FieldItem {
     pub name: String,
     pub r#type: String,
     /// dowser's type for an address list entry, when the field maps onto one.
-    pub value_type: Option<&'static str>,
+    pub value_type: Option<crate::value::ValueType>,
     /// Hex; from the object's start, or from the static storage.
     pub offset: String,
     pub r#static: bool,
@@ -281,7 +364,7 @@ impl Engine {
             (t.mem.clone(), cell, mods)
         };
         // Without the engine lock: the first time it reads megabytes of the game's data.
-        let u = cell.get(&*mem, &mods).map_err(Error::BadRequest)?;
+        let u = cell.get(&mods).map_err(Error::BadRequest)?;
         Ok((mem, u, mods))
     }
 
@@ -307,7 +390,7 @@ impl Engine {
         all: bool,
         offset: usize,
         limit: usize,
-    ) -> Result<ClassPage> {
+    ) -> Result<Page<ClassItem>> {
         let (mem, u, _) = self.unity()?;
         let entries = u.il.entries(&*mem);
         let q = q.to_lowercase();
@@ -327,16 +410,31 @@ impl Engine {
             .take(limit)
             .map(|(_, i)| item(&u, &entries, i))
             .collect();
-        Ok(ClassPage { total, items })
+        Ok(Page {
+            total: total as u64,
+            offset: offset as u64,
+            items,
+        })
     }
 
-    pub fn unity_class(&self, index: usize) -> Result<ClassView> {
+    /// The class a route names: its table index, or `Namespace.Name` (a bare name when only
+    /// one class has it).
+    pub(super) fn class_ref(u: &Unity, class: &str) -> Result<usize> {
+        let class = class.trim();
+        class
+            .parse::<usize>()
+            .ok()
+            .filter(|&i| i < u.il.count)
+            .or_else(|| u.class_index(class))
+            .ok_or_else(|| Error::NotFound(format!("no class {class}")))
+    }
+
+    /// Class `class`: a table index or a name.
+    pub fn unity_class(&self, class: &str) -> Result<ClassView> {
         let (mem, u, mods) = self.unity()?;
-        if index >= u.il.count {
-            return Err(Error::BadRequest(format!("no class {index}")));
-        }
+        let index = Self::class_ref(&u, class)?;
         let c = u.il.class(&*mem, index).ok_or_else(|| {
-            Error::BadRequest(format!(
+            Error::Conflict(format!(
                 "{} is not loaded yet: the game has not used it",
                 u.names[index].full()
             ))
@@ -347,7 +445,10 @@ impl Engine {
             namespace: c.name.namespace,
             name: c.name.name,
             address: fmt_addr(c.address),
-            parent: c.parent.map(|(i, _)| item(&u, &entries, i)),
+            parent: c
+                .parent
+                .and_then(|p| entries.iter().position(|&e| e == p))
+                .map(|i| item(&u, &entries, i)),
             static_fields: (c.static_fields != 0).then(|| fmt_addr(c.static_fields)),
             fields: c
                 .fields
@@ -419,17 +520,18 @@ pub struct ShapeView {
 #[serde(rename_all = "camelCase")]
 pub struct DictEntry {
     pub index: usize,
-    /// Each part as a number.
+    /// The key's parts, each as a number.
     pub key: Vec<String>,
     pub text: String,
     /// The asset a key that is an asset id names (its title, else its name), from the
     /// asset engine.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asset: Option<String>,
-    /// One number, when the value is one.
-    pub value: Option<String>,
+    /// The value's parts, each as a number (none when it is not made of numbers).
+    pub value: Vec<String>,
     pub value_text: String,
-    /// From `at` to this entry's value, for an address list entry.
+    /// From the field holding the dictionary to this entry's value, for an address list
+    /// entry.
     pub offsets: Vec<String>,
 }
 
@@ -446,8 +548,9 @@ pub struct DictView {
     pub value: ShapeView,
     /// The entries that match the filter.
     pub total: usize,
+    pub offset: usize,
     /// One page of them (all without a limit), each with its index among all entries.
-    pub entries: Vec<DictEntry>,
+    pub items: Vec<DictEntry>,
     /// The names of the key's enum (its first part with names) that no entry has, the
     /// other parts 0, that match the filter.
     pub missing: Vec<Choice>,
@@ -472,21 +575,17 @@ pub enum DictAction {
 
 #[derive(Deserialize)]
 pub struct DictEdit {
-    pub at: String,
+    /// The field holding the dictionary, or a path to it (`at` is the older name).
+    #[serde(alias = "at")]
+    pub path: String,
     pub action: DictAction,
     pub key: Vec<String>,
+    /// The value's parts, missing ones 0.
     #[serde(default)]
-    /// A struct value's parts separated by commas, missing parts 0.
-    pub value: Option<String>,
+    pub value: Option<Vec<String>>,
     /// Also every other copy of the dictionary in memory.
     #[serde(default)]
     pub copies: bool,
-}
-
-#[derive(Serialize)]
-pub struct DictEdited {
-    /// Dictionaries written.
-    pub changed: usize,
 }
 
 fn shape_view(s: &Shape) -> ShapeView {
@@ -512,13 +611,14 @@ fn shape_view(s: &Shape) -> ShapeView {
 }
 
 impl Engine {
-    /// The dictionary whose reference is stored at `at` (an address list expression).
-    fn dict_at(&self, at: &str) -> Result<(Arc<dyn Memory>, Arc<Unity>, Dict)> {
+    /// The dictionary whose reference is stored at `path` (a named path, or an address
+    /// list expression for the field).
+    fn dict_at(&self, path: &str) -> Result<(Arc<dyn Memory>, Arc<Unity>, Dict)> {
         let (_, u, _) = self.unity()?;
-        let loc = Location::parse(at, &[]).map_err(Error::BadRequest)?;
+        let loc = Location::parse(path, &[]).map_err(Error::BadRequest)?;
         let (mem, slot, obj) = if matches!(loc.base, crate::location::Base::Named(_)) {
             // A path may start at the dictionary itself (`@0x...`).
-            self.path_target(at)?
+            self.path_target(path)?
         } else {
             let (mem, slot, _) = self.lock().resolve_expr(&loc)?;
             let obj = crate::il2cpp::read_ptr(&*mem, slot);
@@ -531,13 +631,12 @@ impl Engine {
         Ok((mem, u, d))
     }
 
-    pub fn unity_dict(&self, at: &str, page: &DictPage) -> Result<DictView> {
-        let (mem, u, d) = self.dict_at(at)?;
+    pub fn unity_dict(&self, path: &str, page: &DictPage) -> Result<DictView> {
+        let (mem, u, d) = self.dict_at(path)?;
         let entries = d.entries(&*mem).map_err(Error::BadRequest)?;
-        let one = d.value.parts.len() == 1;
         // A key of one number whose type the asset engine takes for an asset id.
         let assets = (d.key.parts.len() == 1)
-            .then(|| self.assets(&*mem, &u).ok())
+            .then(|| self.assets(&*mem, &u, None).ok())
             .flatten()
             .filter(|a| a.reference(&d.key.name).is_some());
         let asset = |key: &[u8]| {
@@ -587,7 +686,8 @@ impl Engine {
             key: shape_view(&d.key),
             value: shape_view(&d.value),
             total: matching.len(),
-            entries: matching
+            offset: page.offset,
+            items: matching
                 .iter()
                 .skip(page.offset)
                 .take(limit)
@@ -595,13 +695,13 @@ impl Engine {
                     let e = &entries[i];
                     DictEntry {
                         index: i,
-                        key: d.key.numbers(&e.key),
+                        key: d.key.key_parts(&e.key),
                         text: d.key.text(&e.key),
                         asset: asset(&e.key),
-                        value: one.then(|| d.value.numbers(&e.value).remove(0)),
+                        value: d.value.numbers(&e.value),
                         value_text: d.value.text(&e.value),
                         offsets: vec![
-                            format!("0x{:x}", d.entries_field),
+                            format!("0x{:x}", d.entries_field()),
                             format!("0x{:x}", d.value_at(i) - d.array),
                         ],
                     }
@@ -611,63 +711,12 @@ impl Engine {
         })
     }
 
-    /// Every 8-byte-aligned place in writable memory holding `value`, in address order.
-    fn find_u64(&self, mem: &dyn Memory, value: u64) -> Result<Vec<u64>> {
-        let regions = mem
-            .regions()
-            .map_err(|e| Error::BadRequest(format!("reading the memory map: {e}")))?;
-        let chunks = scan::chunks(&regions, &RegionFilter::default(), 8, (0, u64::MAX));
-        let progress = Progress::default();
-        let ctx = Ctx {
-            mem,
-            pool: &self.pool,
-            progress: &progress,
-            budget: u64::MAX,
-        };
-        let want = value.to_le_bytes();
-        let found = scan::walk_chunks(
-            &ctx,
-            &chunks,
-            || (),
-            |_, c, data| {
-                let hits: Vec<u64> = data[..c.owned.min(data.len())]
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, w)| **w == want)
-                    .map(|(i, _)| c.base + 8 * i as u64)
-                    .collect();
-                (hits, 0)
-            },
-        )
-        .map_err(|_| Error::BadRequest("the search stopped".into()))?;
-        Ok(found.into_iter().flatten().collect())
-    }
-
-    /// Other objects of `d`'s class holding the same keys: copies the game keeps of it.
-    fn dict_copies(&self, mem: &dyn Memory, u: &Unity, d: &Dict) -> Result<Vec<u64>> {
-        let keys = d.key_set(&d.entries(mem).map_err(Error::BadRequest)?);
-        let found = self.find_u64(mem, d.klass)?;
-        let mut out: Vec<u64> = found
-            .into_iter()
-            .filter(|&a| a != d.address)
-            .filter(|&a| {
-                u.il.dict(mem, a)
-                    .ok()
-                    .and_then(|c| Some(c.key_set(&c.entries(mem).ok()?)))
-                    .is_some_and(|k| k == keys)
-            })
-            .collect();
-        out.insert(0, d.address);
-        Ok(out)
-    }
-
-    /// Changes the dictionary at `at` (and its copies): every one is planned first, then
+    /// Changes the dictionary at `path` (and its copies): every one is planned first, then
     /// written with the game paused, so a copy that cannot take the change changes nothing.
-    pub fn unity_dict_edit(&self, e: &DictEdit) -> Result<DictEdited> {
-        let (mem, u, d) = self.dict_at(&e.at)?;
-        let value = e.value.as_deref().unwrap_or("");
+    /// `previous` is the value a set or a removal replaced, as parts.
+    pub fn unity_dict_edit(&self, e: &DictEdit) -> Result<browse::Edited<Vec<String>>> {
+        let (mem, u, d) = self.dict_at(&e.path)?;
+        let value = e.value.as_deref().unwrap_or(&[]);
         let change = match e.action {
             DictAction::Set => Change::Set { key: &e.key, value },
             DictAction::Add => Change::Add { key: &e.key, value },
@@ -682,47 +731,34 @@ impl Engine {
         } else {
             vec![d.address]
         };
-        let st = self.lock();
-        st.idle()?;
-        let t = st.target()?;
-        if t.pid != u.pid {
-            return Err(Error::Conflict("the process changed".into()));
-        }
-        let _paused = if t.paused {
-            None
-        } else {
-            Some(
-                Paused::new(&*mem)
-                    .map_err(|e| Error::BadRequest(format!("pausing {}: {e}", t.name)))?,
-            )
-        };
+        let mut previous = None;
         // Read again with the game stopped: it may have changed them meanwhile.
-        let mut plans = Vec::new();
-        for &a in &targets {
-            let c = u.il.dict(&*mem, a).map_err(Error::BadRequest)?;
-            let entries = c.entries(&*mem).map_err(Error::BadRequest)?;
-            let w = c.plan(&entries, &change).map_err(|m| {
-                Error::BadRequest(if a == d.address {
-                    m
-                } else {
-                    format!("the copy at {}: {m}", fmt_addr(a))
+        let changed = self.paused_writes(&mem, &u, None, |mem| {
+            targets
+                .iter()
+                .map(|&a| {
+                    let c = u.il.dict(mem, a).map_err(Error::BadRequest)?;
+                    let entries = c.entries(mem).map_err(Error::BadRequest)?;
+                    if a == d.address && !matches!(e.action, DictAction::Add) {
+                        previous = c.value_parts(&entries, &e.key);
+                    }
+                    c.plan(&entries, &change).map_err(|m| {
+                        Error::BadRequest(if a == d.address {
+                            m
+                        } else {
+                            format!("the copy at {}: {m}", fmt_addr(a))
+                        })
+                    })
                 })
-            })?;
-            plans.push(w);
-        }
-        for (a, b) in plans.iter().flatten() {
-            mem.write_at(*a, b)
-                .map_err(|e| Error::BadRequest(format!("writing {}: {e}", fmt_addr(*a))))?;
-        }
-        Ok(DictEdited {
-            changed: plans.len(),
-        })
+                .collect()
+        })?;
+        Ok(browse::Edited { changed, previous })
     }
 }
 
-/// Pointers to an object looked at, and owners returned.
+/// Pointers to an object looked at, and owners one page returns.
 const MAX_HITS: usize = 2000;
-const MAX_OWNERS: usize = 100;
+pub const MAX_OWNERS: usize = 100;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -738,43 +774,35 @@ pub struct OwnerView {
     pub path: Option<String>,
 }
 
-/// A field name as a path step: `<Game>k__BackingField` reads `Game`.
-fn step_name(field: &str) -> String {
-    field
-        .strip_prefix('<')
-        .and_then(|r| r.strip_suffix(">k__BackingField"))
-        .unwrap_or(field)
-        .to_string()
-}
-
 impl Engine {
-    /// What holds a pointer to the object at `address`: static fields, array elements and
-    /// object fields, statics first.
-    pub fn unity_owners(&self, address: &str) -> Result<Vec<OwnerView>> {
+    /// What holds a pointer to the object `path` leads to (or the object at an address):
+    /// static fields, array elements and object fields, statics first.
+    pub fn unity_owners(&self, path: &str, offset: usize, limit: usize) -> Result<Page<OwnerView>> {
         use crate::il2cpp::Owner;
-        let obj = super::parse_addr(address)?;
+        let obj = match super::parse_addr(path) {
+            Ok(a) => a,
+            Err(_) => self
+                .path_target(path)?
+                .2
+                .filter(|&o| o != 0)
+                .ok_or_else(|| Error::BadRequest(format!("{path} holds no object")))?,
+        };
         let (mem, u, _) = self.unity()?;
         let mem = &*mem;
         self.lock().idle()?;
-        let hits = self.find_u64(mem, obj)?;
+        let hits = self.words(mem, &u, &[obj])?;
         let statics = u.il.static_ranges(mem);
-        let full = |k: u64| {
-            u.il.class_name_at(mem, k)
-                .map(|(ns, n)| {
-                    if ns.is_empty() {
-                        n
-                    } else {
-                        format!("{ns}.{n}")
-                    }
-                })
-                .unwrap_or_else(|| "?".into())
-        };
-        let mut out: Vec<OwnerView> = Vec::new();
-        for h in hits.into_iter().take(MAX_HITS) {
+        let full = |k: u64| u.il.class_full_name(mem, k).unwrap_or_else(|| "?".into());
+        // Every hit is classified before any is dropped, so a static owner far up in
+        // memory is not lost behind fields that come before it.
+        let mut seen = std::collections::HashSet::new();
+        let mut statics_first: [Vec<OwnerView>; 3] = Default::default();
+        let still = |&(h, _): &(u64, u64)| crate::il2cpp::read_ptr(mem, h) == Some(obj);
+        for (h, _) in hits.into_iter().filter(still).take(MAX_HITS) {
             let Some(o) = u.il.owner_of(mem, h, &statics) else {
                 continue;
             };
-            let view = match o {
+            let (rank, view) = match o {
                 Owner::Static { class, field } => {
                     let name = full(class);
                     // Only a class the path syntax can name (one in the table).
@@ -783,52 +811,92 @@ impl Engine {
                         .and_then(|i| u.il.class_ptr(mem, i))
                         .filter(|&k| k == class)
                         .map(|_| format!("{name}::{}", step_name(&field)));
-                    OwnerView {
+                    let view = OwnerView {
                         kind: "static",
                         class: name,
                         object: None,
                         step: format!(".{}", step_name(&field)),
                         path,
-                    }
+                    };
+                    (0, view)
                 }
                 Owner::Field {
                     object,
                     class,
                     field,
-                } => OwnerView {
-                    kind: "field",
-                    class: full(class),
-                    object: Some(fmt_addr(object)),
-                    step: format!(".{}", step_name(&field)),
-                    path: None,
-                },
+                } => (
+                    1,
+                    OwnerView {
+                        kind: "field",
+                        class: full(class),
+                        object: Some(fmt_addr(object)),
+                        step: format!(".{}", step_name(&field)),
+                        path: None,
+                    },
+                ),
                 Owner::Element {
                     array,
                     class,
                     index,
-                } => OwnerView {
-                    kind: "element",
-                    class: full(class),
-                    object: Some(fmt_addr(array)),
-                    step: format!("[{index}]"),
-                    path: None,
-                },
+                } => (
+                    2,
+                    OwnerView {
+                        kind: "element",
+                        class: full(class),
+                        object: Some(fmt_addr(array)),
+                        step: format!("[{index}]"),
+                        path: None,
+                    },
+                ),
             };
-            if !out
-                .iter()
-                .any(|x| x.object == view.object && x.step == view.step && x.class == view.class)
-            {
-                out.push(view);
-            }
-            if out.len() >= MAX_OWNERS {
-                break;
+            if seen.insert((view.object.clone(), view.step.clone(), view.class.clone())) {
+                statics_first[rank].push(view);
             }
         }
-        out.sort_by_key(|o| match o.kind {
-            "static" => 0,
-            "field" => 1,
-            _ => 2,
-        });
-        Ok(out)
+        let all: Vec<OwnerView> = statics_first.into_iter().flatten().collect();
+        Ok(page_of(all, offset, limit.min(MAX_OWNERS)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::il2cpp::fake_dict::game;
+
+    #[test]
+    fn named_locations_never_wait_for_a_detection() {
+        let (mem, ga) = game();
+        let mods = Modules {
+            list: vec![ga],
+            ptr_size: 8,
+            ..Modules::default()
+        };
+        let cell = UnityCell::new(1, Arc::new(mem), false);
+        *cell.state.0.lock().unwrap() = CellState::Detecting;
+        assert!(cell.for_names(&mods).is_none(), "one is in progress");
+        *cell.state.0.lock().unwrap() = CellState::Failed("not yet".into(), Instant::now());
+        assert!(cell.for_names(&mods).is_none(), "failed a moment ago");
+        assert_eq!(cell.get(&mods).err().as_deref(), Some("not yet"));
+        // An old failure is retried on a thread of its own; the routes wait for it.
+        *cell.state.0.lock().unwrap() = CellState::Failed("not yet".into(), Instant::now() - RETRY);
+        assert!(cell.for_names(&mods).is_none());
+        assert!(cell.get(&mods).is_ok());
+        assert!(cell.for_names(&mods).is_some());
+        assert!(cell.detected().is_some());
+    }
+
+    #[test]
+    fn the_first_detection_runs_where_it_is_asked() {
+        let (mem, ga) = game();
+        let cell = UnityCell::new(1, Arc::new(mem), false);
+        let none = Modules::default();
+        assert!(cell.for_names(&none).is_none(), "no GameAssembly");
+        let mods = Modules {
+            list: vec![ga],
+            ..Modules::default()
+        };
+        assert!(cell.for_names(&mods).is_none(), "remembered for a while");
+        let cell = UnityCell::new(1, cell.mem.clone(), false);
+        assert!(cell.for_names(&mods).is_some(), "found at once");
     }
 }

@@ -2,11 +2,13 @@
 import { computed, ref, watch } from 'vue'
 import Button from 'openvue/button'
 import Checkbox from 'openvue/checkbox'
-import Message from 'openvue/message'
 import MultiSelect from 'openvue/multiselect'
-import { api, errorText, type UnityClassItem, type UnityField, type UnityInstance } from '../api'
+import { unityApi, type UnityClassItem, type UnityField, type UnityInstance } from '../api/unity'
 import { usePending } from '../composables/pending'
+import { useUnityStore } from '../stores/unity'
+import ErrorNote from './ErrorNote.vue'
 import HelpNote from './HelpNote.vue'
+import { count } from '../format'
 
 // The objects of a class in the game's memory, as a table: chosen fields as columns,
 // sortable, each row opening the browser at the object (or at its asset, which follows
@@ -14,13 +16,13 @@ import HelpNote from './HelpNote.vue'
 const props = defineProps<{ index: number; name: string; fields: UnityField[]; parent: UnityClassItem | null }>()
 const emit = defineEmits<{ browse: [path: string]; close: [] }>()
 const { busy, run } = usePending()
+const unity = useUnityStore()
 
 const MAX = 2000
 const chosen = ref<string[]>([])
 const sub = ref(false)
 const items = ref<UnityInstance[]>([])
 const total = ref<number | null>(null)
-const error = ref('')
 // The columns of the last search (the choice may change before the next one).
 const columns = ref<string[]>([])
 
@@ -37,7 +39,7 @@ async function loadInherited() {
     for (let depth = 0; p && p.address && depth < 16; depth++) {
       const full = p.namespace ? `${p.namespace}.${p.name}` : p.name
       if (ROOTS.has(full)) break
-      const c = await api.unityClass(p.index)
+      const c = await unityApi.class(p.index)
       for (const f of c.fields) if (!f.static) out.push({ field: f, from: c.name })
       p = c.parent
     }
@@ -63,7 +65,6 @@ watch(
     total.value = null
     chosen.value = []
     columns.value = []
-    error.value = ''
     inherited.value = []
     void loadInherited()
   },
@@ -72,17 +73,13 @@ watch(
 
 async function find() {
   await run('find', async () => {
-    try {
-      const fields = [...chosen.value]
-      const r = await api.unityInstances(props.index, fields, sub.value)
-      items.value = r.items
-      total.value = r.total
-      // With none chosen the daemon picks the fields that tell objects apart.
-      columns.value = r.columns
-      error.value = ''
-    } catch (e) {
-      error.value = errorText(e)
-    }
+    const fields = [...chosen.value]
+    const r = await unity.call(() => unityApi.instances(props.index, fields, sub.value), 'instances')
+    if (!r) return
+    items.value = r.items
+    total.value = r.total
+    // With none chosen the daemon picks the fields that tell objects apart.
+    columns.value = r.columns
   })
 }
 
@@ -162,9 +159,9 @@ const browsePath = (i: UnityInstance) => (i.asset ? `@${i.asset.id}` : `@${i.add
       <label class="check"><Checkbox v-model="sub" binary /> Also classes deriving from it</label>
       <Button type="submit" label="Find" size="small" outlined :loading="busy('find')" :disabled="busy('find')" />
     </form>
-    <Message v-if="error" severity="error" :closable="false">{{ error }}</Message>
+    <ErrorNote at="instances" />
     <p v-if="total !== null" class="muted small" role="status">
-      {{ total.toLocaleString() }} {{ total === 1 ? 'object' : 'objects' }}<template v-if="items.length < total">, the first {{ items.length.toLocaleString() }} shown</template><template v-if="total >= MAX">; pick a narrower class</template>
+      {{ count(total, 'object') }}<template v-if="items.length < total">, the first {{ items.length.toLocaleString() }} shown</template><template v-if="total >= MAX">; pick a narrower class</template>
     </p>
     <div v-if="items.length" class="table-scroll list">
       <table class="ut">

@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use super::collections::Collections;
 use crate::engines::dotnet_string;
 use crate::il2cpp::{
-    ClassName, Elements, Il2cpp, ListParts, Member, PathExt, Slot, parse_index, read_ptr,
+    ClassName, Elements, Il2cpp, ListParts, MemExt, Member, OBJECT_HEADER, PathExt, Slot,
+    parse_index, read_ptr,
 };
 use crate::memory::Memory;
 
@@ -17,8 +18,6 @@ use crate::memory::Memory;
 /// it never names a real `Il2CppType`.
 const TAG: u64 = 0x8000_0000_0000_0000;
 const ID_MASK: u64 = 0xffff_ffff;
-/// A struct's fields count a boxed object's header in their offsets.
-const HEADER: u64 = 0x10;
 /// More would not be a component storage.
 const MAX_COUNT: u64 = 1 << 20;
 /// Parents followed to tell a frame.
@@ -88,16 +87,6 @@ pub fn detect(names: &[ClassName]) -> Option<Components> {
     )
 }
 
-fn i32_at(mem: &dyn Memory, at: u64) -> Option<i32> {
-    let mut b = [0u8; 4];
-    (mem.read_at(at, &mut b) == 4).then(|| i32::from_le_bytes(b))
-}
-
-fn u16_at(mem: &dyn Memory, at: u64) -> Option<u16> {
-    let mut b = [0u8; 2];
-    (mem.read_at(at, &mut b) == 2).then(|| u16::from_le_bytes(b))
-}
-
 impl Components {
     pub(super) fn class(&self, il: &Il2cpp, mem: &dyn Memory, full: &str) -> Option<u64> {
         il.class_ptr(mem, *self.classes.get(full)?)
@@ -156,7 +145,7 @@ impl Components {
         let cdb = self.class(il, mem, "Quantum.ComponentDataBuffer")?;
         let field = |k: u64, n: &str| {
             let f = il.field_of(mem, k, n)?;
-            Some(((f.offset as u64).checked_sub(HEADER)?, f.ty))
+            Some(((f.offset as u64).checked_sub(OBJECT_HEADER)?, f.ty))
         };
         let off = |n: &str| field(cdb, n).map(|f| f.0);
         let (blocks, blocks_ty) = field(cdb, "_blocksList")?;
@@ -191,12 +180,12 @@ impl Components {
 
     fn buffer(&self, mem: &dyn Memory, l: &Layout, at: u64) -> Option<Buffer> {
         let b = Buffer {
-            count: i32_at(mem, at + l.count)? as u64,
-            stride: i32_at(mem, at + l.stride)? as u64,
+            count: mem.i32_at(at + l.count)? as u64,
+            stride: mem.i32_at(at + l.stride)? as u64,
             blocks: read_ptr(mem, at + l.blocks)?,
-            block_cap: i32_at(mem, at + l.block_cap)? as u64,
+            block_cap: mem.i32_at(at + l.block_cap)? as u64,
             sparse: read_ptr(mem, at + l.sparse)?,
-            sparse_cap: i32_at(mem, at + l.sparse_cap)? as u64,
+            sparse_cap: mem.i32_at(at + l.sparse_cap)? as u64,
         };
         (b.count <= MAX_COUNT && b.block_cap > 0 && b.stride > 0 && b.blocks != 0).then_some(b)
     }
@@ -204,7 +193,7 @@ impl Components {
     /// Entity `e`'s place in the storage; 0 (none) is not one.
     fn dense(&self, mem: &dyn Memory, b: &Buffer, e: u64) -> Option<u64> {
         (b.sparse != 0 && e < b.sparse_cap)
-            .then(|| u16_at(mem, b.sparse + 2 * e))
+            .then(|| mem.u16_at(b.sparse + 2 * e))
             .flatten()
             .map(u64::from)
             .filter(|&d| d != 0 && d < b.count)
@@ -225,7 +214,7 @@ impl Components {
     fn entity_at(&self, mem: &dyn Memory, l: &Layout, b: &Buffer, dense: u64) -> Option<u64> {
         let h = self.block(mem, l, b, dense, l.handles)?;
         let at = h + dense % b.block_cap * l.entity_size + l.entity_index;
-        u64::try_from(i32_at(mem, at)?).ok()
+        u64::try_from(mem.i32_at(at)?).ok()
     }
 
     /// Entity `e`'s component, as a struct slot of its class; `frame` is its context.
@@ -257,7 +246,7 @@ impl Components {
         let bufs = il.field_of(mem, k, "_componentBuffers")?;
         let len = il.field_of(mem, k, "_componentBuffersLength")?;
         let base = read_ptr(mem, obj + bufs.offset as u64).filter(|&p| p != 0)?;
-        let len = i32_at(mem, obj + len.offset as u64)?;
+        let len = mem.i32_at(obj + len.offset as u64)?;
         (i64::from(id) < i64::from(len)).then(|| Slot {
             addr: base + u64::from(id) * l.size,
             ty: TAG | u64::from(id),

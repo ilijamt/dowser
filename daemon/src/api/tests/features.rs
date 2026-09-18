@@ -39,6 +39,8 @@ const ROUTES: &[(&[Feature], &str, &str)] = &[
     ),
     (&[Feature::Trace], "GET", "/api/trace"),
     (&[Feature::Catchers], "POST", "/api/vars/obj/install"),
+    // `GET /api/vars/{name}/hook` answers 404 until a hook is installed; the catcher
+    // test in `tests.rs` covers it.
     (&[Feature::Unity], "GET", "/api/unity"),
     (&[Feature::Unity], "GET", "/api/unity/classes"),
     (&[Feature::Unity], "GET", "/api/unity/classes/0"),
@@ -55,7 +57,7 @@ const ROUTES: &[(&[Feature], &str, &str)] = &[
     (&[Feature::Unity], "GET", "/api/unity/presets"),
     (&[Feature::Unity], "PUT", "/api/unity/presets/p"),
     (&[Feature::Unity], "POST", "/api/unity/presets/p/apply"),
-    (&[Feature::Unity], "GET", "/api/unity/presets/p/apply"),
+    (&[Feature::Unity], "GET", "/api/unity/presets/p/run"),
 ];
 
 /// Every feature this build has.
@@ -84,7 +86,6 @@ async fn features_follow_the_build_and_the_data_folder() {
     let t = setup_data(FakeMemory::new(), Some(dir.to_path_buf()));
     let (_, st) = t.call("GET", "/api/status", None).await;
     assert_eq!(st["features"], json!(expect));
-    assert_eq!(st["pointerTab"], Value::Null);
     assert_eq!(st["pointers"].as_array().unwrap().len(), 1);
 
     // Without --data there is no files feature.
@@ -119,8 +120,8 @@ async fn disabled_features_have_no_routes_nor_status_fields() {
     let (_, st) = t.call("GET", "/api/status", None).await;
     assert_eq!(st["features"], json!([]));
     let st = st.as_object().unwrap();
-    assert!(!st.contains_key("pointers") && !st.contains_key("pointerTab"));
-    assert_eq!(st["phase"], Value::Null);
+    assert!(!st.contains_key("pointers"));
+    assert_eq!(st["job"], Value::Null);
     check_routes(&t, &Feature::ALL).await;
 
     // Pointer lists need both files and pointers.

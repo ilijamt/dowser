@@ -9,9 +9,13 @@ use axum::routing::post;
 use super::{ApiResult, App, no_content};
 
 pub fn routes() -> Router<App> {
-    Router::new()
+    let r = Router::new()
         .route("/vars/{name}/install", post(install))
-        .route("/vars/{name}/uninstall", post(uninstall))
+        .route("/vars/{name}/uninstall", post(uninstall));
+    // Without the debugger nothing can be installed, and the feature is never on.
+    #[cfg(feature = "debugger")]
+    let r = r.route("/vars/{name}/hook", axum::routing::get(hook));
+    r
 }
 
 async fn install(State(app): State<App>, UrlPath(name): UrlPath<String>) -> ApiResult<StatusCode> {
@@ -27,4 +31,12 @@ async fn uninstall(
     app.run(move |e| e.uninstall_catch(&name))
         .await
         .map(no_content)
+}
+
+#[cfg(feature = "debugger")]
+async fn hook(
+    State(app): State<App>,
+    UrlPath(name): UrlPath<String>,
+) -> ApiResult<axum::Json<crate::engine::HookCode>> {
+    app.run(move |e| e.catch_hook(&name)).await.map(axum::Json)
 }

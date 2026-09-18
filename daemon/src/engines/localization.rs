@@ -8,10 +8,10 @@
 use std::collections::HashMap;
 
 use super::{Asset, Game, dotnet_string};
-use crate::il2cpp::{Il2cpp, read_ptr};
+use crate::il2cpp::{Il2cpp, MemExt, OBJECT_HEADER, read_ptr};
 use crate::memory::Memory;
 
-const STRING_TABLE: &str = "UnityEngine.Localization.Tables.StringTable";
+pub const STRING_TABLE: &str = "UnityEngine.Localization.Tables.StringTable";
 const LOCALE: &str = "UnityEngine.Localization.LocaleIdentifier";
 /// Larger tables are not text tables.
 const MAX_ENTRIES: u64 = 1 << 20;
@@ -143,7 +143,7 @@ pub fn read(g: &Game) -> Result<Strings, String> {
     let code_at = (g.class)(LOCALE)
         .and_then(|i| il.class_ptr(mem, i))
         .and_then(|l| il.field_of(mem, l, "m_Code"))
-        .map_or(0, |f| (f.offset as u64).saturating_sub(0x10));
+        .map_or(0, |f| (f.offset as u64).saturating_sub(OBJECT_HEADER));
     let mut by_locale: HashMap<String, Vec<(String, String)>> = HashMap::new();
     // Two fields of an entry object, by name (offsets cached by `field_of`).
     let pair = |e: u64, a: &str, b: &str| {
@@ -153,11 +153,8 @@ pub fn read(g: &Game) -> Result<Strings, String> {
             e + il.field_of(mem, k, b)?.offset as u64,
         ))
     };
-    let id_at = |at: u64| {
-        let mut b = [0u8; 8];
-        (mem.read_at(at, &mut b) == 8).then(|| i64::from_le_bytes(b))
-    };
-    for obj in (g.find)(k) {
+    let id_at = |at: u64| mem.i64_at(at);
+    for (obj, _) in (g.find)(&[k]) {
         if read_ptr(mem, obj) != Some(k) {
             continue;
         }
@@ -221,7 +218,7 @@ mod tests {
 
     fn asset(name: &str, kinds: &[&str]) -> Asset {
         Asset {
-            id: "1".into(),
+            id: 1,
             name: name.into(),
             path: String::new(),
             class: String::new(),
@@ -245,7 +242,7 @@ mod tests {
             // A word that only looks like a table: its first table's address, read as data.
             objs.push(objs[0] + 0x10);
         }
-        let find = |_| objs.clone();
+        let find = |_: &[u64]| objs.iter().map(|&o| (o, 0)).collect();
         read(&Game {
             mem: &mem,
             il: &il,

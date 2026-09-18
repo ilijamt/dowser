@@ -5,10 +5,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Engine, Error, Result, State, attach_first, fmt_addr, read_value, short_name};
-use crate::location::{Location, Vars};
-use crate::memory::Memory;
-use crate::modules::Modules;
+use super::{Engine, Error, Resolver, Result, State, fmt_addr, read_value, short_name};
+use crate::location::Location;
 use crate::value::{MAX_PATTERN, ValueType, parse_bytes};
 
 const FREEZE_EVERY: Duration = Duration::from_millis(100);
@@ -26,11 +24,17 @@ pub(super) struct Watch {
     pub(super) frozen: Option<Vec<u8>>,
 }
 
+/// Most entries an address list holds.
+pub const MAX_ENTRIES: usize = 10_000;
+
 /// The entries in the user's order. Ids are never reused, also across attaches.
 #[derive(Default)]
 pub(super) struct WatchList {
     items: Vec<Watch>,
     next_id: u64,
+    /// Changes with every edit (also across lists), so work done outside the lock can
+    /// tell that nothing changed meanwhile.
+    version: u64,
 }
 
 impl WatchList {
@@ -39,15 +43,22 @@ impl WatchList {
         Self {
             items: Vec::new(),
             next_id: self.next_id,
+            version: self.version + 1,
         }
     }
 
     /// Adds an entry (its `id` is assigned here) and returns its id.
-    pub(super) fn push(&mut self, mut w: Watch) -> u64 {
+    pub(super) fn push(&mut self, mut w: Watch) -> Result<u64> {
+        if self.items.len() >= MAX_ENTRIES {
+            return Err(Error::BadRequest(format!(
+                "an address list holds at most {MAX_ENTRIES} entries"
+            )));
+        }
+        self.version += 1;
         self.next_id += 1;
         w.id = self.next_id;
         self.items.push(w);
-        self.next_id
+        Ok(self.next_id)
     }
 
     pub(super) fn iter(&self) -> std::slice::Iter<'_, Watch> {
@@ -62,7 +73,15 @@ impl WatchList {
         self.items.is_empty()
     }
 
+    fn find(&self, id: u64) -> Result<&Watch> {
+        self.items
+            .iter()
+            .find(|w| w.id == id)
+            .ok_or_else(|| Error::NotFound(format!("no watch entry {id}")))
+    }
+
     fn find_mut(&mut self, id: u64) -> Result<&mut Watch> {
+        self.version += 1;
         self.items
             .iter_mut()
             .find(|w| w.id == id)
@@ -75,6 +94,7 @@ impl WatchList {
         if self.items.len() == before {
             return Err(Error::NotFound(format!("no watch entry {id}")));
         }
+        self.version += 1;
         Ok(())
     }
 
@@ -91,21 +111,8 @@ impl WatchList {
         }
         self.items
             .sort_by_key(|w| ids.iter().position(|&id| id == w.id));
+        self.version += 1;
         Ok(())
-    }
-}
-
-/// What resolving locations needs, taken from the state so memory is read without the
-/// engine lock.
-pub(super) struct Resolver {
-    pub(super) mem: Arc<dyn Memory>,
-    mods: Arc<Modules>,
-    pub(super) vars: Vars,
-}
-
-impl Resolver {
-    pub(super) fn resolve(&self, loc: &Location) -> Option<u64> {
-        loc.resolve_in(&*self.mem, &self.mods, &self.vars)
     }
 }
 
@@ -113,27 +120,14 @@ impl State {
     /// A resolver for the watch list's locations (one module lookup for all of them);
     /// None when nothing is attached.
     pub(super) fn watch_resolver(&mut self) -> Option<Resolver> {
-        let State {
-            target,
-            watch,
-            vars,
-            ..
-        } = self;
-        let t = target.as_mut()?;
-        let mods = t
-            .modules(watch.iter().filter_map(|w| w.loc.needs_module_in(vars)))
-            .clone();
-        Some(Resolver {
-            mem: t.mem.clone(),
-            mods,
-            vars: vars.clone(),
-        })
+        let State { target, list, .. } = self;
+        Resolver::take(target, &list.vars, list.entries.iter().map(|w| &w.loc)).ok()
     }
 
     /// A watch location may only name a variable that exists.
     fn check_var(&self, loc: &Location) -> Result<()> {
         match loc.var() {
-            Some(v) if !self.vars.contains_key(v) => {
+            Some(v) if !self.list.vars.contains_key(v) => {
                 Err(Error::BadRequest(format!("no variable ${v}")))
             }
             _ => Ok(()),
@@ -177,7 +171,8 @@ impl Engine {
                 return Vec::new();
             };
             let entries: Vec<(WatchItem, Location)> = st
-                .watch
+                .list
+                .entries
                 .iter()
                 .map(|w| {
                     let item = WatchItem {
@@ -244,7 +239,7 @@ impl Engine {
                 .find_map(|t| t.results.as_ref()?.size_of(ty))
                 .ok_or_else(|| Error::BadRequest("give the length in bytes".into()))?,
         };
-        Ok(st.watch.push(Watch {
+        st.list.entries.push(Watch {
             id: 0,
             loc,
             ty,
@@ -252,7 +247,7 @@ impl Engine {
             label,
             group,
             frozen: None,
-        }))
+        })
     }
 
     pub fn watch_patch(&self, id: u64, patch: WatchPatch) -> Result<()> {
@@ -261,33 +256,43 @@ impl Engine {
             .as_deref()
             .map(|g| short_name(g, "group"))
             .transpose()?;
+        // The entry's (new) location and a resolver for it, under the lock.
+        let (loc, r, value) = {
+            let mut st = self.lock();
+            let w = st.list.entries.find(id)?;
+            let value = patch
+                .value
+                .as_deref()
+                .map(|v| parse_bytes(w.ty, v).map_err(Error::BadRequest))
+                .transpose()?;
+            let loc = if patch.base.is_some() || patch.offsets.is_some() {
+                let base = patch.base.clone().unwrap_or_else(|| w.loc.base_string());
+                let offsets = patch
+                    .offsets
+                    .clone()
+                    .unwrap_or_else(|| w.loc.offset_strings());
+                let loc = Location::parse(&base, &offsets).map_err(Error::BadRequest)?;
+                st.check_var(&loc)?;
+                loc
+            } else {
+                w.loc.clone()
+            };
+            let r = st.resolver_for([&loc])?;
+            (loc, r, value)
+        };
+        // Pointers are followed without the lock; reads and writes happen under it, in the
+        // process the location was resolved in.
+        let addr = r.resolve(&loc);
         let mut st = self.lock();
-        let w = st.watch.find_mut(id)?;
-        if patch.base.is_some() || patch.offsets.is_some() {
-            let base = patch.base.clone().unwrap_or_else(|| w.loc.base_string());
-            let offsets = patch
-                .offsets
-                .clone()
-                .unwrap_or_else(|| w.loc.offset_strings());
-            let loc = Location::parse(&base, &offsets).map_err(Error::BadRequest)?;
-            st.check_var(&loc)?;
-            st.watch.find_mut(id)?.loc = loc;
-        }
-        let r = st.watch_resolver().ok_or_else(attach_first)?;
-        let w = st.watch.find_mut(id)?;
-        let addr = r.resolve(&w.loc);
+        st.same_session(r.session)?;
+        let w = st.list.entries.find_mut(id)?;
         let mem = &r.mem;
         let unresolved = || {
             Error::BadRequest(format!(
                 "{} does not resolve to an address now",
-                w.loc.base_string()
+                loc.base_string()
             ))
         };
-        let value = patch
-            .value
-            .as_deref()
-            .map(|v| parse_bytes(w.ty, v).map_err(Error::BadRequest))
-            .transpose()?;
         if let Some(bytes) = &value {
             let a = addr.ok_or_else(unresolved)?;
             mem.write_at(a, bytes)
@@ -312,6 +317,7 @@ impl Engine {
             }
         };
         w.frozen = frozen;
+        w.loc = loc;
         if let Some(label) = patch.label {
             w.label = label;
         }
@@ -323,11 +329,11 @@ impl Engine {
 
     /// Puts the watch list in the order of `ids`, which must name every entry once.
     pub fn watch_order(&self, ids: &[u64]) -> Result<()> {
-        self.lock().watch.reorder(ids)
+        self.lock().list.entries.reorder(ids)
     }
 
     pub fn watch_delete(&self, id: u64) -> Result<()> {
-        self.lock().watch.remove(id)
+        self.lock().list.entries.remove(id)
     }
 
     /// Writes frozen values every 100 ms, for the life of the process.
@@ -346,12 +352,13 @@ impl Engine {
     }
 
     fn freeze_tick(&self) {
-        let (r, frozen) = {
+        let (r, version, frozen) = {
             let mut st = self.lock();
-            let frozen: Vec<(u64, Location, Vec<u8>)> = st
-                .watch
+            let frozen: Vec<(Location, Vec<u8>)> = st
+                .list
+                .entries
                 .iter()
-                .filter_map(|w| Some((w.id, w.loc.clone(), w.frozen.clone()?)))
+                .filter_map(|w| Some((w.loc.clone(), w.frozen.clone()?)))
                 .collect();
             if frozen.is_empty() {
                 return;
@@ -359,26 +366,51 @@ impl Engine {
             let Some(r) = st.watch_resolver() else {
                 return;
             };
-            (r, frozen)
+            (r, st.list.entries.version, frozen)
         };
         // Resolved every tick, outside the lock (pointer reads), so a freeze follows the
         // pointer when the game moves it.
         let resolved: Vec<_> = frozen
             .into_iter()
-            .filter_map(|(id, loc, bytes)| Some((id, r.resolve(&loc)?, loc, bytes)))
+            .filter_map(|(loc, bytes)| Some((r.resolve(&loc)?, bytes)))
             .collect();
         // Written under the lock, and only if nothing changed meanwhile: an entry unfrozen,
         // edited or removed, a variable moved, or the process released must not get one
         // more write.
-        let st = self.lock();
-        if st.vars != r.vars || !st.target().is_ok_and(|t| Arc::ptr_eq(&t.mem, &r.mem)) {
+        let mut st = self.lock();
+        if st.list.entries.version != version || !st.list.vars.same(&r.vars) {
             return;
         }
-        for (id, a, loc, bytes) in resolved {
-            let same = |w: &Watch| w.id == id && w.loc == loc && w.frozen.as_ref() == Some(&bytes);
-            if st.watch.iter().any(same) {
-                let _ = r.mem.write_at(a, &bytes);
-            }
+        if st.same_session(r.session).is_err() {
+            return;
         }
+        for (a, bytes) in resolved {
+            let _ = r.mem.write_at(a, &bytes);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_stops_at_the_limit() {
+        let mut list = WatchList::default();
+        let w = || Watch {
+            id: 0,
+            loc: Location::parse("0x1000", &[]).unwrap(),
+            ty: ValueType::Int32,
+            size: 4,
+            label: String::new(),
+            group: String::new(),
+            frozen: None,
+        };
+        for _ in 0..MAX_ENTRIES {
+            list.push(w()).unwrap();
+        }
+        let v = list.version;
+        assert!(list.push(w()).is_err());
+        assert_eq!(list.version, v, "a refused push changes nothing");
     }
 }

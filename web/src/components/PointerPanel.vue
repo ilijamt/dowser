@@ -2,15 +2,15 @@
 import { computed, ref } from 'vue'
 import Button from 'openvue/button'
 import Message from 'openvue/message'
-import ProgressBar from 'openvue/progressbar'
 import Select from 'openvue/select'
 import type { PointerStatus } from '../api'
-import { closeTool } from '../actions'
-import { formatDuration, percent, sentence } from '../format'
+import { can, closeTool } from '../actions'
+import { count, formatDuration, percent, sentence } from '../format'
 import { usePointerStore } from '../stores/pointers'
 import { useDaemonStore } from '../stores/daemon'
 import ErrorNote from './ErrorNote.vue'
 import HelpNote from './HelpNote.vue'
+import JobBar from './JobBar.vue'
 import PathTable from './PathTable.vue'
 import PointerRescanForm from './PointerRescanForm.vue'
 import PointerScanForm from './PointerScanForm.vue'
@@ -32,17 +32,17 @@ const noPaths = computed(() => {
   return !!i && !p.running && !i.count && !i.rescans && !i.file && !i.stopped && !i.truncated && !!i.address
 })
 const compareWith = ref('')
-const compareOptions = computed(() => p.files.map((f) => f.name).filter((n) => n !== info.value?.file))
+const compareOptions = computed(() => p.saved.files.map((f) => f.name).filter((n) => n !== info.value?.file))
 
 const describe = (t: PointerStatus) =>
   t.count || t.address || t.file || t.durationMs ? t.count.toLocaleString() : 'new'
 
 const pathsLost = (t: PointerStatus) =>
-  t.count ? `Its ${t.count.toLocaleString()} ${t.count === 1 ? 'path is' : 'paths are'} lost.` : ''
+  t.count ? `Its ${count(t.count, 'path is', 'paths are')} lost.` : ''
 
 const summary = computed(() => {
   if (p.running) {
-    const phase = daemon.status?.phase
+    const phase = daemon.current?.phase
     if (phase === 'rescan') {
       return p.checking
         ? `Checking the paths about once a second for ${p.checking} s; keep playing… ${pct.value}%`
@@ -57,11 +57,11 @@ const summary = computed(() => {
   const took = formatDuration(i.durationMs)
   const from = i.file ? ` from "${i.file}"` : ''
   if (i.rescans) {
-    return `${i.count.toLocaleString()} paths${from} left after ${i.rescans} rescan${i.rescans > 1 ? 's' : ''} (last took ${took})`
+    return `${count(i.count, 'path')}${from} left after ${count(i.rescans, 'rescan')} (last took ${took})`
   }
-  if (!i.durationMs) return `${i.count.toLocaleString()} paths${from}`
-  const map = i.entries ? `, ${i.entries.toLocaleString()} pointers in memory` : ''
-  return `${i.count.toLocaleString()} paths to ${i.address} in ${took}${map}`
+  if (!i.durationMs) return `${count(i.count, 'path')}${from}`
+  const map = i.entries ? `, ${count(i.entries, 'pointer')} in memory` : ''
+  return `${count(i.count, 'path')} to ${i.address} in ${took}${map}`
 })
 </script>
 
@@ -70,21 +70,14 @@ const summary = computed(() => {
     <header class="toolbar">
       <h2>Pointer scan</h2>
       <SavedLists
-        v-if="daemon.has('files')"
-        kind="pointers"
-        :files="p.files"
-        :error="p.filesError"
+        v-if="can.files"
+        :lists="p.saved"
         :can-save="!!info?.count"
         save-label="Save these paths as"
-        :suggest="p.info?.file"
         load-label="Load into this tab"
         load-title="Replaces this tab's paths"
-        :replaces="info?.count ? `this tab's ${info.count.toLocaleString()} ${info.count === 1 ? 'path' : 'paths'}` : ''"
+        :replaces="info?.count ? `this tab's ${count(info.count, 'path')}` : ''"
         :disabled="p.running"
-        @save="p.save"
-        @load="p.loadFile"
-        @remove="p.deleteFile"
-        @uploaded="p.loadFiles"
       >
         <form v-if="info?.count && compareOptions.length" class="row" @submit.prevent="p.compare(compareWith)">
           <div class="field">
@@ -124,7 +117,7 @@ const summary = computed(() => {
       noun="Pointers"
       what="pointer scan"
       :describe="describe"
-      :running="daemon.status?.pointerTab"
+      :running="daemon.job === 'pointers' ? daemon.current?.tab : undefined"
       running-title="Running"
       kind="pointer scan"
       new-title="Another independent list of paths"
@@ -163,9 +156,7 @@ const summary = computed(() => {
       }}
     </Message>
 
-    <div v-if="p.running || info" class="progress">
-      <ProgressBar :value="p.running ? pct : 0" :show-value="false" class="bar" aria-label="Pointer scan progress" />
-      <span role="status">{{ summary }}</span>
+    <JobBar v-if="p.running || info" kind="pointers" :tab="p.tab" label="Pointer scan progress" :text="summary">
       <Button v-if="info?.count" type="button" label="Refresh values" size="small" text @click="p.load()" />
       <Button
         v-if="info?.count && !p.running"
@@ -177,7 +168,7 @@ const summary = computed(() => {
         title="Resolves every path now and counts the addresses they lead to"
         @click="p.loadTargets()"
       />
-    </div>
+    </JobBar>
     <PointerTargets v-if="!p.running" />
     <PathTable v-if="info?.count && !p.running" />
   </section>
@@ -208,15 +199,5 @@ const summary = computed(() => {
 }
 .hint {
   flex-basis: 100%;
-}
-.progress {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  flex-wrap: wrap;
-}
-.bar {
-  width: 10rem;
-  height: 0.4rem;
 }
 </style>

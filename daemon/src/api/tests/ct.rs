@@ -34,7 +34,7 @@ async fn imports_and_exports_cheat_engine_tables() {
         Some(dir.to_path_buf()),
     );
     let (s, _) = raw(&t, "POST", "/api/ct/import", SAMPLE.into()).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "attach first");
+    assert_eq!(s, StatusCode::CONFLICT, "attach first");
     t.attach().await;
 
     // An entry from a variable, frozen.

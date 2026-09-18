@@ -2,15 +2,14 @@
 import { computed, ref } from 'vue'
 import Button from 'openvue/button'
 import type { CodeRow, ValueType } from '../api'
-import { addToList, can, catchAt, findWhat, viewMemory } from '../actions'
+import { addToList, addressActions, can, catchAt } from '../actions'
 import { TYPE_LABELS } from '../format'
-import { useDaemonStore } from '../stores/daemon'
 import { CODE_ROWS, useViewerStore } from '../stores/viewer'
+import AddressButtons from './AddressButtons.vue'
 
 // The memory viewer's disassembly (read-only): one row per instruction, and the selected
 // one's branch target and memory operand with the actions other cards offer.
 const v = useViewerStore()
-const daemon = useDaemonStore()
 const grid = ref<HTMLElement | null>(null)
 
 const rows = computed(() => v.code?.items ?? [])
@@ -119,7 +118,6 @@ function onKey(e: KeyboardEvent) {
             {{ sel.operand }} <small v-if="sel.operandStatic" class="muted">{{ sel.operandStatic }}</small>
           </p>
           <div class="btns">
-            <Button v-if="can.viewMemory" label="View memory" size="small" text @click="viewMemory(sel.operand)" />
             <Button
               label="Add to list"
               :aria-label="`Add to list: ${sel.operandStatic ?? sel.operand}`"
@@ -128,24 +126,7 @@ function onKey(e: KeyboardEvent) {
               :title="`Add ${TYPE_LABELS[opType]} at this address to the address list`"
               @click="addToList(sel.operandStatic ?? sel.operand, opType)"
             />
-            <template v-if="can.trace">
-              <Button
-                label="Find what writes"
-                size="small"
-                text
-                :disabled="daemon.running"
-                title="Watch this address for a few seconds and list the instructions that write it"
-                @click="findWhat(sel.operand, opType, 'write')"
-              />
-              <Button
-                label="Find what accesses"
-                size="small"
-                text
-                :disabled="daemon.running"
-                title="List the instructions that read or write this address"
-                @click="findWhat(sel.operand, opType, 'access')"
-              />
-            </template>
+            <AddressButtons :actions="addressActions(sel.operand, opType, { only: ['view', 'writes', 'accesses'] })" />
           </div>
         </template>
         <Button

@@ -11,6 +11,9 @@ export const NUMBER_TYPES = Object.keys(TYPE_SIZE) as ValueType[]
 export const isFloat = (t: ValueType | null | undefined) => t === 'float32' || t === 'float64' || t === 'fixed'
 export const isInt = (t: ValueType | null | undefined): boolean => !!t && t in TYPE_SIZE && !isFloat(t)
 
+/** `n` and its noun: `1 result`, `2,048 results`. */
+export const count = (n: number, one: string, many = one + 's') => `${n.toLocaleString()} ${n === 1 ? one : many}`
+
 /** Bytes a watchpoint covers for a value type; null for types it cannot watch whole. */
 export const watchSize = (t: ValueType): number | null => TYPE_SIZE[t] ?? null
 

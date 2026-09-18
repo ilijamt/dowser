@@ -2,7 +2,8 @@
 //! download / upload of the files themselves (a backup, another Deck). An upload is
 //! checked like a load before it is written.
 
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
 use super::{Engine, Error, Result, State};
 use crate::files::{self, FileInfo};
@@ -45,13 +46,36 @@ impl Kind {
     pub fn file_name(self, game: &str, name: &str) -> String {
         format!("{} {name}{}", files::game_folder(game), self.ext())
     }
+
+    /// Largest upload: a full pointer list (1 M paths of about 50 bytes) for the lists;
+    /// for results more than the Deck's memory, so any file it saved fits.
+    pub fn upload_limit(self) -> u64 {
+        match self {
+            Kind::Watch | Kind::Pointers => 96 << 20,
+            Kind::Scans => 16 << 30,
+        }
+    }
+
+    /// Checks an uploaded file as a load of this kind would, without the process.
+    fn check(self, r: &mut dyn Read, name: &str) -> Result<()> {
+        if self == Kind::Scans {
+            return super::scan_files::check_file(r, name);
+        }
+        let mut bytes = Vec::new();
+        r.read_to_end(&mut bytes)
+            .map_err(|e| Error::BadRequest(format!("reading {name:?}: {e}")))?;
+        match self {
+            Kind::Watch => super::watch_files::check_list(&bytes, name),
+            _ => super::pointer_files::check_list(&bytes, name),
+        }
+    }
 }
 
 /// An I/O error on saved list `name`: a missing file is NotFound.
 pub(super) fn file_error(name: &str, doing: &str, e: std::io::Error) -> Error {
     match e.kind() {
         std::io::ErrorKind::NotFound => Error::NotFound(format!("no saved list {name:?}")),
-        _ => Error::BadRequest(format!("{doing} {name:?}: {e}")),
+        _ => Error::Failed(format!("{doing} {name:?}: {e}")),
     }
 }
 
@@ -62,7 +86,7 @@ pub(super) fn open_saved(path: &std::path::Path, name: &str) -> Result<std::fs::
 impl Engine {
     /// `<data>/<game>/<kind>` for the attached game.
     fn game_dir(&self, st: &State, kind: Kind) -> Result<PathBuf> {
-        let data = self.data.get().ok_or_else(|| {
+        let data = self.data.as_ref().ok_or_else(|| {
             Error::BadRequest("saving needs a data folder (--data) and the files feature".into())
         })?;
         let t = st.target()?;
@@ -87,7 +111,7 @@ impl Engine {
     pub fn list_saved(&self, kind: Kind) -> Result<Vec<FileInfo>> {
         let dir = self.game_dir(&self.lock(), kind)?;
         files::list(&dir, kind.ext())
-            .map_err(|e| Error::BadRequest(format!("listing saved lists: {e}")))
+            .map_err(|e| Error::Failed(format!("listing saved lists: {e}")))
     }
 
     pub fn delete_saved_file(&self, kind: Kind, name: &str) -> Result<()> {
@@ -95,27 +119,65 @@ impl Engine {
         std::fs::remove_file(&path).map_err(|e| file_error(name, "deleting", e))
     }
 
-    /// A saved file's bytes and the attached game's name.
-    pub fn read_saved(&self, kind: Kind, name: &str) -> Result<(Vec<u8>, String)> {
+    /// Where saved file `name` of the attached game is, with the game's name; the file
+    /// must exist.
+    pub fn saved_file(&self, kind: Kind, name: &str) -> Result<(PathBuf, String)> {
         let st = self.lock();
         let (path, name) = self.saved_path(&st, kind, name)?;
         let game = st.target()?.name.clone();
         drop(st);
-        let bytes = std::fs::read(&path).map_err(|e| file_error(name, "opening", e))?;
-        Ok((bytes, game))
+        std::fs::metadata(&path).map_err(|e| file_error(name, "opening", e))?;
+        Ok((path, game))
     }
 
-    /// Stores `bytes` as saved list `name` of the attached game, replacing one of that
-    /// name, once it reads as a valid list of its kind.
-    pub fn upload_saved(&self, kind: Kind, name: &str, bytes: &[u8]) -> Result<()> {
-        let name = files::check_name(name).map_err(Error::BadRequest)?;
-        match kind {
-            Kind::Watch => super::watch_files::check_list(bytes, name)?,
-            Kind::Pointers => super::pointer_files::check_list(bytes, name)?,
-            Kind::Scans => super::scan_files::check_file(&mut &bytes[..], name)?,
-        }
-        let (path, name) = self.saved_path(&self.lock(), kind, name)?;
-        files::write_private(&path, |w| w.write_all(bytes))
-            .map_err(|e| Error::BadRequest(format!("saving {name:?}: {e}")))
+    /// Stores saved file `name` from `chunks` (an upload, received as it arrives),
+    /// replacing one of that name, once the whole file reads as its kind.
+    pub fn upload_saved(
+        &self,
+        kind: Kind,
+        name: &str,
+        chunks: impl IntoIterator<Item = io::Result<impl AsRef<[u8]>>>,
+    ) -> Result<()> {
+        let (path, name) = {
+            let st = self.lock();
+            let (p, n) = self.saved_path(&st, kind, name)?;
+            (p, n.to_string())
+        };
+        let limit = kind.upload_limit();
+        let mut msg = None;
+        let res = files::write_checked(
+            &path,
+            |w| {
+                let mut total = 0u64;
+                for c in chunks {
+                    let c = c?;
+                    let c = c.as_ref();
+                    total += c.len() as u64;
+                    if total > limit {
+                        return Err(io::Error::other(format!(
+                            "uploads are at most {} MB",
+                            limit >> 20
+                        )));
+                    }
+                    w.write_all(c)?;
+                }
+                Ok(())
+            },
+            |tmp: &Path| {
+                let f = std::fs::File::open(tmp)?;
+                kind.check(&mut io::BufReader::with_capacity(1 << 20, f), &name)
+                    .map_err(|e| {
+                        let m = e.message();
+                        msg = Some(m.clone());
+                        io::Error::new(io::ErrorKind::InvalidData, m)
+                    })
+            },
+        );
+        res.map_err(|e| {
+            Error::BadRequest(
+                msg.take()
+                    .unwrap_or_else(|| format!("saving {name:?}: {e}")),
+            )
+        })
     }
 }
