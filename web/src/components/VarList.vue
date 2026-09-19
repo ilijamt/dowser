@@ -6,9 +6,9 @@ import type { MenuItem } from 'openvue/menuitem'
 import InputText from 'openvue/inputtext'
 import Select from 'openvue/select'
 import SelectButton from 'openvue/selectbutton'
-import { api, type CodeRow, type HookCode, type VarItem } from '../api'
+import { api, type HookCode, type VarItem } from '../api'
 import { can } from '../actions'
-import { count, pointerExpr } from '../format'
+import { codeLines, count, pointerExpr } from '../format'
 import { useDaemonStore } from '../stores/daemon'
 import { useSessionStore } from '../stores/session'
 import { useToolsStore } from '../stores/tools'
@@ -242,14 +242,6 @@ const menuItems = computed<MenuItem[]>(() => {
   return items
 })
 
-// Address (module+offset inside an image), bytes and instruction in aligned columns.
-function lines(code: CodeRow[]) {
-  const at = (l: CodeRow) => l.static ?? l.address
-  const a = Math.max(...code.map((l) => at(l).length))
-  const b = Math.max(...code.map((l) => l.bytes.length))
-  return code.map((l) => `${at(l).padEnd(a)}  ${l.bytes.padEnd(b)}  ${l.text}`).join('\n')
-}
-
 function used(v: VarItem) {
   const ref = '$' + v.name
   // `$v`, `$v+0x10`, or a named path continuing it: `$v.field`, `$v[0]`.
@@ -322,15 +314,15 @@ function used(v: VarItem) {
               <div class="hook">
                 <section>
                   <h4>Original at {{ v.catch?.code }}</h4>
-                  <pre class="mono">{{ lines(hook.original) }}</pre>
+                  <pre class="mono">{{ codeLines(hook.original) }}</pre>
                 </section>
                 <section>
                   <h4>Replaced with</h4>
-                  <pre class="mono">{{ lines(hook.patch) }}</pre>
+                  <pre class="mono">{{ codeLines(hook.patch) }}</pre>
                 </section>
                 <section>
                   <h4>Stub ({{ v.catch?.register }} kept at {{ hook.slot }})</h4>
-                  <pre class="mono">{{ lines(hook.stub) }}</pre>
+                  <pre class="mono">{{ codeLines(hook.stub) }}</pre>
                 </section>
               </div>
             </td>

@@ -1,11 +1,12 @@
 // Actions that jump from one card to another ("View memory", "Find pointers", ...).
 import { nextTick } from 'vue'
 import type { MenuItem } from 'openvue/menuitem'
-import type { TraceKind, ValueType } from './api'
+import { api, type TraceKind, type ValueType } from './api'
 import { isText, watchSize } from './format'
 import { useDaemonStore } from './stores/daemon'
 import { useModulesStore } from './stores/modules'
 import { usePointerStore } from './stores/pointers'
+import { useSessionStore, type ErrorPlace } from './stores/session'
 import { useStructStore } from './stores/structs'
 import { useToolsStore, type Tool } from './stores/tools'
 import { useTraceStore } from './stores/trace'
@@ -50,6 +51,10 @@ export const can = {
   get catchers() {
     return useDaemonStore().has('catchers')
   },
+  /** Auto Assembler scripts: written, checked, enabled and disabled. */
+  get scripts() {
+    return useDaemonStore().has('scripts')
+  },
   /** Saved lists on the Deck (the files feature, with a data folder). */
   get files() {
     return useDaemonStore().has('files')
@@ -58,6 +63,18 @@ export const can = {
   get unityTools() {
     return useDaemonStore().has('unity') && !!useModulesStore().engine?.tools
   },
+}
+
+/**
+ * Why the game's code cannot be patched now (enabling or disabling a script, installing or
+ * removing a catcher), or null: the daemon refuses while a job runs (find what writes holds
+ * ptrace) or the game is paused. One wording for every control it disables.
+ */
+export function patchBlocked(): string | null {
+  const d = useDaemonStore()
+  if (d.current) return 'Not while a job runs: wait for it or stop it.'
+  if (d.status?.paused) return 'Not while the game is paused: resume it first.'
+  return null
 }
 
 /** Opens a tool card and scrolls to it once `ready` (its content) is in, so the page is tall enough. */
@@ -96,6 +113,22 @@ export function viewCode(address: string) {
 export function catchAt(code: string, register?: string) {
   if (!can.catchers) return
   useToolsStore().catchAt = { code, register }
+}
+
+/**
+ * Opens the script editor (the address list's Scripts section) with a code-cave script at a
+ * code address, to name and save. A refused address (code a hook cannot move, a 32-bit game)
+ * shows at `at`.
+ */
+export async function newScriptAt(address: string, at: ErrorPlace) {
+  if (!can.scripts) return
+  const session = useSessionStore()
+  session.error = ''
+  try {
+    useToolsStore().script = await api.scriptTemplate(address)
+  } catch (e) {
+    session.report(e, at)
+  }
 }
 
 /** Fills the pointer scan form with an address. */

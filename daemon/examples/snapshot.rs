@@ -3,7 +3,13 @@
 //! process's /proc/<pid>/maps), `process.txt` (its name) and `mem/<start>-<end>.bin` per
 //! readable region. Writes stay in memory; the snapshot is never changed.
 //!
-//! `cargo run --release --example snapshot -- <dir> [127.0.0.1:8790] [web dir]`
+//! Code injection is simulated (with the `debugger` feature), so catchers and scripts can
+//! be installed and enabled: a page "allocated" in the game is a zeroed page in a free gap,
+//! and code patches are plain writes. Find what writes is not.
+//!
+//! `cargo run --release --example snapshot -- <dir> [127.0.0.1:8790] [web dir]`; the
+//! environment may set `DOWSER_DISABLE` (features to switch off, as `--disable`) and
+//! `DOWSER_DATA` (a data folder, for saved lists).
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -12,6 +18,8 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use clap::ValueEnum;
+use dowserd::features::{Feature, Features};
 use dowserd::maps::{Region, parse_maps};
 use dowserd::memory::Memory;
 use dowserd::process::{Host, ProcInfo};
@@ -23,6 +31,8 @@ struct Snapshot {
     files: Vec<Option<File>>,
     /// Pages written to, by page address.
     written: RwLock<HashMap<u64, Vec<u8>>>,
+    /// Pages allocated in the "game" (their bytes are in `written`).
+    allocated: RwLock<Vec<Region>>,
 }
 
 impl Snapshot {
@@ -36,6 +46,7 @@ impl Snapshot {
             regions,
             files,
             written: RwLock::default(),
+            allocated: RwLock::default(),
         })
     }
 
@@ -64,13 +75,16 @@ impl Snapshot {
 
 impl Memory for Snapshot {
     fn regions(&self) -> io::Result<Vec<Region>> {
-        Ok(self
+        let mut all: Vec<Region> = self
             .regions
             .iter()
             .zip(&self.files)
             .filter(|(_, f)| f.is_some())
             .map(|(r, _)| r.clone())
-            .collect())
+            .chain(self.allocated.read().unwrap().iter().cloned())
+            .collect();
+        all.sort_by_key(|r| r.start);
+        Ok(all)
     }
 
     fn read_at(&self, mut addr: u64, buf: &mut [u8]) -> usize {
@@ -113,6 +127,59 @@ impl Memory for Snapshot {
     fn alive(&self) -> bool {
         true
     }
+
+    #[cfg(feature = "debugger")]
+    fn tracee(&self) -> Option<&dyn dowserd::trace::Tracee> {
+        Some(self)
+    }
+}
+
+/// Simulated code injection: no threads to stop, so a patch is a checked write.
+#[cfg(feature = "debugger")]
+impl dowserd::trace::Tracee for Snapshot {
+    fn watch(
+        &self,
+        _: &dowserd::trace::Request,
+        _: &dyn Fn() -> bool,
+        _: &mut dyn FnMut(dowserd::trace::RawHit),
+    ) -> io::Result<()> {
+        Err(io::Error::other("a snapshot has no threads to watch"))
+    }
+
+    fn alloc_near(&self, near: u64) -> io::Result<u64> {
+        let mapped: Vec<(u64, u64)> = self
+            .regions
+            .iter()
+            .chain(self.allocated.read().unwrap().iter())
+            .map(|r| (r.start, r.end))
+            .collect();
+        let at = *dowserd::inject::free_near(near, &mapped)
+            .first()
+            .ok_or_else(|| io::Error::other("no free page near"))?;
+        self.written
+            .write()
+            .unwrap()
+            .insert(at, vec![0; PAGE as usize]);
+        self.allocated.write().unwrap().push(Region {
+            start: at,
+            end: at + PAGE,
+            read: true,
+            write: true,
+            exec: true,
+            shared: false,
+            offset: 0,
+            path: String::new(),
+        });
+        Ok(at)
+    }
+
+    fn patch_code(
+        &self,
+        patches: &[dowserd::trace::Patch<'_>],
+        _: &[(u64, u64)],
+    ) -> io::Result<()> {
+        dowserd::trace::apply(self, patches)
+    }
 }
 
 struct SnapshotHost {
@@ -154,10 +221,19 @@ async fn main() -> io::Result<()> {
         .to_string();
     let mem = Arc::new(Snapshot::open(&dir)?);
     let n = mem.files.iter().filter(|f| f.is_some()).count();
-    let engine = dowserd::engine::Engine::new(
-        Arc::new(SnapshotHost { name, mem }),
-        dowserd::engine::Config::with_workers(8),
-    );
+    let disabled: Vec<Feature> = std::env::var("DOWSER_DISABLE")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|s| Feature::from_str(s, true).expect("an unknown feature in DOWSER_DISABLE"))
+        .collect();
+    let data = std::env::var_os("DOWSER_DATA").map(PathBuf::from);
+    let config = dowserd::engine::Config {
+        features: Features::new(&disabled, data.is_some()),
+        data,
+        ..dowserd::engine::Config::with_workers(8)
+    };
+    let engine = dowserd::engine::Engine::new(Arc::new(SnapshotHost { name, mem }), config);
     let web = web.join("index.html").is_file().then_some(web);
     let router = dowserd::api::router(engine, None, web.as_deref());
     eprintln!(

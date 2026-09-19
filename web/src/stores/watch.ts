@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, watch } from 'vue'
-import { api, errorText, saveBlob, type CatchWhen, type CtReport, type CtScript, type NewWatch, type Preset, type ValueType, type VarItem, type WatchItem, type WatchPatch } from '../api'
+import { api, errorText, saveBlob, type CatchWhen, type CtReport, type CtScript, type NewWatch, type Preset, type ScriptItem, type ValueType, type VarItem, type WatchItem, type WatchPatch } from '../api'
 import { useSavedFiles } from '../composables/savedFiles'
 import { isText, pointerExpr } from '../format'
 import { onVisible, reconcile, usePoll } from '../poll'
@@ -16,16 +16,28 @@ export const useWatchStore = defineStore('watch', () => {
 
   // With no variables, only this page's own changes (which reload) or another browser tab's
   // add one, so the list is asked for at the idle status pace instead of every refresh.
+  // Scripts the same way, and never while their feature is off.
   let varsAt = 0
+  let scriptsAt = 0
   async function load(all = true) {
     const withVars = all || vars.value.length > 0 || Date.now() - varsAt >= IDLE_MS
+    const withScripts =
+      daemon.has('scripts') && (all || scripts.value.length > 0 || Date.now() - scriptsAt >= IDLE_MS)
     try {
-      const [i, v] = await Promise.all([api.watch(), withVars ? api.vars() : null])
+      const [i, v, sc] = await Promise.all([
+        api.watch(),
+        withVars ? api.vars() : null,
+        withScripts ? api.scripts() : null,
+      ])
       items.value = reconcile(items.value, i, (it) => it.id)
       if (v) {
         varsAt = Date.now()
         vars.value = reconcile(vars.value, v, (it) => it.name)
       }
+      if (sc) {
+        scriptsAt = Date.now()
+        scripts.value = reconcile(scripts.value, sc, (it) => it.name)
+      } else if (!daemon.has('scripts')) scripts.value = []
     } catch (e) {
       session.report(e)
     }
@@ -37,15 +49,17 @@ export const useWatchStore = defineStore('watch', () => {
     stop()
     void poll.start()
     void loadPresets()
-    void loadScripts()
+    void loadKept()
   }
   function stop() {
     poll.stop()
     items.value = []
     vars.value = []
     varsAt = 0
+    scriptsAt = 0
     presets.value = []
     scripts.value = []
+    kept.value = []
     ctReport.value = null
     recording.value = null
   }
@@ -194,20 +208,40 @@ export const useWatchStore = defineStore('watch', () => {
     load: (name) =>
       mutate(async () => {
         await api.loadWatch(name)
-        await Promise.all([loadPresets(), loadScripts(), useStructStore().loadDefs()])
+        await Promise.all([loadPresets(), loadKept(), useStructStore().loadDefs()])
       }),
   })
-  // Cheat Engine tables: their scripts are kept as text with the list (never run); the last
-  // import's or export's report shows in the card until closed.
-  const scripts = ref<CtScript[]>([])
+  // Auto Assembler scripts live with the list (a saved list and a table import keep them);
+  // with the `scripts` feature they are written, checked, enabled and disabled here.
+  const scripts = ref<ScriptItem[]>([])
+  const scriptCall = (fn: () => Promise<unknown>) => reload(fn, 'scripts')
+  /** Stores a script's text; throws, so the editor can show the daemon's error itself. */
+  async function putScript(name: string, text: string) {
+    try {
+      await api.putScript(name, text)
+    } finally {
+      await load()
+    }
+  }
+  const deleteScript = (name: string) => scriptCall(() => api.deleteScript(name))
+  /** Puts a deleted script back (Undo), unless another process is attached by now. */
+  const restoreScript = (name: string, text: string, pid: number | undefined) =>
+    scriptCall(async () => {
+      if (daemon.proc?.pid === pid) await api.putScript(name, text)
+    })
+  const enableScript = (name: string) => scriptCall(() => api.enableScript(name))
+  const disableScript = (name: string) => scriptCall(() => api.disableScript(name))
+  // Without the feature, a table's scripts are still kept (never run): a read-only list, so
+  // they do not vanish. The last import's or export's report shows in the card until closed.
+  const kept = ref<CtScript[]>([])
   const ctReport = ref<CtReport | null>(null)
-  async function loadScripts() {
-    if (!daemon.has('files') || !daemon.proc) {
-      scripts.value = []
+  async function loadKept() {
+    if (daemon.has('scripts') || !daemon.has('files') || !daemon.proc) {
+      kept.value = []
       return
     }
     try {
-      scripts.value = await api.ctScripts()
+      kept.value = await api.ctScripts()
     } catch (e) {
       session.report(e, 'watch')
     }
@@ -216,7 +250,7 @@ export const useWatchStore = defineStore('watch', () => {
     () => daemon.proc?.pid,
     () => {
       ctReport.value = null
-      void loadScripts()
+      void loadKept()
     },
   )
   const importCt = (file: Blob, append: boolean) =>
@@ -225,7 +259,7 @@ export const useWatchStore = defineStore('watch', () => {
       try {
         ctReport.value = await api.importCt(file, append)
       } finally {
-        await loadScripts()
+        await Promise.all([loadKept(), load()])
       }
     })
   const exportCt = () =>
@@ -238,8 +272,8 @@ export const useWatchStore = defineStore('watch', () => {
   const clearScripts = () =>
     mutate(async () => {
       await api.clearCtScripts()
-      await loadScripts()
+      await loadKept()
     })
 
-  return { scripts, ctReport, importCt, exportCt, clearScripts, items, vars, presets, recording, loadPresets, setPreset, deletePreset, record, added, addedNote, addMany, setVar, deleteVar, restoreVar, setCatch, installCatch, uninstallCatch, saved, start, stop, load, add, put, patch, setAll, remove, restore, arrange }
+  return { scripts, putScript, deleteScript, restoreScript, enableScript, disableScript, kept, ctReport, importCt, exportCt, clearScripts, items, vars, presets, recording, loadPresets, setPreset, deletePreset, record, added, addedNote, addMany, setVar, deleteVar, restoreVar, setCatch, installCatch, uninstallCatch, saved, start, stop, load, add, put, patch, setAll, remove, restore, arrange }
 })

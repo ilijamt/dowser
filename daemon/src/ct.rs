@@ -22,7 +22,8 @@ const GROUP_CHARS: usize = 32;
 const CE_STRING_LENGTH: usize = 10;
 const SCRIPT_TYPE: &str = "Auto Assembler Script";
 
-/// An Auto Assembler script from a table: kept, shown and exported as text, never run.
+/// An Auto Assembler script: kept, shown and exported as text; only the `scripts`
+/// feature runs one, when asked to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Script {
     pub name: String,
@@ -37,12 +38,30 @@ pub struct Entry {
     pub ty: ValueType,
     /// Bytes: the type's size, or a string's or byte array's length.
     pub size: usize,
+    /// The base is a symbol (a name without a dot), kept as a module name until
+    /// `link_symbols` finds the script that registers it.
+    pub symbol: bool,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Skipped {
     pub name: String,
     pub reason: String,
+}
+
+/// A script whose description was not a valid script name.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Renamed {
+    pub from: String,
+    pub to: String,
+}
+
+/// An entry on a symbol a script registers: it resolves while that script is enabled.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Provided {
+    pub entry: String,
+    pub symbol: String,
+    pub script: String,
 }
 
 /// What an import or export did with a table's or list's contents.
@@ -55,8 +74,13 @@ pub struct Report {
     /// Scripts kept as text (import) or written back (export).
     pub scripts: usize,
     pub skipped: Vec<Skipped>,
-    /// Bases that name a symbol rather than a module: kept, but they never resolve.
+    /// Entries whose base names a symbol no script of the list registers: kept, but they
+    /// never resolve.
     pub unresolved: Vec<String>,
+    /// Entries whose base is a symbol a script registers.
+    pub symbols: Vec<Provided>,
+    /// Scripts given a valid name on import.
+    pub renamed: Vec<Renamed>,
     pub notes: Vec<String>,
 }
 
@@ -249,16 +273,104 @@ fn entry(e: Node, name: &str, group: &str, address: &str, t: &mut Table) {
     }
     // A table lists the offset applied last first; dowser applies its offsets in order.
     offsets.reverse();
-    if symbol {
-        t.report.unresolved.push(name.into());
-    }
     t.entries.push(Entry {
         label: name.into(),
         group: group.into(),
         loc: Location { base, offsets },
         ty,
         size,
+        symbol,
     });
+}
+
+/// A table's description as a script name (a variable name: Auto Assembler and the
+/// `scripts` routes take nothing else): other characters as `_` (one for a run), none
+/// at either end, a `_` first before a digit, at most 32; `script` when nothing is left.
+fn script_name(desc: &str) -> String {
+    let mut s = String::new();
+    for c in desc.chars() {
+        if c.is_ascii_alphanumeric() {
+            s.push(c);
+        } else if !s.is_empty() && !s.ends_with('_') {
+            s.push('_');
+        }
+    }
+    let s = s.trim_matches('_');
+    let mut s = if s.is_empty() {
+        "script".to_string()
+    } else if s.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("_{s}")
+    } else {
+        s.to_string()
+    };
+    s.truncate(32);
+    s.trim_end_matches('_').to_string()
+}
+
+/// Gives every script a valid name, unique among them and `taken` (case ignored); each
+/// change is reported.
+pub fn rename_scripts(scripts: &mut [Script], taken: &[String], report: &mut Report) {
+    let mut names: Vec<String> = taken.to_vec();
+    for s in scripts {
+        let base = if crate::location::check_var_name(&s.name).is_ok() {
+            s.name.clone()
+        } else {
+            script_name(&s.name)
+        };
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let name = crate::location::free_name(&base, &refs);
+        if name != s.name {
+            report.renamed.push(Renamed {
+                from: std::mem::replace(&mut s.name, name.clone()),
+                to: name.clone(),
+            });
+        }
+        names.push(name);
+    }
+}
+
+/// The spelling of `name` (case ignored) in a `registersymbol(name)` line of `script`.
+pub fn registers<'a>(script: &'a str, name: &str) -> Option<&'a str> {
+    script.lines().find_map(|l| {
+        let l = l.trim();
+        let rest = l
+            .get(..15)
+            .filter(|d| d.eq_ignore_ascii_case("registersymbol("))
+            .map(|_| &l[15..])?;
+        let n = rest.split(')').next()?.trim();
+        n.eq_ignore_ascii_case(name).then_some(n)
+    })
+}
+
+/// Points every symbol entry at the script that registers its symbol: its base becomes
+/// `$symbol` (spelled as the script does, since variables match case), which resolves while
+/// that script is enabled. Entries no script provides for stay module names that never
+/// resolve. Both are reported.
+pub fn link_symbols(entries: &mut [Entry], scripts: &[Script], report: &mut Report) {
+    for e in entries.iter_mut().filter(|e| e.symbol) {
+        let Base::Module { name, offset } = &e.loc.base else {
+            continue;
+        };
+        let found = scripts.iter().find_map(|s| {
+            registers(&s.script, name)
+                .filter(|n| crate::location::check_var_name(n).is_ok())
+                .map(|n| (n.to_string(), s.name.clone()))
+        });
+        match found {
+            Some((symbol, script)) => {
+                e.loc.base = Base::Var {
+                    name: symbol.clone(),
+                    offset: *offset,
+                };
+                report.symbols.push(Provided {
+                    entry: e.label.clone(),
+                    symbol,
+                    script,
+                });
+            }
+            None => report.unresolved.push(e.label.clone()),
+        }
+    }
 }
 
 fn value_type(e: Node) -> Result<(ValueType, usize), String> {
@@ -413,7 +525,8 @@ pub fn writable(ty: ValueType) -> bool {
 }
 
 /// Text for an XML element: the five special characters escaped, characters XML 1.0
-/// cannot hold dropped.
+/// cannot hold dropped. A carriage return is a character reference, since a parser turns
+/// a literal CR LF into LF.
 fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
@@ -422,7 +535,8 @@ fn esc(s: &str) -> String {
             '<' => o.push_str("&lt;"),
             '>' => o.push_str("&gt;"),
             '"' => o.push_str("&quot;"),
-            '\t' | '\n' | '\r' => o.push(c),
+            '\r' => o.push_str("&#13;"),
+            '\t' | '\n' => o.push(c),
             c if c.is_control() => {}
             c => o.push(c),
         }
@@ -476,8 +590,11 @@ impl Writer {
         let addr = match &e.loc.base {
             Base::Module { name, offset } => format!("\"{}\"+{offset:X}", esc(name)),
             Base::Abs(a) => format!("{a:X}"),
-            // The engine replaces these with their address first.
-            Base::Var { .. } | Base::Named(_) => String::new(),
+            // The engine passes only a script's symbols on; other variables and named
+            // paths it replaces with their address first.
+            Base::Var { name, offset: 0 } => esc(name),
+            Base::Var { name, offset } => format!("{}+{offset:X}", esc(name)),
+            Base::Named(_) => String::new(),
         };
         self.line(d, &format!("<Address>{addr}</Address>"));
         if !e.loc.offsets.is_empty() {
@@ -601,14 +718,16 @@ mod tests {
         let slot = find(&t, "Slot 1");
         assert_eq!(slot.group, "Player / Inventory");
 
-        // A symbol is kept and reported; it never resolves.
+        // A symbol is kept as a name until a script that registers it is found.
         let sym = find(&t, "Ammo");
         assert_eq!(sym.loc.base, module("playerBase", 0x10));
-        assert_eq!(t.report.unresolved, vec!["Ammo".to_string()]);
+        assert!(sym.symbol);
+        assert!(t.report.unresolved.is_empty());
 
         assert_eq!(t.scripts.len(), 1);
         assert_eq!(t.scripts[0].name, "Infinite health");
-        assert!(t.scripts[0].script.contains("[ENABLE]"));
+        assert!(t.scripts[0].script.starts_with("[ENABLE]\naobscanmodule("));
+        assert!(t.scripts[0].script.ends_with("dealloc(newmem)\n"));
         assert!(t.scripts[0].script.contains("registersymbol(playerBase)"));
 
         let skipped: Vec<(&str, &str)> = t
@@ -630,6 +749,92 @@ mod tests {
         );
         assert!(t.report.notes[0].contains("Lua"));
         assert_eq!(t.entries.len(), 11);
+    }
+
+    #[test]
+    fn scripts_get_valid_unique_names_and_symbols_their_script() {
+        let mut t = parse(SAMPLE.as_bytes()).unwrap();
+        let s = |name: &str, script: &str| Script {
+            name: name.into(),
+            script: script.into(),
+        };
+        t.scripts.push(s("Infinite health", "[ENABLE]\n"));
+        t.scripts.push(s("9 lives!", "[ENABLE]\n"));
+        t.scripts.push(s("ok_name", "[ENABLE]\n"));
+        t.scripts.push(s("", "[ENABLE]\n"));
+        t.scripts.push(s(&"long name ".repeat(5), "[ENABLE]\n"));
+        let mut r = Report::default();
+        rename_scripts(&mut t.scripts, &["INFINITE_HEALTH".into()], &mut r);
+        let names: Vec<&str> = t.scripts.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Infinite_health_2",
+                "Infinite_health_3",
+                "_9_lives",
+                "ok_name",
+                "script",
+                "long_name_long_name_long_name_lo",
+            ]
+        );
+        assert_eq!(r.renamed.len(), 5);
+        assert_eq!(
+            r.renamed[0],
+            Renamed {
+                from: "Infinite health".into(),
+                to: "Infinite_health_2".into(),
+            }
+        );
+
+        // The symbol entry now starts at $playerBase, spelled as the script registers it.
+        t.entries.push(Entry {
+            label: "Other".into(),
+            group: String::new(),
+            loc: Location {
+                base: module("PLAYERBASE", 4),
+                offsets: vec![],
+            },
+            ty: ValueType::Int32,
+            size: 4,
+            symbol: true,
+        });
+        t.entries.push(Entry {
+            label: "Nobody's".into(),
+            group: String::new(),
+            loc: Location {
+                base: module("nowhere", 0),
+                offsets: vec![],
+            },
+            ty: ValueType::Int32,
+            size: 4,
+            symbol: true,
+        });
+        link_symbols(&mut t.entries, &t.scripts, &mut r);
+        let var = |o| Base::Var {
+            name: "playerBase".into(),
+            offset: o,
+        };
+        assert_eq!(find(&t, "Ammo").loc.base, var(0x10));
+        assert_eq!(find(&t, "Other").loc.base, var(4));
+        assert_eq!(find(&t, "Nobody's").loc.base, module("nowhere", 0));
+        assert_eq!(r.unresolved, ["Nobody's"]);
+        assert_eq!(
+            r.symbols[0],
+            Provided {
+                entry: "Ammo".into(),
+                symbol: "playerBase".into(),
+                script: "Infinite_health_2".into(),
+            }
+        );
+        assert_eq!(r.symbols.len(), 2);
+    }
+
+    #[test]
+    fn registered_symbols() {
+        let s = "[ENABLE]\n  RegisterSymbol( Hook )\n//registersymbol(x)\n";
+        assert_eq!(registers(s, "hook"), Some("Hook"));
+        assert_eq!(registers(s, "x"), None);
+        assert_eq!(registers(s, "Hoo"), None);
     }
 
     #[test]
@@ -748,7 +953,7 @@ mod tests {
         };
         let s = Script {
             name: "s".into(),
-            script: "]]> <x> & y".into(),
+            script: "\n  [ENABLE]\r\n]]> <x> & y\t \r\n\n  ".into(),
         };
         let back = parse(write(&[e], std::slice::from_ref(&s)).as_bytes()).unwrap();
         assert_eq!(back.entries[0].label, "a <b> & \"c\"");

@@ -30,7 +30,7 @@ Decky plugin (`plugin/`) starts and stops it. Users drive it from a browser on a
 - Code patches (catchers, scripts, speedhack, unrandomizer) come out on detach, on attaching
   to another process and on SIGTERM. Refuse them while a job runs (`409 busy`) or while the
   game is paused (`409 conflict`).
-- Loading a list never freezes a value.
+- Loading a list or importing a table never freezes a value and never enables a script.
 - One job at a time: a scan, a pointer job, a trace or a preset. Every other job gets `409`.
 - Blocking work never runs on the async runtime. Use the rayon pool or `spawn_blocking`.
 

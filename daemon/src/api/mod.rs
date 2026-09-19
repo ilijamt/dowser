@@ -27,6 +27,8 @@ mod files;
 mod memory;
 mod pointers;
 #[cfg(feature = "debugger")]
+mod scripts;
+#[cfg(feature = "debugger")]
 mod trace;
 mod unity;
 
@@ -199,6 +201,8 @@ const FEATURE_ROUTES: &[(&[Feature], Routes)] = &[
     (&[Feature::Trace], trace::routes),
     #[cfg(feature = "debugger")]
     (&[Feature::Catchers], catchers::routes),
+    #[cfg(feature = "debugger")]
+    (&[Feature::Scripts], scripts::routes),
     (&[Feature::Unity], unity::routes),
 ];
 

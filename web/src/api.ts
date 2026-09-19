@@ -16,8 +16,8 @@ export interface ProcessInfo {
 }
 
 /** Optional daemon features, as `GET /api/status` lists the enabled ones. */
-export type Feature = 'memory' | 'pointers' | 'files' | 'trace' | 'catchers' | 'unity' | 'quantum'
-export const FEATURES: Feature[] = ['memory', 'pointers', 'files', 'trace', 'catchers', 'unity', 'quantum']
+export type Feature = 'memory' | 'pointers' | 'files' | 'trace' | 'catchers' | 'scripts' | 'unity' | 'quantum'
+export const FEATURES: Feature[] = ['memory', 'pointers', 'files', 'trace', 'catchers', 'scripts', 'unity', 'quantum']
 
 export type JobKind = 'scan' | 'pointers' | 'trace' | 'preset'
 
@@ -98,11 +98,15 @@ export interface PointerTargets extends Page<{ address: string; count: number }>
 export interface CtReport {
   imported?: number
   exported?: number
-  /** Auto Assembler scripts kept as text (never run) or written back. */
+  /** Auto Assembler scripts imported (never enabled on import) or written back. */
   scripts: number
   skipped: { name: string; reason: string }[]
-  /** Entries whose base is a symbol from a table's script, not a module: they never resolve. */
+  /** Entries whose base is a symbol no script of the list registers: they never resolve. */
   unresolved: string[]
+  /** Entries on a symbol a script registers: they resolve while that script is enabled. */
+  symbols: { entry: string; symbol: string; script: string }[]
+  /** Scripts whose description was not a valid script name. */
+  renamed: { from: string; to: string }[]
   notes: string[]
 }
 
@@ -350,6 +354,49 @@ export interface HookCode {
   original: CodeRow[]
   patch: CodeRow[]
   stub: CodeRow[]
+}
+
+/** An Auto Assembler script (`scripts` feature); its text comes from `scriptText`. */
+export interface ScriptItem {
+  name: string
+  enabled: boolean
+  /** The last failed check, enable or disable (`line N: ...`), while the text is unchanged. */
+  error: string | null
+  /** What the enabled script wrote. */
+  writes: { address: string; length: number }[]
+  /** `registersymbol` names, `$name` while it is enabled. */
+  symbols: string[]
+}
+
+/** What enabling a script would do, writing nothing; allocation addresses are planned. */
+export interface ScriptCheck {
+  allocs: { name: string; address: string; size: number }[]
+  writes: {
+    address: string
+    static?: string
+    /** Hex bytes, space-separated; empty inside the script's own allocations. */
+    original: string
+    new: string
+    before: CodeRow[]
+    after: CodeRow[]
+  }[]
+  symbols: string[]
+  note: string
+}
+
+/** A new script's text and a free name for it (`New script here`). */
+export interface ScriptTemplate {
+  name: string
+  script: string
+}
+
+/** One write of an enabled script, disassembled. */
+export interface ScriptWrite {
+  address: string
+  static?: string
+  /** Empty inside the script's own allocations. */
+  original: CodeRow[]
+  new: CodeRow[]
 }
 
 export type TraceKind = 'write' | 'access'
@@ -630,5 +677,17 @@ export const api = {
   uninstallCatch: (name: string) => request<void>('POST', `/api/vars/${encodeURIComponent(name)}/uninstall`),
   catchHook: (name: string) => request<HookCode>('GET', `/api/vars/${encodeURIComponent(name)}/hook`),
   deleteVar: (name: string) => request<void>('DELETE', `/api/vars/${encodeURIComponent(name)}`),
+  scripts: () => request<ScriptItem[]>('GET', '/api/scripts'),
+  scriptText: (name: string) => send('GET', `/api/scripts/${encodeURIComponent(name)}`).then((r) => r.text()),
+  putScript: (name: string, text: string) =>
+    send('PUT', `/api/scripts/${encodeURIComponent(name)}`, text, 'text/plain; charset=utf-8').then(() => undefined),
+  deleteScript: (name: string) => request<void>('DELETE', `/api/scripts/${encodeURIComponent(name)}`),
+  checkScript: (name: string) => request<ScriptCheck>('POST', `/api/scripts/${encodeURIComponent(name)}/check`),
+  enableScript: (name: string) => request<void>('POST', `/api/scripts/${encodeURIComponent(name)}/enable`),
+  disableScript: (name: string) => request<void>('POST', `/api/scripts/${encodeURIComponent(name)}/disable`),
+  /** The code-cave template at an instruction (`0x...`, `module+offset`, `$var`). */
+  scriptTemplate: (address: string) =>
+    request<ScriptTemplate>('GET', `/api/scripts/template?address=${encodeURIComponent(address)}`),
+  scriptCode: (name: string) => request<ScriptWrite[]>('GET', `/api/scripts/${encodeURIComponent(name)}/code`),
   removeWatch: (id: number) => request<void>('DELETE', `/api/watch/${id}`),
 }

@@ -37,6 +37,14 @@ const ROUTES: &[(&[Feature], &str, &str)] = &[
         "POST",
         "/api/pointers/compare",
     ),
+    (&[Feature::Scripts], "GET", "/api/scripts"),
+    (
+        &[Feature::Scripts],
+        "GET",
+        "/api/scripts/template?address=0x1000",
+    ),
+    // `GET /api/scripts/{name}/code` answers 404 until the script is enabled; the
+    // scripts tests cover it.
     (&[Feature::Trace], "GET", "/api/trace"),
     (&[Feature::Catchers], "POST", "/api/vars/obj/install"),
     // `GET /api/vars/{name}/hook` answers 404 until a hook is installed; the catcher
@@ -77,7 +85,7 @@ async fn check_routes(t: &T, disabled: &[Feature]) {
 async fn features_follow_the_build_and_the_data_folder() {
     let expect: &[&str] = if cfg!(feature = "debugger") {
         &[
-            "memory", "pointers", "files", "trace", "catchers", "unity", "quantum",
+            "memory", "pointers", "files", "trace", "catchers", "scripts", "unity", "quantum",
         ]
     } else {
         &["memory", "pointers", "files", "unity", "quantum"]

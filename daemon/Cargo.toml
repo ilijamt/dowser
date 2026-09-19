@@ -26,7 +26,7 @@ tower-http = { version = "0.7.1", features = ["fs", "cors", "limit", "set-header
 [features]
 default = ["debugger"]
 # Find what writes and pointer catchers: ptrace, code injection, the x86 encoder.
-debugger = ["iced-x86/encoder", "iced-x86/block_encoder"]
+debugger = ["iced-x86/encoder", "iced-x86/block_encoder", "iced-x86/code_asm", "iced-x86/op_code_info"]
 # FakeMemory and FakeHost outside tests, for the benchmark.
 fake = []
 

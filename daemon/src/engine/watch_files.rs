@@ -90,7 +90,10 @@ fn parse_list(text: &[u8], name: &str) -> Result<(Vec<Entry>, AddressList)> {
     for (i, s) in list.into_iter().enumerate() {
         let bad = |e: String| Error::BadRequest(format!("{name:?} entry {}: {e}", i + 1));
         let loc = Location::parse(&s.base, &s.offsets).map_err(bad)?;
-        if let Some(v) = loc.var().filter(|v| !vars.contains_key(*v)) {
+        if let Some(v) = loc
+            .var()
+            .filter(|v| !vars.contains_key(*v) && !registered(&scripts, v))
+        {
             return Err(bad(format!("no variable ${v}")));
         }
         let size = if s.ty.variable() {
@@ -124,6 +127,14 @@ fn parse_list(text: &[u8], name: &str) -> Result<(Vec<Entry>, AddressList)> {
             ..AddressList::default()
         },
     ))
+}
+
+/// Whether one of `scripts` registers `name` (`registersymbol(name)`): an entry may start
+/// from it, though it resolves only while that script is enabled.
+fn registered(scripts: &[Script], name: &str) -> bool {
+    scripts
+        .iter()
+        .any(|s| crate::ct::registers(&s.script, name) == Some(name))
 }
 
 impl AddressList {
@@ -190,6 +201,7 @@ impl Engine {
         let mut st = self.lock();
         // Read outside the lock: the game may have been switched meanwhile.
         st.same_session(session)?;
+        st.no_enabled_scripts("loading a list")?;
         // The list replaces the variables, so take every hook out of the game first.
         let hooked: Vec<String> = st.list.catches.keys().cloned().collect();
         for c in hooked {

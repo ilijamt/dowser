@@ -2,14 +2,17 @@
 import { computed, ref } from 'vue'
 import Button from 'openvue/button'
 import type { CodeRow, ValueType } from '../api'
-import { addToList, addressActions, can, catchAt } from '../actions'
+import { addToList, addressActions, can, catchAt, newScriptAt } from '../actions'
 import { TYPE_LABELS } from '../format'
+import { usePending } from '../composables/pending'
 import { CODE_ROWS, useViewerStore } from '../stores/viewer'
 import AddressButtons from './AddressButtons.vue'
+import ErrorNote from './ErrorNote.vue'
 
 // The memory viewer's disassembly (read-only): one row per instruction, and the selected
 // one's branch target and memory operand with the actions other cards offer.
 const v = useViewerStore()
+const { busy, run } = usePending()
 const grid = ref<HTMLElement | null>(null)
 
 const rows = computed(() => v.code?.items ?? [])
@@ -137,6 +140,17 @@ function onKey(e: KeyboardEvent) {
           :title="`Fill the Variables form with this code address${sel.register ? ` and ${sel.register}` : ''}, to pick the register and install a catcher`"
           @click="catchAt(sel.static ?? sel.address, sel.register)"
         />
+        <Button
+          v-if="can.scripts && isCode(sel)"
+          label="New script here"
+          :aria-label="`New script here: ${sel.static ?? sel.address}`"
+          size="small"
+          text
+          title="Open the script editor with a code cave at this instruction: a jump to new code that runs the original instructions and jumps back"
+          :disabled="busy('script')"
+          @click="run('script', () => newScriptAt(sel!.static ?? sel!.address, 'memory'))"
+        />
+        <ErrorNote at="memory" />
       </aside>
     </div>
   </div>

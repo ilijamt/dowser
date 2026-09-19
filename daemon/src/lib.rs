@@ -1,4 +1,10 @@
 pub mod api;
+#[cfg(feature = "debugger")]
+pub mod assembler;
+#[cfg(feature = "debugger")]
+pub mod auto_assembler;
+#[cfg(feature = "debugger")]
+pub mod cave;
 pub mod ct;
 pub mod disasm;
 pub mod dissect;
@@ -18,6 +24,8 @@ pub mod process;
 #[cfg(all(feature = "debugger", target_os = "linux", target_arch = "x86_64"))]
 mod ptrace;
 pub mod regs;
+#[cfg(feature = "debugger")]
+pub mod resolve;
 pub mod scan;
 #[cfg(feature = "debugger")]
 pub mod trace;

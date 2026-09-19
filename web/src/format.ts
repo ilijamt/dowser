@@ -1,4 +1,12 @@
-import type { Op, ValueType } from './api'
+import type { CodeRow, Op, ValueType } from './api'
+
+/** Disassembly rows as text: address (module+offset inside an image), bytes and instruction in aligned columns. */
+export function codeLines(code: CodeRow[]): string {
+  const at = (l: CodeRow) => l.static ?? l.address
+  const a = Math.max(...code.map((l) => at(l).length))
+  const b = Math.max(...code.map((l) => l.bytes.length))
+  return code.map((l) => `${at(l).padEnd(a)}  ${l.bytes.padEnd(b)}  ${l.text}`).join('\n')
+}
 
 /** Bytes of each number type, in the order the memory viewer's inspector lists them. */
 export const TYPE_SIZE: Partial<Record<ValueType, number>> = {

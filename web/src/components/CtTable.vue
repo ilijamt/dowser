@@ -8,7 +8,7 @@ import { usePending } from '../composables/pending'
 import { count } from '../format'
 
 // Cheat Engine tables in the address list's Saved lists popover. Auto Assembler scripts in a
-// table are kept as text only: dowser never runs them.
+// table become the list's scripts: never run on import, only when the user enables one.
 const w = useWatchStore()
 const { confirm } = useGuard()
 const { busy, run } = usePending()
@@ -44,7 +44,7 @@ function picked(e: Event) {
         severity="secondary"
         text
         :disabled="busy()"
-        title="Entries, groups and pointers from a table; its scripts are kept as text, never run"
+        title="Entries, groups and pointers from a table; its scripts are kept, never run on import"
         @click="picker?.click()"
       />
       <Button
@@ -53,7 +53,7 @@ function picked(e: Event) {
         size="small"
         severity="secondary"
         text
-        :disabled="busy() || !(w.items.length || w.scripts.length)"
+        :disabled="busy() || !(w.items.length || w.scripts.length || w.kept.length)"
         title="Save the address list as a .CT file Cheat Engine opens"
         @click="run('', w.exportCt)"
       />
