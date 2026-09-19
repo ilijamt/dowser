@@ -25,6 +25,8 @@ mod pointer_tabs;
 pub mod presets;
 pub mod saved;
 mod scan_files;
+#[cfg(feature = "debugger")]
+mod scripts;
 pub mod structs;
 mod tabs;
 #[cfg(feature = "debugger")]
@@ -308,6 +310,9 @@ struct State {
     #[cfg(feature = "debugger")]
     trace: Option<trace_job::TraceState>,
     catchers: Catchers,
+    /// Enabled Auto Assembler scripts.
+    #[cfg(feature = "debugger")]
+    scripts: scripts::Scripts,
 }
 
 impl Default for State {
@@ -323,6 +328,8 @@ impl Default for State {
             #[cfg(feature = "debugger")]
             trace: None,
             catchers: Catchers::default(),
+            #[cfg(feature = "debugger")]
+            scripts: scripts::Scripts::default(),
         }
     }
 }
@@ -412,6 +419,18 @@ impl State {
         self.job.map_or(Ok(()), |j| Err(j.busy()))
     }
 
+    /// Refuses while a script is enabled: `what` would replace or drop it.
+    fn no_enabled_scripts(&self, what: &str) -> Result<()> {
+        #[cfg(feature = "debugger")]
+        if let Some(name) = self.scripts.first_enabled() {
+            return Err(Error::Conflict(format!(
+                "the script {name:?} is enabled; disable it before {what}"
+            )));
+        }
+        let _ = what;
+        Ok(())
+    }
+
     /// Like `idle`, but `own` (the job asking, if any) does not count.
     fn idle_but(&self, own: Option<Job>) -> Result<()> {
         match self.job {
@@ -429,8 +448,10 @@ impl State {
     /// variables. The old process is let go first. Only the pointer tabs are kept.
     fn released(&mut self, target: Option<Target>) -> Self {
         if let Some(old) = self.target.as_mut() {
-            // Never left stopped; then its code is put back (catchers).
+            // Never left stopped; then its code is put back (scripts, catchers).
             old.unpause();
+            #[cfg(feature = "debugger")]
+            self.scripts.release(&*old.mem);
             self.catchers.release(&*old.mem);
         }
         Self {

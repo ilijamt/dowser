@@ -61,7 +61,7 @@ fn heap(len: usize, values: &[(usize, i32)]) -> Vec<u8> {
 struct T {
     router: Router,
     mem: Arc<FakeMemory>,
-    // Only the catcher test (debugger) shuts the engine down.
+    // Only the catcher and script tests (debugger) shut the engine down.
     #[cfg_attr(not(feature = "debugger"), allow(dead_code))]
     engine: Arc<Engine>,
 }
@@ -211,6 +211,8 @@ mod presets;
 mod process;
 mod quantum;
 mod scan;
+#[cfg(feature = "debugger")]
+mod scripts;
 mod security;
 #[cfg(feature = "debugger")]
 mod trace;

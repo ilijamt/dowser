@@ -17,7 +17,8 @@ device. On the Deck, a Decky plugin starts and stops it and holds its settings.
 - Pointer scans and rescans, to find a value again after the game restarts.
 - A memory viewer with a hex editor, a disassembler and a structure dissector.
 - Find what writes / accesses an address.
-- Code injection (64-bit x86 games): pointer catchers, and `.CT` table import and export.
+- Code injection (64-bit x86 games): pointer catchers, Cheat Engine's Auto Assembler
+  scripts, and `.CT` table import and export.
 - Unity IL2CPP games: classes, fields and objects by name, named paths that survive game
   updates, a dictionary and list editor, edit presets, and Photon Quantum support.
 
@@ -50,7 +51,8 @@ counter from another terminal with `docker exec dowser-dev sh -c 'echo inc > /tm
 To work on a real game's memory away from the Deck, `cargo run --release --example snapshot -- <dir>`
 serves the API and UI over a memory snapshot: a folder with `maps`, `process.txt` and
 `mem/<start>-<end>.bin` per readable region (copied from the Deck with `GET /api/memory`).
-Writes stay in memory. `DOWSER_DISABLE` in the environment works as `--disable`.
+Writes stay in memory and code injection is simulated. `DOWSER_DISABLE` and `DOWSER_DATA`
+in the environment work as `--disable` and `--data`.
 
 ## Docs
 

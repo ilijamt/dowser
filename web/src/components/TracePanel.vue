@@ -6,7 +6,7 @@ import InputNumber from 'openvue/inputnumber'
 import Message from 'openvue/message'
 import SelectButton from 'openvue/selectbutton'
 import type { CatchWhen, Reg, TraceItem, TraceKind } from '../api'
-import { addressActions, can, closeTool, viewCode } from '../actions'
+import { addressActions, can, closeTool, newScriptAt, viewCode } from '../actions'
 import { count, isUserPointer, sentence } from '../format'
 import { ask } from '../composables/ask'
 import { usePending } from '../composables/pending'
@@ -177,6 +177,16 @@ const where = (it: TraceItem) => (it.moved ? (it.moved.static ?? it.moved.addres
                     text
                     title="Show the code around this instruction in the memory viewer"
                     @click="viewCode(it.address)"
+                  />
+                  <Button
+                    v-if="can.scripts"
+                    label="New script here"
+                    :aria-label="`New script here: ${where(it)}`"
+                    size="small"
+                    text
+                    title="Open the script editor with a code cave at this instruction"
+                    :disabled="busy(it.address)"
+                    @click="run(it.address, () => newScriptAt(where(it), 'trace'))"
                   />
                   <Button
                     :label="open[it.address] ? 'Hide details' : 'Details'"

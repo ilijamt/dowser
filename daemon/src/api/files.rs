@@ -120,7 +120,7 @@ enum ImportMode {
 }
 
 /// A Cheat Engine table (the raw file) into the address list: the report. Its scripts
-/// are kept as text and never run.
+/// are kept as text; importing never runs one.
 async fn import_ct(
     State(app): State<App>,
     Query(q): Query<ImportQuery>,
@@ -140,12 +140,7 @@ async fn ct_scripts(State(app): State<App>) -> ApiResult<impl IntoResponse> {
 }
 
 async fn clear_ct_scripts(State(app): State<App>) -> ApiResult<StatusCode> {
-    app.run(|e| {
-        e.clear_ct_scripts();
-        Ok(())
-    })
-    .await
-    .map(no_content)
+    app.run(|e| e.clear_ct_scripts()).await.map(no_content)
 }
 
 /// Pointer lists.

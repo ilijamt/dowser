@@ -120,14 +120,28 @@
       <Description>"Infinite health"</Description>
       <VariableType>Auto Assembler Script</VariableType>
       <AssemblerScript>[ENABLE]
-aobscanmodule(hp,Game.exe,89 46 44 8B)
+aobscanmodule(hp,Game.exe,89 46 44 8B 45 10)
 alloc(newmem,$1000,hp)
+label(return)
 label(playerBase)
 registersymbol(playerBase)
+
 newmem:
   mov [playerBase],rsi
+  mov [rsi+44],eax
+  mov eax,[rbp+10]
   jmp return
+playerBase:
+  dq 0
+
+hp:
+  jmp newmem
+  nop
+return:
+
 [DISABLE]
+hp:
+  db 89 46 44 8B 45 10
 unregistersymbol(playerBase)
 dealloc(newmem)
 </AssemblerScript>

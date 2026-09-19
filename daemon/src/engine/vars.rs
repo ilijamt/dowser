@@ -114,6 +114,7 @@ impl AddressList {
     pub(super) fn export_vars(&self) -> Vec<SavedVar> {
         self.vars
             .iter()
+            .filter(|(n, _)| !self.symbols.contains(*n))
             .map(|(n, l)| match self.catches.get(n) {
                 Some(def) => SavedVar {
                     name: n.clone(),
@@ -133,10 +134,22 @@ impl AddressList {
 }
 
 impl State {
-    /// Refuses a new variable `name` once there are `MAX_VARS`.
+    /// Refuses a new variable `name` once there are `MAX_VARS`, and one that is an
+    /// enabled script's symbol.
     pub(super) fn reserve_var(&self, name: &str) -> Result<()> {
-        if !self.list.vars.contains_key(name) && self.list.vars.len() >= MAX_VARS {
+        self.not_a_symbol(name)?;
+        let user = self.list.vars.len() - self.list.symbols.len();
+        if !self.list.vars.contains_key(name) && user >= MAX_VARS {
             return Err(Error::BadRequest(format!("at most {MAX_VARS} variables")));
+        }
+        Ok(())
+    }
+
+    fn not_a_symbol(&self, name: &str) -> Result<()> {
+        if self.list.symbols.contains(name) {
+            return Err(Error::Conflict(format!(
+                "${name} is a symbol an enabled script registered"
+            )));
         }
         Ok(())
     }
@@ -150,6 +163,7 @@ impl Engine {
                 .list
                 .vars
                 .iter()
+                .filter(|(name, _)| !st.list.symbols.contains(*name))
                 .map(|(name, l)| {
                     let item = VarItem {
                         name: name.clone(),
@@ -204,6 +218,7 @@ impl Engine {
     /// Removes `$name`; refused while an address list entry uses it.
     pub fn delete_var(&self, name: &str) -> Result<()> {
         let mut st = self.lock();
+        st.not_a_symbol(name)?;
         if let Some(w) = st.list.entries.iter().find(|w| w.loc.var() == Some(name)) {
             return Err(Error::Conflict(format!(
                 "${name} is used by {:?}; change that entry first",

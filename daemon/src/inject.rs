@@ -184,6 +184,16 @@ pub fn steal(code: &[u8], at: u64) -> Result<Stolen, String> {
 }
 
 impl Stolen {
+    /// The original bytes the jump would replace.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The instructions in them, decoded at their addresses.
+    pub fn instructions(&self) -> &[Instruction] {
+        &self.ins
+    }
+
     /// The hook: the stub on `page`, capturing `reg` into `page + SLOT` (when `cond`
     /// holds, if given), and the jump that replaces the stolen bytes.
     pub fn encode(self, page: u64, reg: Gpr, cond: Option<Cond>) -> Result<Hook, String> {

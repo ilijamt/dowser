@@ -199,6 +199,24 @@ pub fn check_var_name(name: &str) -> Result<(), String> {
     }
 }
 
+/// `base`, or `base_2`, `base_3`, ... (cut to stay within 32 characters): the first that
+/// is not in `taken`, case ignored. `base` must be ASCII.
+pub fn free_name(base: &str, taken: &[&str]) -> String {
+    let free = |n: &str| !taken.iter().any(|t| t.eq_ignore_ascii_case(n));
+    if free(base) {
+        return base.into();
+    }
+    (2..)
+        .map(|k| {
+            let tail = format!("_{k}");
+            let mut b = base.to_string();
+            b.truncate(32 - tail.len());
+            b + &tail
+        })
+        .find(|n| free(n))
+        .expect("some suffix is free")
+}
+
 /// `[[base]+o1]+o2`: start at the base; for each offset read a pointer there and add it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Location {

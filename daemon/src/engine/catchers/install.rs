@@ -86,6 +86,11 @@ fn row_addr(r: &Row) -> Option<u64> {
 }
 
 impl Catchers {
+    /// The code ranges installed hooks have patched.
+    pub(in crate::engine) fn occupied(&self) -> Vec<(u64, usize)> {
+        self.hooks.values().map(|h| (h.at, h.patch.len())).collect()
+    }
+
     /// Every installed hook's stub, so find what writes can name code running there.
     pub(in crate::engine) fn moved(&self) -> Vec<Moved> {
         self.hooks
@@ -206,6 +211,16 @@ impl Engine {
             return Err(Error::BadRequest(format!(
                 "${other} already hooks the code there"
             )));
+        }
+        if st
+            .scripts
+            .occupied("")
+            .iter()
+            .any(|&(a, l)| at < a + l as u64 && a < at + READ as u64)
+        {
+            return Err(Error::BadRequest(
+                "an enabled script patched the code there".into(),
+            ));
         }
         let mut bytes = [0u8; READ];
         let n = mem.read_at(at, &mut bytes);

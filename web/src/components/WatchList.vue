@@ -19,6 +19,7 @@ import LocationDialog from './LocationDialog.vue'
 import SavedLists from './SavedLists.vue'
 import CtNotes from './CtNotes.vue'
 import CtTable from './CtTable.vue'
+import ScriptList from './ScriptList.vue'
 import VarList from './VarList.vue'
 import WatchRow from './WatchRow.vue'
 
@@ -171,6 +172,7 @@ const {
     <LocationDialog v-model:visible="dialog" :entry="editing" />
     <CtNotes />
     <VarList />
+    <ScriptList v-if="can.scripts" />
     <div class="table-scroll">
       <table class="wl">
         <!-- Fixed widths, so long descriptions and addresses wrap or shorten instead of pushing

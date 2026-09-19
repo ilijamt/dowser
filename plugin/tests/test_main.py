@@ -124,7 +124,7 @@ class PluginTest(unittest.TestCase):
         self.assertNotIn("--disable", self.p._argv())
         run(self.p.set_debugger(False))
         argv = self.p._argv()
-        self.assertEqual(argv[argv.index("--disable") + 1], "trace,catchers")
+        self.assertEqual(argv[argv.index("--disable") + 1], "trace,catchers,scripts")
         run(self.p.set_debugger(True))
         self.assertNotIn("--disable", self.p._argv())
 

@@ -1,5 +1,5 @@
 //! Optional features: each adds its own routes and status fields, and can be switched
-//! off at start (`--disable`). `trace` and `catchers` also need the `debugger` cargo
+//! off at start (`--disable`). `trace`, `catchers` and `scripts` also need the `debugger` cargo
 //! feature.
 
 /// In the order status lists them.
@@ -15,6 +15,8 @@ pub enum Feature {
     Trace,
     /// Installing pointer catchers in the game's code.
     Catchers,
+    /// Auto Assembler scripts: kept, checked, enabled and disabled in the game.
+    Scripts,
     /// The classes of a Unity IL2CPP game.
     Unity,
     /// Asset names of Photon Quantum games (`engines/quantum.rs`), in the Unity browser.
@@ -22,12 +24,13 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 7] = [
+    pub const ALL: [Feature; 8] = [
         Feature::Memory,
         Feature::Pointers,
         Feature::Files,
         Feature::Trace,
         Feature::Catchers,
+        Feature::Scripts,
         Feature::Unity,
         Feature::Quantum,
     ];
@@ -51,7 +54,8 @@ impl Feature {
 
     /// Whether this build has it.
     fn built(self) -> bool {
-        cfg!(feature = "debugger") || !matches!(self, Feature::Trace | Feature::Catchers)
+        cfg!(feature = "debugger")
+            || !matches!(self, Feature::Trace | Feature::Catchers | Feature::Scripts)
     }
 
     fn bit(self) -> u8 {
@@ -109,7 +113,7 @@ mod tests {
         let all = Features::new(&[], true);
         let expect: &[&str] = if cfg!(feature = "debugger") {
             &[
-                "memory", "pointers", "files", "trace", "catchers", "unity", "quantum",
+                "memory", "pointers", "files", "trace", "catchers", "scripts", "unity", "quantum",
             ]
         } else {
             &["memory", "pointers", "files", "unity", "quantum"]

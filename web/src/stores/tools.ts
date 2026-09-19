@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { reactive, ref } from 'vue'
+import type { ScriptTemplate } from '../api'
 
 export type Tool = 'memory' | 'struct' | 'pointers' | 'trace' | 'unity' | 'assets'
 
@@ -18,5 +19,7 @@ export const useToolsStore = defineStore('tools', () => {
   const browse = ref<string | null>(null)
   // A code address (and the register likely meant) another card asked the Variables form to catch; the form takes it.
   const catchAt = ref<{ code: string; register?: string } | null>(null)
-  return { open, browse, catchAt }
+  // A new script another card asked for (New script here); the Scripts section opens its editor with it.
+  const script = ref<ScriptTemplate | null>(null)
+  return { open, browse, catchAt, script }
 })

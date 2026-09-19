@@ -98,8 +98,15 @@ pub(super) struct AddressList {
     /// Variables that are pointer catchers: their definition (installing is `catchers`).
     pub(super) catches: Catches,
     pub(super) presets: NamedList<Preset>,
-    /// Auto Assembler scripts from imported Cheat Engine tables: text only, never run.
+    /// Auto Assembler scripts (`scripts`), also those of imported Cheat Engine tables.
     pub(super) scripts: Vec<Script>,
+    /// Variables that are the registered symbols of enabled scripts: never saved, listed
+    /// or edited, and gone once the script is disabled.
+    pub(super) symbols: std::collections::BTreeSet<String>,
+    /// Each script's last failed check: the text it was for, and the error. Only shown
+    /// while the text is unchanged.
+    #[cfg(feature = "debugger")]
+    pub(super) script_errors: std::collections::BTreeMap<String, (String, String)>,
     /// Structure dissector definitions.
     pub(super) structs: NamedList<StructDef>,
 }
@@ -120,7 +127,7 @@ impl AddressList {
 
     /// Only entries (or nothing): saved as a bare array, the older format.
     pub(super) fn has_entries_only(&self) -> bool {
-        self.vars.is_empty()
+        self.vars.keys().all(|v| self.symbols.contains(v))
             && self.presets.is_empty()
             && self.scripts.is_empty()
             && self.structs.is_empty()
