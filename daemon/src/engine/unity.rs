@@ -59,6 +59,39 @@ impl Unity {
         }
     }
 
+    /// The code of method `name` of class `class` (`Namespace.Name`) taking `params` (C#
+    /// type names), static or not: None when the game has no such method (or class), an
+    /// error while the class is not loaded or the method has no code.
+    #[cfg(feature = "debugger")]
+    pub(super) fn method_code(
+        &self,
+        mem: &dyn Memory,
+        class: &str,
+        name: &str,
+        params: &[&str],
+        instance: bool,
+    ) -> Option<std::result::Result<u64, String>> {
+        let index = *self.by_full.get(class)?;
+        let Some(c) = self.il.class(mem, index) else {
+            return Some(Err(format!(
+                "{class} is not loaded yet: the game has not used it"
+            )));
+        };
+        let m = c.methods.iter().find(|m| {
+            m.name == name && m.is_static != instance && m.param_types.iter().eq(params)
+        })?;
+        Some(match m.address {
+            0 => Err(format!("{class}.{name} has no compiled code")),
+            a => Ok(a),
+        })
+    }
+
+    /// The image format of `GameAssembly`: the game's calling convention.
+    #[cfg(feature = "debugger")]
+    pub(super) fn format(&self) -> crate::modules::Format {
+        self.il.format
+    }
+
     /// A class's table index: by `Namespace.Name`, or a bare name only one class has.
     fn class_index(&self, name: &str) -> Option<usize> {
         self.by_full
@@ -350,7 +383,7 @@ type Found = (Arc<dyn Memory>, Arc<Unity>, Arc<Modules>);
 
 impl Engine {
     /// The game's IL2CPP data, found on first use after an attach.
-    fn unity(&self) -> Result<Found> {
+    pub(super) fn unity(&self) -> Result<Found> {
         let (mem, cell, mods) = {
             let mut st = self.lock();
             let t = st.target_mut()?;

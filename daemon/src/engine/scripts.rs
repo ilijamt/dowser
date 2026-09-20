@@ -11,7 +11,7 @@ use crate::auto_assembler::{self, Node};
 use crate::cave;
 use crate::ct::Script;
 use crate::disasm::{self, Row};
-use crate::inject::{PAGE, READ};
+use crate::inject::READ;
 use crate::location::{Base, check_var_name};
 use crate::resolve::{self, Plan, Write};
 use crate::trace::{Patch, Tracee, tracee};
@@ -211,7 +211,7 @@ impl Run<'_> {
     fn enable(&self, text: &str) -> Outcome<Enabled> {
         let mem = &*self.r.mem;
         let script = auto_assembler::parse(text).map_err(|e| e.to_string())?;
-        let resolve_at = |fixed: &HashMap<String, u64>| {
+        let resolve_at = |fixed: &resolve::Fixed| {
             resolve::resolve_at(
                 &script.enable,
                 mem,
@@ -223,34 +223,33 @@ impl Run<'_> {
             )
             .map_err(|e| e.to_string())
         };
-        let plan = resolve_at(&HashMap::new())?;
+        let plan = resolve_at(&resolve::Fixed::default())?;
         if plan.allocs.len() > MAX_ALLOCS {
             return Err(format!("at most {MAX_ALLOCS} allocations per script"));
         }
         self.check_symbols(&plan)?;
         let t = tracee(mem).map_err(fail("writing the game's code"))?;
 
-        // Each planned page is mapped once; allocations keep their place in it. Scans are
-        // not repeated.
-        let mut pages: Vec<(u64, u64)> = Vec::new();
-        let mut fixed: HashMap<String, u64> = plan
-            .scans
-            .iter()
-            .map(|(n, a)| (n.to_ascii_lowercase(), *a))
-            .collect();
+        // Each planned run of pages is mapped once; allocations keep their place in it.
+        // Scans and reads are not repeated.
+        let mut fixed = resolve::Fixed::from_plan(&plan);
+        let mut runs: Vec<(u64, u64, u64)> = Vec::new();
+        for &(planned, size) in &plan.runs {
+            let real = t
+                .alloc_near(planned, size)
+                .map_err(fail("allocating memory in the game"))?;
+            runs.push((planned, size, real));
+        }
         for a in &plan.allocs {
-            let planned = a.address - a.address % PAGE;
-            let real = match pages.iter().find(|(p, _)| *p == planned) {
-                Some(&(_, real)) => real,
-                None => {
-                    let real = t
-                        .alloc_near(planned)
-                        .map_err(fail("allocating memory in the game"))?;
-                    pages.push((planned, real));
-                    real
-                }
+            let Some(&(planned, _, real)) = runs
+                .iter()
+                .find(|&&(p, n, _)| (p..p + n).contains(&a.address))
+            else {
+                return Err(format!("alloc '{}' lies in no planned page", a.name));
             };
-            fixed.insert(a.name.to_ascii_lowercase(), real + (a.address - planned));
+            fixed
+                .names
+                .insert(a.name.to_ascii_lowercase(), real + (a.address - planned));
         }
         let plan = resolve_at(&fixed).map_err(|e| format!("{e} (linked at the pages mapped)"))?;
 
@@ -364,15 +363,13 @@ impl State {
     /// a running 64-bit game), then what they resolve with.
     fn script_run(&mut self, name: &str) -> Result<Run<'_>> {
         self.idle()?;
-        if self.target()?.paused {
-            return Err(Error::Conflict(
-                "the game is paused; resume it first".into(),
-            ));
-        }
+        self.target()?.require_running()?;
         let r = self.resolver_for([])?;
         check_64(&r)?;
         let mut occupied = self.catchers.occupied();
         occupied.extend(self.scripts.occupied(name));
+        occupied.extend(self.speedhack.occupied());
+        occupied.extend(self.unrandom.occupied());
         Ok(Run {
             r,
             symbols: self.scripts.symbols(name),
@@ -485,6 +482,8 @@ impl Engine {
             let text = st.script_text(name)?;
             let mut occupied = st.catchers.occupied();
             occupied.extend(st.scripts.occupied(name));
+            occupied.extend(st.speedhack.occupied());
+            occupied.extend(st.unrandom.occupied());
             let symbols = st.scripts.symbols(name);
             (text, st.resolver_for([])?, occupied, symbols)
         };
@@ -560,12 +559,15 @@ impl Engine {
             let st = self.lock();
             let mut occupied = st.catchers.occupied();
             occupied.extend(st.scripts.occupied(""));
+            occupied.extend(st.speedhack.occupied());
+            occupied.extend(st.unrandom.occupied());
             if occupied
                 .iter()
                 .any(|&(a, l)| at < a + l as u64 && a < at + READ as u64)
             {
                 return Err(Error::BadRequest(
-                    "a catcher or an enabled script already patched the code there".into(),
+                    "a catcher, an enabled script, the speedhack or the unrandomizer already patched the code there"
+                        .into(),
                 ));
             }
             st.list.scripts.iter().map(|s| s.name.clone()).collect()

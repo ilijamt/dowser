@@ -1,5 +1,7 @@
 //! Modules of a process: the files it maps, PE and ELF images extended to their real size.
 
+pub mod exports;
+
 use crate::maps::Region;
 use crate::memory::Memory;
 use crate::value::fmt_addr;

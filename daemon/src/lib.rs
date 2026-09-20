@@ -28,5 +28,9 @@ pub mod regs;
 pub mod resolve;
 pub mod scan;
 #[cfg(feature = "debugger")]
+pub mod speedhack;
+#[cfg(feature = "debugger")]
 pub mod trace;
+#[cfg(feature = "debugger")]
+pub mod unrandom;
 pub mod value;

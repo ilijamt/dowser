@@ -15,9 +15,11 @@ import PointerPanel from './components/PointerPanel.vue'
 import MemoryViewer from './components/MemoryViewer.vue'
 import StructView from './components/StructView.vue'
 import TracePanel from './components/TracePanel.vue'
+import SpeedhackPanel from './components/SpeedhackPanel.vue'
+import UnrandomPanel from './components/UnrandomPanel.vue'
 import WatchList from './components/WatchList.vue'
 import NameDialog from './components/NameDialog.vue'
-import type { TabInfo } from './api'
+import { api, type TabInfo } from './api'
 import { TYPE_LABELS, count } from './format'
 import { useDaemonStore } from './stores/daemon'
 import { useScanStore } from './stores/scan'
@@ -45,6 +47,8 @@ const TOOLS: { id: Tool; label: string; offered: () => boolean; unity?: boolean 
   { id: 'struct', label: 'Structure', offered: () => can.struct },
   { id: 'trace', label: 'Find what writes', offered: () => can.trace },
   { id: 'pointers', label: 'Pointer scan', offered: () => can.pointers },
+  { id: 'speedhack', label: 'Speedhack', offered: () => can.speedhack },
+  { id: 'unrandom', label: 'Unrandomizer', offered: () => can.unrandomizer },
   { id: 'unity', label: 'Classes', offered: () => can.unityTools, unity: true },
   { id: 'assets', label: 'Assets', offered: () => can.unityTools, unity: true },
 ]
@@ -75,6 +79,11 @@ const { confirm } = useGuard()
 const toast = useToast()
 
 const frozen = computed(() => watchStore.items.filter((it) => it.frozen).length)
+// The game's speed while the speedhack runs it at another one (its hooks stay in at 1).
+const speed = computed(() => {
+  const v = daemon.status?.speedhack?.speed
+  return v != null && v !== 1 ? v : null
+})
 const paused = computed(() => s.connected && !!proc.value && proc.value.alive !== false && !!daemon.status?.paused)
 
 function detach(e: Event) {
@@ -162,6 +171,17 @@ watch(
             :value="`${frozen} frozen`"
             title="dowser keeps writing these address list values to the game"
           />
+          <span v-if="speed != null" class="speed-tag">
+            <Tag severity="warn" :value="`Speed ${speed}×`" title="The speedhack runs the game's clocks at this speed" />
+            <Button
+              label="Normal speed"
+              size="small"
+              text
+              severity="secondary"
+              :disabled="proc.alive === false"
+              @click="daemon.act(() => api.setSpeed(1), 'speedhack')"
+            />
+          </span>
         </span>
         <span v-else class="muted">no process attached</span>
         <Button v-if="!picker" label="Change process" size="small" severity="secondary" text @click="openPicker" />
@@ -291,6 +311,8 @@ watch(
           <StructView v-if="can.struct" v-show="tools.open.struct" />
           <TracePanel v-if="can.trace" v-show="tools.open.trace" />
           <PointerPanel v-if="can.pointers" v-show="tools.open.pointers" />
+          <SpeedhackPanel v-if="can.speedhack" v-show="tools.open.speedhack" />
+          <UnrandomPanel v-if="can.unrandomizer" v-show="tools.open.unrandom" />
           <UnityPanel v-if="can.unityTools" v-show="tools.open.unity" />
           <GameAssets v-if="can.unityTools" v-show="tools.open.assets" />
         </div>
@@ -395,6 +417,11 @@ watch(
   gap: 0.4rem;
   min-width: 0;
   margin-right: 0.25rem;
+}
+.speed-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
 }
 .controls {
   display: flex;

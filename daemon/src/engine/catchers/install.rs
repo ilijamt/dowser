@@ -222,13 +222,33 @@ impl Engine {
                 "an enabled script patched the code there".into(),
             ));
         }
+        if st
+            .speedhack
+            .occupied()
+            .iter()
+            .any(|&(a, l)| at < a + l as u64 && a < at + READ as u64)
+        {
+            return Err(Error::BadRequest(
+                "the speedhack hooks the code there".into(),
+            ));
+        }
+        if st
+            .unrandom
+            .occupied()
+            .iter()
+            .any(|&(a, l)| at < a + l as u64 && a < at + READ as u64)
+        {
+            return Err(Error::BadRequest(
+                "the unrandomizer hooked the code there".into(),
+            ));
+        }
         let mut bytes = [0u8; READ];
         let n = mem.read_at(at, &mut bytes);
         let fail = |what: &str, e: std::io::Error| Error::BadRequest(format!("{what}: {e}"));
         // Every refusal comes before the page exists: a refused hook leaves nothing behind.
         let stolen = inject::steal(&bytes[..n], at).map_err(Error::BadRequest)?;
         let page = tracee(&*mem)
-            .and_then(|t| t.alloc_near(at))
+            .and_then(|t| t.alloc_near(at, inject::PAGE))
             .map_err(|e| fail("allocating memory in the game", e))?;
         let hook = stolen.encode(page, reg, cond).map_err(Error::BadRequest)?;
         // The page is new, so no thread runs it yet: write it before the jump exists.

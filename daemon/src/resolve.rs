@@ -8,6 +8,9 @@
 //! encodes.
 //!
 //! Writes inside a planned allocation have an empty `original`: the page is not mapped yet.
+//!
+//! `readmem` copies the game's bytes raw: code with RIP-relative operands or relative
+//! branches runs wrong when the copy sits elsewhere, as in Cheat Engine.
 
 use std::collections::HashMap;
 
@@ -28,6 +31,33 @@ pub struct Plan {
     pub symbols: Vec<(String, u64)>,
     /// What each `aobscan` found, by name.
     pub scans: Vec<(String, u64)>,
+    /// What each `readmem` copied, in the section's order.
+    pub reads: Vec<Vec<u8>>,
+    /// Planned runs of pages, `(start, size)`, each mapped as one; every new allocation
+    /// lies in one of them.
+    pub runs: Vec<Run>,
+}
+
+/// A run of pages: start and size.
+pub type Run = (u64, u64);
+
+/// What linking again takes as given instead of finding it anew.
+#[derive(Debug, Default)]
+pub struct Fixed {
+    /// Lowercase names: allocations at the addresses they really got, `aobscan` results.
+    pub names: HashMap<String, u64>,
+    /// `Plan::reads`, so the game is read once.
+    pub reads: Vec<Vec<u8>>,
+}
+
+impl Fixed {
+    /// A plan's scans and reads; the caller adds the allocations.
+    pub fn from_plan(plan: &Plan) -> Self {
+        Self {
+            names: plan.scans.iter().map(|(n, a)| (key(n), *a)).collect(),
+            reads: plan.reads.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +100,11 @@ fn err<T>(line: u32, message: impl Into<String>) -> Res<T> {
 /// Scan chunk size; hits are counted by their start, so chunks never double count.
 const CHUNK: u64 = 4 << 20;
 const ALLOC_ALIGN: u64 = 16;
+/// Largest `alloc`, and all of a section's together. Each run needs a free gap of its own
+/// size within ±2 GB of the code, and its pages stay mapped after disable.
+pub const MAX_ALLOC: u64 = 0x10000;
+/// Largest `readmem`.
+pub const MAX_READ: u64 = 4096;
 /// Reach of `jmp rel32`, less a page, for sharing a page between allocations.
 const SHARE_REACH: u64 = 0x7fff_0000 - PAGE;
 
@@ -254,6 +289,12 @@ fn bind(i: &mut Instruction, kind: SymbolKind, addr: u64) {
 
 enum Item {
     Bytes(Vec<u8>),
+    /// A `readmem`, read once every name is known.
+    Read {
+        address: Expr,
+        size: usize,
+        line: u32,
+    },
     Code {
         instruction: Instruction,
         symbol: Option<(String, SymbolKind)>,
@@ -274,7 +315,7 @@ impl Block {
             .iter()
             .map(|i| match i {
                 Item::Bytes(x) => x.len(),
-                Item::Code { size, .. } => *size,
+                Item::Read { size, .. } | Item::Code { size, .. } => *size,
             } as u64)
             .sum()
     }
@@ -295,13 +336,13 @@ pub fn resolve(
         symbols,
         vars,
         occupied,
-        &HashMap::new(),
+        &Fixed::default(),
     )
 }
 
-/// Like `resolve`, with names already known in `fixed` (lowercase): allocations at the
-/// addresses they really got, and `aobscan` results, which are not scanned again. For
-/// linking again once the pages are mapped.
+/// Like `resolve`, with what `fixed` gives taken as known: allocations at the addresses
+/// they really got, `aobscan` results (not scanned again) and `readmem` bytes (not read
+/// again). For linking again once the pages are mapped.
 pub fn resolve_at(
     section: &Section,
     mem: &dyn Memory,
@@ -309,7 +350,7 @@ pub fn resolve_at(
     symbols: &HashMap<String, u64>,
     vars: &Vars,
     occupied: &[(u64, usize)],
-    fixed: &HashMap<String, u64>,
+    fixed: &Fixed,
 ) -> Result<Plan, ResolveError> {
     let mut cx = Ctx {
         mem,
@@ -323,9 +364,9 @@ pub fn resolve_at(
     for n in &section.nodes {
         let (name, at) = match n {
             Node::AobScan { name, .. } | Node::AobScanModule { name, .. }
-                if fixed.contains_key(&key(name)) =>
+                if fixed.names.contains_key(&key(name)) =>
             {
-                (name, fixed[&key(name)])
+                (name, fixed.names[&key(name)])
             }
             Node::AobScan {
                 name,
@@ -355,7 +396,7 @@ pub fn resolve_at(
         scans.push((name.clone(), at));
     }
 
-    let allocs = plan_allocs(section, &mut cx, fixed)?;
+    let (allocs, runs) = plan_allocs(section, &mut cx, &fixed.names)?;
 
     // Layout: blocks of bytes and instructions at final addresses, labels recorded.
     let mut blocks: Vec<Block> = Vec::new();
@@ -399,6 +440,25 @@ pub fn resolve_at(
             }
             Node::Nop { count, line } => {
                 push(&mut blocks, Item::Bytes(vec![0x90; *count as usize]), *line)?;
+            }
+            Node::ReadMem {
+                address,
+                size,
+                line,
+            } => {
+                let size = match size {
+                    Expr::Number(n) if (1..=MAX_READ).contains(n) => *n as usize,
+                    Expr::Number(_) => {
+                        return err(*line, format!("readmem: size must be 1 to {MAX_READ}"));
+                    }
+                    _ => return err(*line, "readmem: the size must be a number"),
+                };
+                let item = Item::Read {
+                    address: address.clone(),
+                    size,
+                    line: *line,
+                };
+                push(&mut blocks, item, *line)?;
             }
             Node::Instruction { text, line } => {
                 let (instruction, symbol) =
@@ -476,11 +536,24 @@ pub fn resolve_at(
 
     // Encode with every name known.
     let mut writes = Vec::new();
+    let mut reads: Vec<Vec<u8>> = Vec::new();
     for b in &blocks {
         let mut new = Vec::new();
         for item in &b.items {
             match item {
                 Item::Bytes(x) => new.extend_from_slice(x),
+                Item::Read {
+                    address,
+                    size,
+                    line,
+                } => {
+                    let bytes = match fixed.reads.get(reads.len()) {
+                        Some(r) => r.clone(),
+                        None => read_game(&cx, &allocs, address, *size, *line)?,
+                    };
+                    new.extend_from_slice(&bytes);
+                    reads.push(bytes);
+                }
                 Item::Code {
                     instruction,
                     symbol,
@@ -549,7 +622,36 @@ pub fn resolve_at(
         writes,
         symbols,
         scans,
+        reads,
+        runs,
     })
+}
+
+/// A `readmem`'s bytes: the game's memory as it is now, never one of the section's own
+/// allocations (planned, not mapped yet).
+fn read_game(cx: &Ctx, allocs: &[Alloc], address: &Expr, size: usize, line: u32) -> Res<Vec<u8>> {
+    let at = cx.eval(address, line)?;
+    let end = at.saturating_add(size as u64);
+    if let Some(a) = allocs
+        .iter()
+        .find(|a| at < a.address + a.size && a.address < end)
+    {
+        return err(
+            line,
+            format!(
+                "readmem: {at:#x} is in '{}', which this script allocates; it reads the game's memory",
+                a.name
+            ),
+        );
+    }
+    let mut buf = vec![0; size];
+    if cx.mem.read_at(at, &mut buf) != size {
+        return err(
+            line,
+            format!("readmem: cannot read {size} bytes at {at:#x}: unreadable memory"),
+        );
+    }
+    Ok(buf)
 }
 
 fn push(blocks: &mut [Block], item: Item, line: u32) -> Res<()> {
@@ -597,9 +699,14 @@ fn check_overlaps(writes: &[Write], occupied: &[(u64, usize)], blocks: &[Block])
     Ok(())
 }
 
-/// Packs the section's allocations into pages within rel32 reach of their `near`; those
-/// in `fixed` keep the address given there.
-fn plan_allocs(section: &Section, cx: &mut Ctx, fixed: &HashMap<String, u64>) -> Res<Vec<Alloc>> {
+/// Packs the section's allocations of a page or less into pages, and gives each larger one
+/// a run of pages of its own, all within rel32 reach of their `near`; those in `fixed`
+/// keep the address given there. Also returns the planned runs.
+fn plan_allocs(
+    section: &Section,
+    cx: &mut Ctx,
+    fixed: &HashMap<String, u64>,
+) -> Res<(Vec<Alloc>, Vec<Run>)> {
     let wanted: Vec<_> = section
         .nodes
         .iter()
@@ -614,7 +721,7 @@ fn plan_allocs(section: &Section, cx: &mut Ctx, fixed: &HashMap<String, u64>) ->
         })
         .collect();
     if wanted.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     // Default near: the first address line that resolves without an allocation or label.
     let default_near = section.nodes.iter().find_map(|n| match n {
@@ -631,15 +738,24 @@ fn plan_allocs(section: &Section, cx: &mut Ctx, fixed: &HashMap<String, u64>) ->
         .iter()
         .map(|r| (r.start, r.end))
         .collect();
-    // (page, bytes used)
+    // (page, bytes used) of the pages small allocations share
     let mut pages: Vec<(u64, u64)> = Vec::new();
+    let mut runs: Vec<Run> = Vec::new();
     let mut out = Vec::new();
+    let mut total = 0;
     for (name, size, near, line) in wanted {
         let size = cx.eval(size, line)?;
-        if size == 0 || size > PAGE {
+        if size == 0 || size > MAX_ALLOC {
             return err(
                 line,
-                format!("alloc '{name}': size must be 1 to {PAGE} bytes"),
+                format!("alloc '{name}': size must be 1 to {MAX_ALLOC:#x} bytes"),
+            );
+        }
+        total += size;
+        if total > MAX_ALLOC {
+            return err(
+                line,
+                format!("alloc '{name}': a script allocates at most {MAX_ALLOC:#x} bytes in all"),
             );
         }
         if let Some(&address) = fixed.get(&key(name)) {
@@ -671,14 +787,18 @@ fn plan_allocs(section: &Section, cx: &mut Ctx, fixed: &HashMap<String, u64>) ->
                 at
             }
             None => {
-                let Some(&p) = free_near(near, &mapped).first() else {
+                let run = size.div_ceil(PAGE) * PAGE;
+                let Some(&p) = free_near(near, &mapped, run).first() else {
                     return err(
                         line,
-                        format!("alloc '{name}': no free page within 2 GB of {near:#x}"),
+                        format!("alloc '{name}': no free {run:#x} bytes within 2 GB of {near:#x}"),
                     );
                 };
-                mapped.push((p, p + PAGE));
-                pages.push((p, size));
+                mapped.push((p, p + run));
+                runs.push((p, run));
+                if run == PAGE {
+                    pages.push((p, size));
+                }
                 p
             }
         };
@@ -691,7 +811,7 @@ fn plan_allocs(section: &Section, cx: &mut Ctx, fixed: &HashMap<String, u64>) ->
             size,
         });
     }
-    Ok(out)
+    Ok((out, runs))
 }
 
 #[cfg(test)]
@@ -872,8 +992,8 @@ mod tests {
         let p = resolve(&s.enable, &mem, &mods, &HashMap::new(), &Vars::new(), &[]).unwrap();
         assert_eq!(p.scans, vec![("hook".to_string(), BASE + 0x100)]);
         let cave = BASE + 0x10_0000;
-        let mut fixed: HashMap<String, u64> = p.scans.iter().cloned().collect();
-        fixed.insert("newmem".into(), cave);
+        let mut fixed = Fixed::from_plan(&p);
+        fixed.names.insert("newmem".into(), cave);
         // The pattern is gone, but the scan's result is taken as given.
         mem.write_at(BASE + 0x100, &[0xcc; 5]).unwrap();
         let q = resolve_at(
@@ -891,7 +1011,7 @@ mod tests {
         let rel = i32::from_le_bytes(hook.new[1..5].try_into().unwrap());
         assert_eq!(BASE as i64 + 0x105 + rel as i64, cave as i64);
         // Out of reach once fixed: an error, no plan.
-        fixed.insert("newmem".into(), BASE + 0x1_0000_0000);
+        fixed.names.insert("newmem".into(), BASE + 0x1_0000_0000);
         assert!(
             resolve_at(
                 &s.enable,
@@ -952,13 +1072,139 @@ mod tests {
         .unwrap();
         assert_eq!(p.allocs[0].address / PAGE, p.allocs[1].address / PAGE);
         assert!(p.allocs[1].address >= p.allocs[0].address + 100);
+        assert_eq!(p.runs, vec![(p.allocs[0].address, PAGE)]);
         let e = run(
-            "[ENABLE]\nalloc(a, 5000)\nGame.exe+100:\nnop 1\n",
+            "[ENABLE]\nalloc(a, 10001)\nGame.exe+100:\nnop 1\n",
             &mem,
             &mods,
         )
         .unwrap_err();
         assert!(e.message.contains("size"), "{e}");
+        // Each fits alone, not together.
+        let e = run(
+            "[ENABLE]\nalloc(a, 8000)\nalloc(b, 8001)\nGame.exe+100:\nnop 1\n",
+            &mem,
+            &mods,
+        )
+        .unwrap_err();
+        assert_eq!(e.line, 3, "{e}");
+        assert!(e.message.contains("in all"), "{e}");
+    }
+
+    #[test]
+    fn a_large_alloc_gets_its_own_pages() {
+        let (mem, mods) = game(CODE);
+        let p = run(
+            "[ENABLE]\nalloc(a, 100)\nalloc(big, 1801)\nalloc(b, 100)\n\
+             big+1800:\ndb 01\nGame.exe+100:\nnop 1\n",
+            &mem,
+            &mods,
+        )
+        .unwrap();
+        let [a, big, b] = &p.allocs[..] else {
+            panic!("{p:?}")
+        };
+        // The small ones still share a page; the large one has two pages of its own.
+        assert_eq!(a.address / PAGE, b.address / PAGE);
+        assert_eq!(big.address % PAGE, 0);
+        assert_eq!(p.runs.len(), 2);
+        assert!(p.runs.contains(&(big.address, 2 * PAGE)));
+        assert!(p.runs.contains(&(a.address, PAGE)));
+        assert!(!(big.address..big.address + 2 * PAGE).contains(&a.address));
+        // A write at its far end is inside it, so it is a write to new memory.
+        let w = p
+            .writes
+            .iter()
+            .find(|w| w.address == big.address + 0x1800)
+            .unwrap();
+        assert!(w.original.is_empty());
+        assert!(big.address.abs_diff(BASE) + 2 * PAGE < 0x8000_0000);
+    }
+
+    #[test]
+    fn readmem_copies_the_game_into_the_cave() {
+        let (mem, mods) = game(CODE);
+        let text = "[ENABLE]\ndefine(INJECT, Game.exe+100)\nalloc(newmem, 100)\n\
+                    label(returnhere)\nlabel(originalcode)\nnewmem:\noriginalcode:\n\
+                    readmem(INJECT, 5)\njmp returnhere\nINJECT:\njmp newmem\nreturnhere:\n";
+        let p = run(text, &mem, &mods).unwrap();
+        let cave = p.allocs[0].address;
+        let c = p.writes.iter().find(|w| w.address == cave).unwrap();
+        // The original bytes, as they were before the hook overwrote them, then the jmp.
+        assert_eq!(&c.new[..5], &CODE[..5]);
+        assert_eq!(c.new[5], 0xe9);
+        assert_eq!(c.new.len(), 10);
+        assert_eq!(p.reads, vec![CODE[..5].to_vec()]);
+
+        // Linking again uses what was read, not the game as it is then.
+        let s = parse(text).unwrap();
+        mem.write_at(BASE + 0x100, &[0xcc; 5]).unwrap();
+        let mut fixed = Fixed::from_plan(&p);
+        fixed.names.insert("newmem".into(), BASE + 0x10_0000);
+        let q = resolve_at(
+            &s.enable,
+            &mem,
+            &mods,
+            &HashMap::new(),
+            &Vars::new(),
+            &[],
+            &fixed,
+        )
+        .unwrap();
+        let c = q
+            .writes
+            .iter()
+            .find(|w| w.address == BASE + 0x10_0000)
+            .unwrap();
+        assert_eq!(&c.new[..5], &CODE[..5]);
+    }
+
+    #[test]
+    fn readmem_errors() {
+        let (mem, mods) = game(CODE);
+        // Unreadable: past the image.
+        let e = run(
+            "[ENABLE]\nalloc(m, 100, Game.exe)\nm:\nreadmem(Game.exe+ffe, 4)\n",
+            &mem,
+            &mods,
+        )
+        .unwrap_err();
+        assert_eq!(e.line, 4);
+        assert!(e.message.contains("cannot read 4 bytes at 0x400ffe"), "{e}");
+        // The script's own allocation is not the game's memory.
+        let e = run(
+            "[ENABLE]\nalloc(m, 100)\nlabel(l)\nm:\nl:\nnop 8\nGame.exe+200:\nreadmem(l+2, 4)\n",
+            &mem,
+            &mods,
+        )
+        .unwrap_err();
+        assert_eq!(e.line, 8);
+        assert!(e.message.contains("'m'"), "{e}");
+        // Size: a number, 1 to MAX_READ.
+        for (size, msg) in [("0", "1 to"), ("1001", "1 to"), ("x", "a number")] {
+            let e = run(
+                &format!("[ENABLE]\nGame.exe+200:\nreadmem(Game.exe+100, {size})\n"),
+                &mem,
+                &mods,
+            )
+            .unwrap_err();
+            assert!(e.message.contains(msg), "{size}: {e}");
+        }
+        run(
+            "[ENABLE]\nalloc(m, 1000, Game.exe)\nm:\nreadmem(Game.exe, 1000)\n",
+            &mem,
+            &mods,
+        )
+        .unwrap();
+        // In a game's own memory a readmem is a plain write, its original checked.
+        let p = run(
+            "[ENABLE]\nGame.exe+200:\nreadmem(Game.exe+100, 3)\n",
+            &mem,
+            &mods,
+        )
+        .unwrap();
+        assert_eq!(p.writes[0].new, CODE[..3].to_vec());
+        assert_eq!(p.writes[0].original, vec![0xcc; 3]);
     }
 
     #[test]

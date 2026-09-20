@@ -19,8 +19,10 @@ export const SECTIONS: Record<Tool, string> = {
   struct: 'structure',
   pointers: 'pointer-scan',
   trace: 'trace',
+  speedhack: 'speedhack',
   unity: 'unity-classes',
   assets: 'game-assets',
+  unrandom: 'unrandomizer',
 }
 
 /**
@@ -54,6 +56,14 @@ export const can = {
   /** Auto Assembler scripts: written, checked, enabled and disabled. */
   get scripts() {
     return useDaemonStore().has('scripts')
+  },
+  /** The game's clocks at another speed. */
+  get speedhack() {
+    return useDaemonStore().has('speedhack')
+  },
+  /** Random number functions made to return a chosen value. */
+  get unrandomizer() {
+    return useDaemonStore().has('unrandomizer')
   },
   /** Saved lists on the Deck (the files feature, with a data folder). */
   get files() {

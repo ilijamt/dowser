@@ -10,15 +10,22 @@ use crate::trace::{Patch, RawHit, Request, Tracee, apply};
 pub(super) struct Scripted {
     /// Hits a watch reports, in order, before it waits for `stop`.
     hits: RwLock<Vec<RawHit>>,
-    /// Pages `alloc_near` hands out, in order (added with `with_spare_page`).
-    spare: RwLock<Vec<u64>>,
+    /// `(address, size)` runs `alloc_near` hands out, in order (added with
+    /// `with_spare_page` or `with_spare_pages`).
+    spare: RwLock<Vec<(u64, u64)>>,
 }
 
 impl FakeMemory {
     /// A zeroed page that `alloc_near` returns, as if it mapped it.
     pub fn with_spare_page(self, at: u64) -> Self {
-        let me = self.with_region(at, vec![0; crate::inject::PAGE as usize]);
-        me.scripted.spare.write().unwrap().push(at);
+        self.with_spare_pages(at, 1)
+    }
+
+    /// `n` zeroed pages in one run, which `alloc_near` returns for a request that fits.
+    pub fn with_spare_pages(self, at: u64, n: u64) -> Self {
+        let size = n * crate::inject::PAGE;
+        let me = self.with_region(at, vec![0; size as usize]);
+        me.scripted.spare.write().unwrap().push((at, size));
         me
     }
 
@@ -44,12 +51,12 @@ impl Tracee for FakeMemory {
         Ok(())
     }
 
-    fn alloc_near(&self, _near: u64) -> io::Result<u64> {
+    fn alloc_near(&self, _near: u64, size: u64) -> io::Result<u64> {
         let mut spare = self.scripted.spare.write().unwrap();
-        if spare.is_empty() {
+        let Some(i) = spare.iter().position(|&(_, n)| n >= size) else {
             return Err(io::Error::other("no spare page"));
-        }
-        Ok(spare.remove(0))
+        };
+        Ok(spare.remove(i).0)
     }
 
     fn patch_code(&self, patches: &[Patch<'_>], _avoid: &[(u64, u64)]) -> io::Result<()> {

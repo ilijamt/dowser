@@ -63,7 +63,7 @@ struct Entry {
 fn parse_list(text: &[u8], name: &str) -> Result<(Vec<Entry>, AddressList)> {
     let file: File = serde_json::from_slice(text)
         .map_err(|e| Error::BadRequest(format!("{name:?} is not an address list: {e}")))?;
-    let (saved_vars, list, presets, scripts, structs) = match file {
+    let (saved_vars, list, presets, mut scripts, structs) = match file {
         File::WithVars {
             vars,
             entries,
@@ -78,6 +78,9 @@ fn parse_list(text: &[u8], name: &str) -> Result<(Vec<Entry>, AddressList)> {
             "{name:?} holds more than {MAX_SCRIPTS} scripts"
         )));
     }
+    // A list saved before scripts had to have variable names (or edited by hand) may hold
+    // names the `scripts` routes cannot reach: made valid and unique, as on `.CT` import.
+    crate::ct::rename_scripts(&mut scripts, &[], &mut crate::ct::Report::default());
     let (vars, catches) = import_vars(saved_vars, name)?;
     let presets = import_presets(presets, name)?;
     let structs = import_structs(structs, name)?;

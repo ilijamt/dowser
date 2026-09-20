@@ -27,11 +27,15 @@ pub mod saved;
 mod scan_files;
 #[cfg(feature = "debugger")]
 mod scripts;
+#[cfg(feature = "debugger")]
+mod speedhack;
 pub mod structs;
 mod tabs;
 #[cfg(feature = "debugger")]
 mod trace_job;
 pub mod unity;
+#[cfg(feature = "debugger")]
+pub mod unrandom;
 mod vars;
 mod watch;
 mod watch_ct;
@@ -152,11 +156,12 @@ impl Target {
 }
 
 impl Target {
-    /// Refuses while the user has the game paused (ptrace and a stopped game do not mix).
+    /// Refuses while the user has the game paused (ptrace and a stopped game do not mix):
+    /// a state the user can change, so a conflict.
     #[cfg(feature = "debugger")]
     fn require_running(&self) -> Result<()> {
         if self.paused {
-            return Err(Error::BadRequest(
+            return Err(Error::Conflict(
                 "the game is paused; resume it first".into(),
             ));
         }
@@ -313,6 +318,12 @@ struct State {
     /// Enabled Auto Assembler scripts.
     #[cfg(feature = "debugger")]
     scripts: scripts::Scripts,
+    /// The speedhack's hooks.
+    #[cfg(feature = "debugger")]
+    speedhack: speedhack::Speedhack,
+    /// The unrandomizer's hooks and value.
+    #[cfg(feature = "debugger")]
+    unrandom: unrandom::Unrandom,
 }
 
 impl Default for State {
@@ -330,6 +341,10 @@ impl Default for State {
             catchers: Catchers::default(),
             #[cfg(feature = "debugger")]
             scripts: scripts::Scripts::default(),
+            #[cfg(feature = "debugger")]
+            speedhack: speedhack::Speedhack::default(),
+            #[cfg(feature = "debugger")]
+            unrandom: unrandom::Unrandom::default(),
         }
     }
 }
@@ -452,12 +467,19 @@ impl State {
             old.unpause();
             #[cfg(feature = "debugger")]
             self.scripts.release(&*old.mem);
+            #[cfg(feature = "debugger")]
+            self.unrandom.release(&*old.mem);
             self.catchers.release(&*old.mem);
+            #[cfg(feature = "debugger")]
+            self.speedhack.release(&*old.mem);
         }
         Self {
             target,
             list: self.list.cleared(),
             pointers: std::mem::take(&mut self.pointers),
+            // The unrandomizer's value (its hooks went with the old process).
+            #[cfg(feature = "debugger")]
+            unrandom: std::mem::take(&mut self.unrandom),
             ..Self::default()
         }
     }
@@ -566,6 +588,10 @@ pub struct Status {
     /// Every pointer tab; absent without the `pointers` feature.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pointers: Option<Vec<PointerStatus>>,
+    /// The speedhack's speed, while its hooks are in; only with the `speedhack` feature.
+    #[cfg(feature = "debugger")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speedhack: Option<speedhack::SpeedStatus>,
     /// The enabled features, in a fixed order.
     pub features: Vec<String>,
 }
@@ -796,6 +822,11 @@ impl Engine {
             pointers: features
                 .has(Feature::Pointers)
                 .then(|| st.pointers.status()),
+            #[cfg(feature = "debugger")]
+            speedhack: features
+                .has(Feature::Speedhack)
+                .then(|| st.speedhack.status())
+                .flatten(),
             features: features.names(),
         }
     }

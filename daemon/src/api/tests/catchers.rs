@@ -90,11 +90,11 @@ async fn catcher_refusals() {
     t.call("POST", "/api/pause", Some(json!({"paused": true})))
         .await;
     let (s, _) = t.call("POST", "/api/vars/obj/uninstall", None).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(s, StatusCode::CONFLICT);
     let (s, _) = t
         .call("PUT", "/api/vars/obj", define("Game.exe+0x200"))
         .await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(s, StatusCode::CONFLICT);
     t.call("POST", "/api/pause", Some(json!({"paused": false})))
         .await;
     let (s, _) = t.call("POST", "/api/vars/obj/uninstall", None).await;

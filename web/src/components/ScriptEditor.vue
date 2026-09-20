@@ -161,7 +161,9 @@ function onKey(e: KeyboardEvent) {
             <code>unregistersymbol(name)</code>, <code>aobscan(name, bytes)</code>,
             <code>aobscanmodule(name, module, bytes)</code>, <code>assert(address, bytes)</code> (bytes in hex,
             <code>??</code> for any); data <code>db</code>, <code>dw</code>, <code>dd</code>, <code>dq</code>;
-            <code>nop N</code>.
+            <code>nop N</code>; <code>readmem(address, size)</code> (the game's bytes there, copied raw when the
+            script is enabled, up to 1000 hex bytes). An alloc takes up to 10000 hex bytes (64 KB), all of a
+            script's together too.
           </p>
           <p>
             An address line ends in <code>:</code>: <code>0x…</code>, <code>Game.exe+1234</code>, a label, an alloc,
@@ -176,7 +178,7 @@ function onKey(e: KeyboardEvent) {
             address N.
           </p>
           <p>
-            Not run: loadlibrary, createthread, fullaccess, readmem, loadbinary, include, luacall, struct,
+            Not run: loadlibrary, createthread, fullaccess, loadbinary, include, luacall, struct,
             globalalloc, createthreadandwait, reassemble, and Lua.
           </p>
         </HelpNote>

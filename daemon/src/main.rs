@@ -97,7 +97,12 @@ async fn main() -> ExitCode {
     // ptrace and the debug registers are only wired up for x86-64 Linux; elsewhere the
     // UI should not offer them (tests still drive them through the fake memory).
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        disabled.extend([Feature::Trace, Feature::Catchers, Feature::Scripts]);
+        disabled.extend([
+            Feature::Trace,
+            Feature::Catchers,
+            Feature::Scripts,
+            Feature::Speedhack,
+        ]);
     }
     let features = Features::new(&disabled, args.data.is_some());
     let hidden = match args.hide {

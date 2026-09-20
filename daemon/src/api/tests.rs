@@ -215,6 +215,10 @@ mod scan;
 mod scripts;
 mod security;
 #[cfg(feature = "debugger")]
+mod speedhack;
+#[cfg(feature = "debugger")]
 mod trace;
 mod unity;
+#[cfg(feature = "debugger")]
+mod unrandom;
 mod watch;
