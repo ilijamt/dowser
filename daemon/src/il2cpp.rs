@@ -38,6 +38,16 @@ struct Layout {
     default_data_section: usize,
     /// A type definition's first field definition (u32).
     typedef_field_start: u64,
+    /// Method and parameter definitions, read for a class whose `methods` array is not
+    /// set up (the widths of their indexes come from the entry sizes, `Defs`).
+    methods_section: usize,
+    params_section: usize,
+    /// `Il2CppClass.image`, `Il2CppImage.codeGenModule`, and the module's
+    /// `methodPointerCount` (u32) and `methodPointers` (one per method token row).
+    class_image: u64,
+    image_codegen: u64,
+    codegen_count: u64,
+    codegen_pointers: u64,
     // Il2CppClass
     name: u64,
     namespace: u64,
@@ -63,6 +73,8 @@ struct Layout {
     m_klass: u64,
     m_name: u64,
     m_return: u64,
+    /// `const Il2CppType**`, one per parameter (`ParameterInfo` before Unity 2021.2).
+    m_params: u64,
     m_flags: u64,
     m_argc: u64,
     method_len: usize,
@@ -76,6 +88,12 @@ const V39: Layout = Layout {
     defaults_section: 7,
     default_data_section: 8,
     typedef_field_start: 26,
+    methods_section: 5,
+    params_section: 10,
+    class_image: 0x00,
+    image_codegen: 0x38,
+    codegen_count: 0x08,
+    codegen_pointers: 0x10,
     name: 0x10,
     namespace: 0x18,
     parent: 0x58,
@@ -94,6 +112,7 @@ const V39: Layout = Layout {
     m_klass: 0x20,
     m_name: 0x18,
     m_return: 0x28,
+    m_params: 0x30,
     m_flags: 0x4c,
     m_argc: 0x52,
     method_len: 0x58,
@@ -232,8 +251,92 @@ pub struct Il2cpp {
     pub table: u64,
     /// `GameAssembly.dll` (a Windows build under Proton) or `GameAssembly.so` (native).
     pub format: Format,
+    /// The method and parameter definitions, when their sizes add up.
+    defs: Option<Defs>,
     cache: std::sync::Arc<Cache>,
 }
+
+/// The metadata's method and parameter definitions. v38+ metadata stores type, type
+/// definition and generic container indexes in 1, 2 or 4 bytes, whichever their counts
+/// need, so the entry sizes give the widths: a parameter is name, token and a type index;
+/// a type definition 68 bytes plus three type indexes and a container index; a method
+/// 24 bytes plus a type definition, a type and a container index.
+#[derive(Clone, Copy, Debug)]
+struct Defs {
+    methods: u64,
+    method_len: u64,
+    method_count: u64,
+    params: u64,
+    param_len: u64,
+    param_count: u64,
+    /// Widths of a type, a type definition and a generic container index.
+    ty: u64,
+    typedef: u64,
+    container: u64,
+}
+
+impl Defs {
+    fn new(
+        typedef_len: u64,
+        (methods, method_size, method_count): (u64, u64, u64),
+        (params, param_size, param_count): (u64, u64, u64),
+    ) -> Option<Self> {
+        if method_count == 0 || param_count == 0 {
+            return None;
+        }
+        let (method_len, param_len) = (method_size / method_count, param_size / param_count);
+        let width = |w: u64| [1, 2, 4].contains(&w).then_some(w);
+        let ty = width(param_len.checked_sub(8)?)?;
+        let container = width(typedef_len.checked_sub(68 + 3 * ty)?)?;
+        let typedef = width(method_len.checked_sub(24 + ty + container)?)?;
+        Some(Self {
+            methods,
+            method_len,
+            method_count,
+            params,
+            param_len,
+            param_count,
+            ty,
+            typedef,
+            container,
+        })
+    }
+
+    /// A type definition's `fieldStart`; `methodStart` follows it, and the counts start
+    /// 32 bytes after it (`method_count` first).
+    fn field_start(&self) -> u64 {
+        8 + 3 * self.ty + self.container + 4
+    }
+}
+
+/// An index of `w` bytes at `o`; None for all ones (no index).
+fn index_at(b: &[u8], o: u64, w: u64) -> Option<u32> {
+    let mut v = [0u8; 4];
+    v[..w as usize].copy_from_slice(b.get(o as usize..(o + w) as usize)?);
+    let v = u32::from_le_bytes(v);
+    (v != u32::MAX >> (32 - 8 * w)).then_some(v)
+}
+
+/// C# names of the primitive types, as `type_name` writes them.
+const ALIASES: [(&str, &str); 17] = [
+    ("Void", "void"),
+    ("Boolean", "bool"),
+    ("Char", "char"),
+    ("SByte", "sbyte"),
+    ("Byte", "byte"),
+    ("Int16", "short"),
+    ("UInt16", "ushort"),
+    ("Int32", "int"),
+    ("UInt32", "uint"),
+    ("Int64", "long"),
+    ("UInt64", "ulong"),
+    ("Single", "float"),
+    ("Double", "double"),
+    ("String", "string"),
+    ("Object", "object"),
+    ("IntPtr", "IntPtr"),
+    ("UIntPtr", "UIntPtr"),
+];
 
 /// Lookups that hold for the process's life: classes and types do not change once set
 /// up, IL2CPP never frees them, and the metadata file is mapped read-only.
@@ -253,6 +356,9 @@ struct Cache {
     shapes: Mutex<HashMap<(u64, usize), Shape>>,
     /// The metadata's strings section, read once.
     strings: OnceLock<Bytes>,
+    /// Type names by type index, from the type definitions' `byvalTypeIndex` (types made
+    /// at run time, generic instances and arrays, have none).
+    type_indexes: OnceLock<HashMap<u32, String>>,
     /// Field default values: the data index by field definition.
     defaults: OnceLock<HashMap<u32, u32>>,
     /// Dictionary layouts by class (the per-object fields are read each time).
@@ -351,6 +457,8 @@ pub struct Method {
     pub is_static: bool,
     pub returns: String,
     pub params: u8,
+    /// Each parameter's C# type name (`int`, `float`), `?` where unreadable.
+    pub param_types: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -463,6 +571,10 @@ impl Il2cpp {
         if count == 0 || size % count != 0 {
             return Err("the metadata's type definitions do not add up".into());
         }
+        let at = |(off, size, count): (u64, u64, u64)| (meta.0 + off, size, count);
+        let defs = section(layout.methods_section)
+            .zip(section(layout.params_section))
+            .and_then(|(m, p)| Defs::new(size / count, at(m), at(p)));
         let mut me = Self {
             version,
             layout,
@@ -473,6 +585,7 @@ impl Il2cpp {
             count: count as usize,
             table: 0,
             format: image.format,
+            defs,
             cache: Default::default(),
         };
         // Every name in the metadata is read from this copy (megabytes at most).
@@ -827,9 +940,10 @@ impl Il2cpp {
         let mut methods = Vec::new();
         let mp = u64_at(&b, l.methods);
         let mc = (u16_at(&b, l.method_count) as usize).min(MAX_MEMBERS);
-        if mp != 0
-            && let Some(list) = read(mem, mp, mc * 8)
-        {
+        if mp == 0 && mc > 0 {
+            // IL2CPP sets up `methods` only when asked by reflection.
+            methods = self.metadata_methods(mem, k, &b).unwrap_or_default();
+        } else if let Some(list) = read(mem, mp, mc * 8) {
             for w in list.as_chunks::<8>().0 {
                 let m = u64::from_le_bytes(*w);
                 let Some(mb) = read(mem, m, l.method_len) else {
@@ -838,12 +952,23 @@ impl Il2cpp {
                 if u64_at(&mb, l.m_klass) != k {
                     continue;
                 }
+                let params = mb[l.m_argc as usize];
+                let param_types = read(mem, u64_at(&mb, l.m_params), params as usize * 8)
+                    .map(|p| {
+                        p.as_chunks::<8>()
+                            .0
+                            .iter()
+                            .map(|t| self.type_name(mem, u64::from_le_bytes(*t), 0).0)
+                            .collect()
+                    })
+                    .unwrap_or_else(|| vec!["?".into(); params as usize]);
                 methods.push(Method {
                     name: self.cstr(mem, u64_at(&mb, l.m_name)),
                     address: u64_at(&mb, 0),
                     is_static: u16_at(&mb, l.m_flags) & METHOD_ATTRIBUTE_STATIC != 0,
                     returns: self.type_name(mem, u64_at(&mb, l.m_return), 0).0,
-                    params: mb[l.m_argc as usize],
+                    params,
+                    param_types,
                 });
             }
         }
@@ -855,6 +980,112 @@ impl Il2cpp {
             fields,
             methods,
         })
+    }
+
+    /// The methods of class `k` (`b` its bytes) from the metadata's definitions, with their
+    /// code from the image's code-gen module (`methodPointers`, by the token's row). For a
+    /// class whose `methods` array is not set up; not for generic instances, whose code
+    /// is elsewhere.
+    fn metadata_methods(&self, mem: &dyn Memory, k: u64, b: &[u8]) -> Option<Vec<Method>> {
+        let (l, d) = (self.layout, self.defs?);
+        let (kind, td) = self.type_kind(mem, k + l.byval_arg)?;
+        let off = td.checked_sub(self.typedefs)?;
+        if !matches!(kind, et::CLASS | et::VALUETYPE)
+            || !off.is_multiple_of(self.typedef_len)
+            || off / self.typedef_len >= self.count as u64
+        {
+            return None;
+        }
+        let t = read(mem, td, self.typedef_len as usize)?;
+        let fs = d.field_start();
+        let start = u32_at(&t, fs + 4) as u64;
+        let count = (u16_at(&t, fs + 32) as u64).min(MAX_MEMBERS as u64);
+        if start + count > d.method_count {
+            return None;
+        }
+        let pointers = read_u64(mem, u64_at(b, l.class_image) + l.image_codegen)
+            .and_then(|cg| read(mem, cg, (l.codegen_pointers + 8) as usize))
+            .map(|cg| {
+                (
+                    u32_at(&cg, l.codegen_count) as u64,
+                    u64_at(&cg, l.codegen_pointers),
+                )
+            });
+        let list = read(
+            mem,
+            d.methods + start * d.method_len,
+            (count * d.method_len) as usize,
+        )?;
+        let names = self.type_indexes(mem);
+        let type_name = |i: Option<u32>| {
+            i.and_then(|i| names.and_then(|n| n.get(&i)).cloned())
+                .unwrap_or_else(|| "?".into())
+        };
+        // Name, declaring type, return type, return parameter token, parameterStart,
+        // generic container, token, flags, iflags, slot, parameter count.
+        let ret = 4 + d.typedef;
+        let params_at = ret + d.ty + 4;
+        let token_at = params_at + 4 + d.container;
+        Some(
+            list.chunks_exact(d.method_len as usize)
+                .map(|m| {
+                    let token = u32_at(m, token_at) as u64;
+                    let argc = u16_at(m, token_at + 10).min(u8::MAX as u16) as u8;
+                    let row = token & 0xff_ffff;
+                    let address = pointers
+                        .filter(|&(n, _)| (1..=n).contains(&row))
+                        .and_then(|(_, p)| read_u64(mem, p + (row - 1) * 8))
+                        .unwrap_or(0);
+                    let first = u32_at(m, params_at) as u64;
+                    let param_types = (first + argc as u64 <= d.param_count)
+                        .then(|| {
+                            read(
+                                mem,
+                                d.params + first * d.param_len,
+                                argc as usize * d.param_len as usize,
+                            )
+                        })
+                        .flatten()
+                        .map(|p| {
+                            p.chunks_exact(d.param_len as usize)
+                                .map(|e| type_name(index_at(e, 8, d.ty)))
+                                .collect()
+                        })
+                        .unwrap_or_else(|| vec!["?".into(); argc as usize]);
+                    Method {
+                        name: self.cstr(mem, self.strings + u32_at(m, 0) as u64),
+                        address,
+                        is_static: u16_at(m, token_at + 4) & METHOD_ATTRIBUTE_STATIC != 0,
+                        returns: type_name(index_at(m, ret, d.ty)),
+                        params: argc,
+                        param_types,
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// Type names by type index, read once from every type definition's `byvalTypeIndex`:
+    /// C#'s names for the primitives, the class name otherwise.
+    fn type_indexes(&self, mem: &dyn Memory) -> Option<&HashMap<u32, String>> {
+        if let Some(m) = self.cache.type_indexes.get() {
+            return Some(m);
+        }
+        let d = self.defs?;
+        let all = read(mem, self.typedefs, self.count * self.typedef_len as usize)?;
+        let map = all
+            .chunks_exact(self.typedef_len as usize)
+            .filter_map(|t| {
+                let i = index_at(t, 8, d.ty)?;
+                let name = self.cstr(mem, self.strings + u32_at(t, 0) as u64);
+                let ns = self.cstr(mem, self.strings + u32_at(t, 4) as u64);
+                let alias = (ns == "System")
+                    .then(|| ALIASES.iter().find(|(n, _)| *n == name))
+                    .flatten();
+                Some((i, alias.map_or(name, |(_, a)| (*a).to_string())))
+            })
+            .collect();
+        Some(self.cache.type_indexes.get_or_init(|| map))
     }
 
     /// An `Il2CppType`'s data, and the word holding its attrs (low 16 bits) and element
@@ -1015,6 +1246,32 @@ pub mod fake {
         field_starts: &[(usize, u32)],
         defaults: &[(u32, &[u8])],
     ) -> Vec<u8> {
+        metadata_full(names, field_starts, defaults, &[], &[])
+    }
+
+    /// A method definition (`METHOD_LEN` bytes: 2-byte type definition and generic
+    /// container indexes, 4-byte type indexes, as in v39).
+    pub struct MetaMethod<'a> {
+        pub name: &'a str,
+        /// Type indexes (`byvalTypeIndex` of a type definition).
+        pub returns: u32,
+        pub is_static: bool,
+        pub params: &'a [u32],
+    }
+
+    pub const METHOD_LEN: usize = 32;
+    pub const PARAM_LEN: usize = 12;
+
+    /// Also each listed type definition's `byvalTypeIndex` (the others have none), and
+    /// methods per type definition (`methodStart`, the method count, the definitions,
+    /// tokens `0x06000001` on in the order given, and their parameters).
+    pub fn metadata_full(
+        names: &[(&str, &str)],
+        field_starts: &[(usize, u32)],
+        defaults: &[(u32, &[u8])],
+        byvals: &[(usize, u32)],
+        methods: &[(usize, &[MetaMethod])],
+    ) -> Vec<u8> {
         let header = 8 + 12 * 31;
         let mut strings = vec![0u8];
         let mut defs = Vec::new();
@@ -1026,7 +1283,46 @@ pub mod fake {
             d[4..8].copy_from_slice(&(strings.len() as u32).to_le_bytes());
             strings.extend_from_slice(ns.as_bytes());
             strings.push(0);
+            d[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
             defs.extend(d);
+        }
+        for &(i, byval) in byvals {
+            let at = i * TYPEDEF_LEN as usize + 8;
+            defs[at..at + 4].copy_from_slice(&byval.to_le_bytes());
+        }
+        let (mut mdefs, mut pdefs) = (Vec::new(), Vec::new());
+        for &(i, ms) in methods {
+            let at = i * TYPEDEF_LEN as usize + V39.typedef_field_start as usize;
+            let start = (mdefs.len() / METHOD_LEN) as u32;
+            defs[at + 4..at + 8].copy_from_slice(&start.to_le_bytes());
+            defs[at + 32..at + 34].copy_from_slice(&(ms.len() as u16).to_le_bytes());
+            for m in ms {
+                let mut d = vec![0u8; METHOD_LEN];
+                let row = (mdefs.len() / METHOD_LEN) as u32 + 1;
+                d[0..4].copy_from_slice(&(strings.len() as u32).to_le_bytes());
+                strings.extend_from_slice(m.name.as_bytes());
+                strings.push(0);
+                d[4..6].copy_from_slice(&(i as u16).to_le_bytes());
+                d[6..10].copy_from_slice(&m.returns.to_le_bytes());
+                let first = if m.params.is_empty() {
+                    u32::MAX
+                } else {
+                    (pdefs.len() / PARAM_LEN) as u32
+                };
+                d[14..18].copy_from_slice(&first.to_le_bytes());
+                d[18..20].copy_from_slice(&u16::MAX.to_le_bytes());
+                d[20..24].copy_from_slice(&(0x0600_0000 | row).to_le_bytes());
+                if m.is_static {
+                    d[24..26].copy_from_slice(&METHOD_ATTRIBUTE_STATIC.to_le_bytes());
+                }
+                d[30..32].copy_from_slice(&(m.params.len() as u16).to_le_bytes());
+                for &t in m.params {
+                    pdefs.extend(0u32.to_le_bytes());
+                    pdefs.extend(0x0800_0000u32.to_le_bytes());
+                    pdefs.extend(t.to_le_bytes());
+                }
+                mdefs.extend(d);
+            }
         }
         let mut b = vec![0u8; header];
         b[0..4].copy_from_slice(&MAGIC.to_le_bytes());
@@ -1054,14 +1350,20 @@ pub mod fake {
         let defs_at = header + strings.len();
         let table_at = defs_at + defs.len();
         let data_at = table_at + table.len();
+        let mdefs_at = data_at + data.len();
+        let pdefs_at = mdefs_at + mdefs.len();
         put(2, header, strings.len(), names.len());
         put(19, defs_at, defs.len(), names.len());
         put(7, table_at, table.len(), defaults.len());
         put(8, data_at, data.len(), data.len());
+        put(5, mdefs_at, mdefs.len(), mdefs.len() / METHOD_LEN);
+        put(10, pdefs_at, pdefs.len(), pdefs.len() / PARAM_LEN);
         b.extend(strings);
         b.extend(defs);
         b.extend(table);
         b.extend(data);
+        b.extend(mdefs);
+        b.extend(pdefs);
         b
     }
 
@@ -1706,6 +2008,27 @@ pub mod fake_dict {
 mod tests {
     use super::fake::*;
     use super::*;
+
+    #[test]
+    fn index_widths_from_entry_sizes() {
+        // v39: 82-byte type definitions, 32-byte methods, 12-byte parameters.
+        let d = Defs::new(82, (0, 32 * 10, 10), (0, 12 * 4, 4)).unwrap();
+        assert_eq!(
+            (d.ty, d.typedef, d.container, d.field_start()),
+            (4, 2, 2, 26)
+        );
+        // A smaller game: 2-byte type indexes, 1-byte containers.
+        let d = Defs::new(75, (0, 29, 1), (0, 10, 1)).unwrap();
+        assert_eq!((d.ty, d.typedef, d.container), (2, 2, 1));
+        assert!(Defs::new(82, (0, 0, 0), (0, 12, 1)).is_none(), "no methods");
+        assert!(
+            Defs::new(83, (0, 32, 1), (0, 12, 1)).is_none(),
+            "3-byte container"
+        );
+        assert_eq!(index_at(&[0xff, 0xff, 1], 0, 2), None);
+        assert_eq!(index_at(&[0x34, 0x12, 0xff], 0, 2), Some(0x1234));
+        assert_eq!(index_at(&[0xff, 0xff, 0xff, 0x7f], 0, 4), Some(0x7fff_ffff));
+    }
     use crate::memory::FakeMemory;
 
     #[test]
@@ -1801,6 +2124,7 @@ mod tests {
             count: 3,
             table: HEAP,
             format: Format::Pe,
+            defs: None,
             cache: Default::default(),
         };
         assert_eq!(il.name(&mem, 1).unwrap().full(), "Game.Unused");
@@ -1836,6 +2160,9 @@ mod tests {
 
 #[cfg(test)]
 pub mod fake_quantum;
+
+#[cfg(test)]
+pub mod fake_random;
 
 #[cfg(test)]
 pub mod fake_loc {

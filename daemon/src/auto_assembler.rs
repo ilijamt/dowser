@@ -86,6 +86,12 @@ pub enum Node {
         count: u32,
         line: u32,
     },
+    /// `readmem(address, size)`: `size` bytes of the game at `address`, copied as data.
+    ReadMem {
+        address: Expr,
+        size: Expr,
+        line: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -148,7 +154,6 @@ const UNSUPPORTED: &[&str] = &[
     "loadlibrary",
     "createthread",
     "fullaccess",
-    "readmem",
     "loadbinary",
     "include",
     "luacall",
@@ -509,6 +514,14 @@ fn parse_directive(name: &str, inner: &str, line: u32) -> Result<Option<Node>, P
                 module,
                 pattern,
                 mask,
+                line,
+            }
+        }
+        "readmem" => {
+            need(2, "readmem(address, size)")?;
+            Node::ReadMem {
+                address: expr(&args[0])?,
+                size: expr(&args[1])?,
                 line,
             }
         }
@@ -1049,5 +1062,36 @@ dealloc(newmem)
             Ok(Expr::Symbol { ref name, offset: 4 }) if name == "$ab"
         ));
         assert!(matches!(&nodes("foo(bar)")[0], Node::Instruction { .. }));
+    }
+
+    #[test]
+    fn readmem() {
+        let n = nodes(
+            "define(INJECT,Game.exe+1234)\nnewmem:\nreadmem(INJECT, 5)\nreadmem($hub+8, #16)",
+        );
+        assert_eq!(
+            n[1],
+            Node::ReadMem {
+                address: Expr::ModuleOffset {
+                    module: "Game.exe".into(),
+                    offset: 0x1234
+                },
+                size: Expr::Number(5),
+                line: 4,
+            }
+        );
+        assert!(matches!(
+            &n[2],
+            Node::ReadMem { address, size: Expr::Number(16), .. } if *address == sym("$hub", 8)
+        ));
+        for bad in ["readmem(INJECT)", "readmem(a, 5, 6)", "readmem(, 5)"] {
+            let e = fail(&format!("[ENABLE]\n{bad}"));
+            assert_eq!(e.line, 2, "{bad}: {e}");
+        }
+        assert!(
+            fail("[ENABLE]\nreadmem(a)")
+                .message
+                .contains("readmem(address, size)")
+        );
     }
 }

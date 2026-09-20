@@ -10,7 +10,7 @@ docker run --rm $(1) \
 		$(RUST_IMAGE) sh -c 'apk add --no-cache musl-dev >/dev/null && cargo $(3)'
 endef
 
-.PHONY: typecheck build daemon daemon-linux web plugin-ui plugin test test-linux e2e dev deck-dev lint fmt clean
+.PHONY: typecheck build daemon daemon-linux web plugin-ui plugin test test-linux e2e dev deck-dev deck-targets lint fmt clean
 
 DECK ?= deck@steamdeck.local
 DECK_DEV_PORT ?= 8788
@@ -80,6 +80,13 @@ deck-dev: daemon-linux
 	ssh -t $(DECK) 'sudo /tmp/dowserd-dev --listen 0.0.0.0:$(DECK_DEV_PORT) --no-auth \
 		--web $$HOME/homebrew/plugins/dowser/dist/web --data /tmp/dowserd-dev-data; \
 		rm -f /tmp/dowserd-dev'
+
+# Test programs for checking code injection on the Deck (e2e/README.md): the e2e
+# target and the Wine-like one, static linux/amd64, copied to /tmp on the Deck.
+deck-targets:
+	$(call docker-cargo,--platform linux/amd64,docker,build --release --target $(LINUX_TARGET) --example target --example winelike)
+	scp target/docker/$(LINUX_TARGET)/release/examples/target \
+		target/docker/$(LINUX_TARGET)/release/examples/winelike $(DECK):/tmp/
 
 lint:
 	cargo fmt --check

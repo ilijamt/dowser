@@ -1,6 +1,6 @@
 //! Optional features: each adds its own routes and status fields, and can be switched
-//! off at start (`--disable`). `trace`, `catchers` and `scripts` also need the `debugger` cargo
-//! feature.
+//! off at start (`--disable`). `trace`, `catchers`, `scripts`, `speedhack` and `unrandomizer`
+//! also need the `debugger` cargo feature.
 
 /// In the order status lists them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -17,6 +17,10 @@ pub enum Feature {
     Catchers,
     /// Auto Assembler scripts: kept, checked, enabled and disabled in the game.
     Scripts,
+    /// The speedhack: the game's clocks at another speed.
+    Speedhack,
+    /// Random number functions made to return a chosen value (Unity IL2CPP methods).
+    Unrandomizer,
     /// The classes of a Unity IL2CPP game.
     Unity,
     /// Asset names of Photon Quantum games (`engines/quantum.rs`), in the Unity browser.
@@ -24,13 +28,15 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 8] = [
+    pub const ALL: [Feature; 10] = [
         Feature::Memory,
         Feature::Pointers,
         Feature::Files,
         Feature::Trace,
         Feature::Catchers,
         Feature::Scripts,
+        Feature::Speedhack,
+        Feature::Unrandomizer,
         Feature::Unity,
         Feature::Quantum,
     ];
@@ -47,7 +53,7 @@ impl Feature {
     /// The features it cannot work without.
     fn requires(self) -> &'static [Feature] {
         match self {
-            Feature::Quantum => &[Feature::Unity],
+            Feature::Quantum | Feature::Unrandomizer => &[Feature::Unity],
             _ => &[],
         }
     }
@@ -55,30 +61,38 @@ impl Feature {
     /// Whether this build has it.
     fn built(self) -> bool {
         cfg!(feature = "debugger")
-            || !matches!(self, Feature::Trace | Feature::Catchers | Feature::Scripts)
+            || !matches!(
+                self,
+                Feature::Trace
+                    | Feature::Catchers
+                    | Feature::Scripts
+                    | Feature::Speedhack
+                    | Feature::Unrandomizer
+            )
     }
 
-    fn bit(self) -> u8 {
+    fn bit(self) -> u32 {
         1 << self as u8
     }
 }
 
 /// The features this daemon serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Features(u8);
+pub struct Features(u32);
 
 impl Features {
     /// Every feature built in, except `disabled` and those whose requirements are off;
     /// `files` only with a data folder.
     pub fn new(disabled: &[Feature], data: bool) -> Self {
-        let mut on = Self(0);
-        // In order, so a feature is checked after those it requires.
-        for f in Feature::ALL {
-            if f.built()
+        fn wanted(f: Feature, disabled: &[Feature], data: bool) -> bool {
+            f.built()
                 && !disabled.contains(&f)
                 && (data || f != Feature::Files)
-                && on.has_all(f.requires())
-            {
+                && f.requires().iter().all(|&r| wanted(r, disabled, data))
+        }
+        let mut on = Self(0);
+        for f in Feature::ALL {
+            if wanted(f, disabled, data) {
                 on.0 |= f.bit();
             }
         }
@@ -113,7 +127,16 @@ mod tests {
         let all = Features::new(&[], true);
         let expect: &[&str] = if cfg!(feature = "debugger") {
             &[
-                "memory", "pointers", "files", "trace", "catchers", "scripts", "unity", "quantum",
+                "memory",
+                "pointers",
+                "files",
+                "trace",
+                "catchers",
+                "scripts",
+                "speedhack",
+                "unrandomizer",
+                "unity",
+                "quantum",
             ]
         } else {
             &["memory", "pointers", "files", "unity", "quantum"]
@@ -126,9 +149,14 @@ mod tests {
     }
 
     #[test]
-    fn quantum_needs_unity() {
+    fn quantum_and_the_unrandomizer_need_unity() {
         let f = Features::new(&[Feature::Unity], true);
         assert!(!f.has(Feature::Unity) && !f.has(Feature::Quantum));
+        assert!(!f.has(Feature::Unrandomizer));
+        assert_eq!(
+            Features::new(&[], true).has(Feature::Unrandomizer),
+            cfg!(feature = "debugger")
+        );
         assert!(Features::new(&[], true).has(Feature::Quantum));
     }
 }

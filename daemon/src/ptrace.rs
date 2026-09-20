@@ -7,7 +7,7 @@ use std::io;
 use std::mem::{MaybeUninit, offset_of};
 use std::time::{Duration, Instant};
 
-use crate::inject::{PAGE, free_near};
+use crate::inject::free_near;
 use crate::maps::Region;
 use crate::memory::{Memory, ProcMemory};
 use crate::regs::Regs;
@@ -761,8 +761,8 @@ impl Tracee for ProcMemory {
         watch(self.pid(), req, stop, on_hit)
     }
 
-    fn alloc_near(&self, near: u64) -> io::Result<u64> {
-        on_own_thread(|| self.alloc_near_here(near))
+    fn alloc_near(&self, near: u64, size: u64) -> io::Result<u64> {
+        on_own_thread(|| self.alloc_near_here(near, size))
     }
 
     fn patch_code(&self, patches: &[Patch<'_>], avoid: &[(u64, u64)]) -> io::Result<()> {
@@ -782,24 +782,26 @@ fn on_own_thread<T: Send>(f: impl FnOnce() -> io::Result<T> + Send) -> io::Resul
 }
 
 impl ProcMemory {
-    fn alloc_near_here(&self, near: u64) -> io::Result<u64> {
+    fn alloc_near_here(&self, near: u64, size: u64) -> io::Result<u64> {
         let regions = self.regions()?;
         let mapped: Vec<(u64, u64)> = regions.iter().map(|r| (r.start, r.end)).collect();
         let syscall_at = find_syscall(self, &regions)?;
         let mut st = Stopped::new(self.pid())?;
-        for at in free_near(near, &mapped).into_iter().take(16) {
-            let got = st.mmap(syscall_at, at, PAGE)?;
+        for at in free_near(near, &mapped, size).into_iter().take(16) {
+            let got = st.mmap(syscall_at, at, size)?;
             if got == at as i64 {
                 return Ok(at);
             }
             // -EEXIST: something took the gap since maps was read; try the next one.
             if got != -(libc::EEXIST as i64) {
                 return Err(io::Error::other(format!(
-                    "mapping a page at 0x{at:x} failed ({got})"
+                    "mapping {size} bytes at 0x{at:x} failed ({got})"
                 )));
             }
         }
-        Err(io::Error::other("no free page within 2 GB of the code"))
+        Err(io::Error::other(format!(
+            "no free {size} bytes within 2 GB of the code"
+        )))
     }
 
     fn patch_code_here(&self, patches: &[Patch<'_>], avoid: &[(u64, u64)]) -> io::Result<()> {

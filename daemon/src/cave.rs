@@ -341,6 +341,17 @@ mod tests {
     }
 
     #[test]
+    fn displacement_past_a_byte_is_text() {
+        // A field write at a large offset: a 32-bit displacement.
+        let t = check(
+            &[0x44, 0x89, 0x86, 0x80, 0, 0, 0, 0xc3],
+            &["mov [rsi+0x80], r8d"],
+        );
+        assert!(t.contains("originalcode:\nmov [rsi+0x80], r8d\n"), "{t}");
+        assert!(t.contains("nop 2"), "{t}");
+    }
+
+    #[test]
     fn one_long_instruction_needs_nops() {
         // mov dword ptr [rbx+0x1234], 0x64: 10 bytes, so 5 NOPs follow the jump.
         let code = [0xc7, 0x83, 0x34, 0x12, 0, 0, 0x64, 0, 0, 0, 0xc3];

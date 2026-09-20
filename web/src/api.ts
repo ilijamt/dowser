@@ -16,7 +16,8 @@ export interface ProcessInfo {
 }
 
 /** Optional daemon features, as `GET /api/status` lists the enabled ones. */
-export type Feature = 'memory' | 'pointers' | 'files' | 'trace' | 'catchers' | 'scripts' | 'unity' | 'quantum'
+export type Feature =
+  | 'memory' | 'pointers' | 'files' | 'trace' | 'catchers' | 'scripts' | 'speedhack' | 'unrandomizer' | 'unity' | 'quantum'
 
 export type JobKind = 'scan' | 'pointers' | 'trace' | 'preset'
 
@@ -43,7 +44,39 @@ export interface Status {
   tabs: TabInfo[]
   /** Every pointer tab; absent without the pointers feature. */
   pointers?: PointerStatus[]
+  /** The game's speed while the speedhack's hooks are in (speedhack feature). */
+  speedhack?: { speed: number }
   features: Feature[]
+}
+
+/** A time function of the game the speedhack hooks (or would). */
+export interface SpeedHook {
+  function: string
+  module: string
+  address: string
+  static?: string
+  clock: string
+  /** Every `module!name` that leads to this code. */
+  exports: string[]
+  installed: boolean
+  /** Calls since it was hooked. */
+  calls: number
+  error?: string
+}
+
+/** `GET /api/speedhack`. */
+export interface SpeedView {
+  speed: number
+  installed: boolean
+  /** Taking the hooks out now would turn a clock of the game back. */
+  ahead: boolean
+  hooks: SpeedHook[]
+  /** Functions left alone because they call a hooked one. */
+  covered: { function: string; module: string; via: string }[]
+  /** `module!name` of time functions the game does not map. */
+  missing: string[]
+  /** Why this game cannot have the speedhack, if so. */
+  unsupported: string | null
 }
 
 /** How a save or load of a tab's results file ended. */
@@ -347,6 +380,35 @@ export interface HookCode {
   original: CodeRow[]
   patch: CodeRow[]
   stub: CodeRow[]
+}
+
+/** How the unrandomizer picks its value: a position in each call's range, or counting up. */
+export type UnrandomMode = 'fraction' | 'count'
+
+/** A random number function the unrandomizer can hook (`unrandomizer` feature). */
+export interface UnrandomTarget {
+  /** Stable: `Class::method(parameter types)`. */
+  id: string
+  kind: 'unity'
+  name: string
+  /** What the function returns, as "an int in [min, max)". */
+  range: string
+  address: string | null
+  static?: string
+  installed: boolean
+  /** Calls since the hook went in. */
+  calls: number
+  /** Why it cannot be hooked now (its class not loaded yet). */
+  error?: string
+}
+
+export interface UnrandomView {
+  mode: UnrandomMode
+  /** 0 (lowest) to 1 (highest). */
+  fraction: number
+  targets: UnrandomTarget[]
+  /** Why no Unity target is listed (not an IL2CPP game). */
+  unityError: string | null
 }
 
 /** An Auto Assembler script (`scripts` feature); its text comes from `scriptText`. */
@@ -683,4 +745,13 @@ export const api = {
     request<ScriptTemplate>('GET', `/api/scripts/template?address=${encodeURIComponent(address)}`),
   scriptCode: (name: string) => request<ScriptWrite[]>('GET', `/api/scripts/${encodeURIComponent(name)}/code`),
   removeWatch: (id: number) => request<void>('DELETE', `/api/watch/${id}`),
+  speedhack: () => request<SpeedView>('GET', '/api/speedhack'),
+  setSpeed: (speed: number) => request<SpeedView>('PUT', '/api/speedhack', { speed }),
+  removeSpeedhack: () => request<void>('DELETE', '/api/speedhack'),
+  unrandomizer: () => request<UnrandomView>('GET', '/api/unrandomizer'),
+  setUnrandom: (mode: UnrandomMode, fraction: number) =>
+    request<void>('PUT', '/api/unrandomizer', { mode, fraction }),
+  installUnrandom: (id: string) => request<void>('POST', `/api/unrandomizer/${encodeURIComponent(id)}/install`),
+  uninstallUnrandom: (id: string) =>
+    request<void>('POST', `/api/unrandomizer/${encodeURIComponent(id)}/uninstall`),
 }

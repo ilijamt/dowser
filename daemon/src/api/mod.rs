@@ -29,8 +29,12 @@ mod pointers;
 #[cfg(feature = "debugger")]
 mod scripts;
 #[cfg(feature = "debugger")]
+mod speedhack;
+#[cfg(feature = "debugger")]
 mod trace;
 mod unity;
+#[cfg(feature = "debugger")]
+mod unrandom;
 
 const BODY_LIMIT: usize = 64 << 10;
 const MAX_FAILURES: u32 = 10;
@@ -203,6 +207,10 @@ const FEATURE_ROUTES: &[(&[Feature], Routes)] = &[
     (&[Feature::Catchers], catchers::routes),
     #[cfg(feature = "debugger")]
     (&[Feature::Scripts], scripts::routes),
+    #[cfg(feature = "debugger")]
+    (&[Feature::Speedhack], speedhack::routes),
+    #[cfg(feature = "debugger")]
+    (&[Feature::Unrandomizer], unrandom::routes),
     (&[Feature::Unity], unity::routes),
 ];
 

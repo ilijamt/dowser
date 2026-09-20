@@ -219,7 +219,7 @@ class Plugin:
         if not s["require_password"]:
             argv.append("--no-auth")
         if not s["debugger"]:
-            argv += ["--disable", "trace,catchers,scripts"]
+            argv += ["--disable", "trace,catchers,scripts,speedhack,unrandomizer"]
         if s["hidden"] is not None:
             argv += ["--hide", ",".join(s["hidden"])]
         return argv

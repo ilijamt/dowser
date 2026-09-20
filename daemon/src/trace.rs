@@ -240,9 +240,10 @@ pub trait Tracee {
         on_hit: &mut dyn FnMut(RawHit),
     ) -> io::Result<()>;
 
-    /// Maps one read-write-execute page within ±2 GB of `near` (so `jmp rel32` from
-    /// there reaches it) and returns its address.
-    fn alloc_near(&self, near: u64) -> io::Result<u64>;
+    /// Maps `size` bytes (a multiple of a page) of read-write-execute memory within
+    /// ±2 GB of `near` (so `jmp rel32` from there reaches all of it) and returns its
+    /// address.
+    fn alloc_near(&self, near: u64, size: u64) -> io::Result<u64>;
 
     /// With every thread of the target stopped and stepped out of the `avoid` ranges,
     /// checks that each patch's `expect` bytes are there, then writes each `new`: changes

@@ -571,16 +571,21 @@ fn build(code: Code, ops: &[Operand]) -> Option<Instruction> {
                 i.set_memory_index(m.index);
                 i.set_memory_index_scale(m.scale);
                 i.set_memory_displacement64(m.disp as u64);
-                let size = if m.base == Register::RIP {
+                // iced's displacement size is the address size (8 for 64-bit registers,
+                // also with a 32-bit displacement), or 1 for an 8-bit displacement.
+                let addr = if m.base.is_gpr32() || m.index.is_gpr32() {
+                    4
+                } else {
                     8
-                } else if m.base == Register::None {
-                    if i32::try_from(m.disp).is_ok() { 4 } else { 8 }
+                };
+                let size = if m.base == Register::RIP || m.base == Register::None {
+                    addr
                 } else if !m.has_disp || m.disp == 0 {
                     0
                 } else if i8::try_from(m.disp).is_ok() {
                     1
                 } else {
-                    4
+                    addr
                 };
                 i.set_memory_displ_size(size);
             }
@@ -688,6 +693,11 @@ mod tests {
         roundtrip("imul rax, rbx", "imul rax,rbx");
         roundtrip("imul rax, rbx, 10", "imul rax,rbx,10h");
         roundtrip("add dword ptr [rax+4], 1", "add dword ptr [rax+4],1");
+        // Displacements past a signed byte take 32 bits (iced: address size 8).
+        roundtrip("mov [rsi+0x80], r8d", "mov [rsi+80h],r8d");
+        roundtrip("mov eax, [rbp-0x81]", "mov eax,[rbp-81h]");
+        roundtrip("lea rax, [rbx+rcx*8+0x1000]", "lea rax,[rbx+rcx*8+1000h]");
+        roundtrip("mov eax, [rcx*4+0x10]", "mov eax,[rcx*4+10h]");
         roundtrip("sub rsp, 28", "sub rsp,28h");
         roundtrip("inc dword ptr [rax]", "inc dword ptr [rax]");
     }

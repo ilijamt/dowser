@@ -45,6 +45,23 @@ const ROUTES: &[(&[Feature], &str, &str)] = &[
     ),
     // `GET /api/scripts/{name}/code` answers 404 until the script is enabled; the
     // scripts tests cover it.
+    (&[Feature::Speedhack], "GET", "/api/speedhack"),
+    (&[Feature::Speedhack], "DELETE", "/api/speedhack"),
+    (
+        &[Feature::Unrandomizer, Feature::Unity],
+        "GET",
+        "/api/unrandomizer",
+    ),
+    (
+        &[Feature::Unrandomizer, Feature::Unity],
+        "PUT",
+        "/api/unrandomizer",
+    ),
+    (
+        &[Feature::Unrandomizer, Feature::Unity],
+        "POST",
+        "/api/unrandomizer/System.Random%3A%3AInternalSample()/install",
+    ),
     (&[Feature::Trace], "GET", "/api/trace"),
     (&[Feature::Catchers], "POST", "/api/vars/obj/install"),
     // `GET /api/vars/{name}/hook` answers 404 until a hook is installed; the catcher
@@ -85,7 +102,16 @@ async fn check_routes(t: &T, disabled: &[Feature]) {
 async fn features_follow_the_build_and_the_data_folder() {
     let expect: &[&str] = if cfg!(feature = "debugger") {
         &[
-            "memory", "pointers", "files", "trace", "catchers", "scripts", "unity", "quantum",
+            "memory",
+            "pointers",
+            "files",
+            "trace",
+            "catchers",
+            "scripts",
+            "speedhack",
+            "unrandomizer",
+            "unity",
+            "quantum",
         ]
     } else {
         &["memory", "pointers", "files", "unity", "quantum"]

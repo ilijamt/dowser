@@ -146,23 +146,24 @@ impl dowserd::trace::Tracee for Snapshot {
         Err(io::Error::other("a snapshot has no threads to watch"))
     }
 
-    fn alloc_near(&self, near: u64) -> io::Result<u64> {
+    fn alloc_near(&self, near: u64, size: u64) -> io::Result<u64> {
         let mapped: Vec<(u64, u64)> = self
             .regions
             .iter()
             .chain(self.allocated.read().unwrap().iter())
             .map(|r| (r.start, r.end))
             .collect();
-        let at = *dowserd::inject::free_near(near, &mapped)
+        let at = *dowserd::inject::free_near(near, &mapped, size)
             .first()
             .ok_or_else(|| io::Error::other("no free page near"))?;
-        self.written
-            .write()
-            .unwrap()
-            .insert(at, vec![0; PAGE as usize]);
+        let mut written = self.written.write().unwrap();
+        for p in (at..at + size).step_by(PAGE as usize) {
+            written.insert(p, vec![0; PAGE as usize]);
+        }
+        drop(written);
         self.allocated.write().unwrap().push(Region {
             start: at,
-            end: at + PAGE,
+            end: at + size,
             read: true,
             write: true,
             exec: true,

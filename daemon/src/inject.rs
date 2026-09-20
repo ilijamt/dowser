@@ -216,17 +216,22 @@ impl Stolen {
             return Err("the stub does not fit its page".into());
         }
 
-        let rel = i32::try_from(stub_at as i64 - (at as i64 + JMP_LEN as i64))
-            .map_err(|_| "the stub is more than 2 GB from the hook".to_string())?;
-        let mut patch = vec![0xe9];
-        patch.extend_from_slice(&rel.to_le_bytes());
-        patch.resize(len, 0x90);
         Ok(Hook {
+            patch: jump(at, len, stub_at)?,
             stolen: bytes,
-            patch,
             stub,
         })
     }
+}
+
+/// `jmp to` at `at`, then NOPs to `len` bytes: what replaces a hook's stolen bytes.
+pub fn jump(at: u64, len: usize, to: u64) -> Result<Vec<u8>, String> {
+    let rel = i32::try_from(to as i64 - (at as i64 + JMP_LEN as i64))
+        .map_err(|_| "the stub is more than 2 GB from the hook".to_string())?;
+    let mut patch = vec![0xe9];
+    patch.extend_from_slice(&rel.to_le_bytes());
+    patch.resize(len, 0x90);
+    Ok(patch)
 }
 
 /// `steal` and `encode` in one go.
@@ -240,9 +245,10 @@ pub fn build(
     steal(code, at)?.encode(page, reg, cond)
 }
 
-/// A page-aligned address near `at` (within ±2 GB, so `jmp rel32` reaches it) in a gap
-/// between `mapped` ranges (sorted or not), nearest first.
-pub fn free_near(at: u64, mapped: &[(u64, u64)]) -> Vec<u64> {
+/// A page-aligned address near `at` in a gap between `mapped` ranges (sorted or not) with
+/// room for `size` bytes (a multiple of `PAGE`), nearest first. The whole run lies within
+/// ±2 GB of `at`, so `jmp rel32` reaches any byte of it.
+pub fn free_near(at: u64, mapped: &[(u64, u64)], size: u64) -> Vec<u64> {
     const REACH: u64 = 0x7fff_0000;
     let lo = at.saturating_sub(REACH).max(0x10000);
     let hi = at.saturating_add(REACH);
@@ -253,9 +259,9 @@ pub fn free_near(at: u64, mapped: &[(u64, u64)]) -> Vec<u64> {
         let s = s.min(hi);
         if s > cursor {
             let start = cursor.div_ceil(PAGE) * PAGE;
-            if start + PAGE <= s {
-                // The page of the gap closest to `at`.
-                let last = (s - PAGE) / PAGE * PAGE;
+            if start + size <= s {
+                // The run of the gap closest to `at`.
+                let last = (s - size) / PAGE * PAGE;
                 gaps.push(if at < start {
                     start
                 } else {
@@ -443,13 +449,35 @@ mod tests {
     fn finds_a_free_page_near() {
         let at = 0x7000_0000_0000;
         let mapped = [(at - 0x10000, at + 0x10000), (at + 0x20000, at + 0x30000)];
-        let gaps = free_near(at, &mapped);
+        let gaps = free_near(at, &mapped, PAGE);
         // Nearest: the hole between the two mappings, then below the first.
         assert_eq!(gaps[0], at + 0x10000);
         assert_eq!(gaps[1], at - 0x11000);
         assert!(
             gaps.iter()
                 .all(|g| g % PAGE == 0 && g.abs_diff(at) < 0x8000_0000)
+        );
+    }
+
+    #[test]
+    fn a_run_of_pages_needs_a_gap_that_holds_it() {
+        let at = 0x7000_0000_0000;
+        // A one-page hole right above `at`, a wide one further up.
+        let mapped = [(at - 0x10000, at + 0x1000), (at + 0x2000, at + 0x30000)];
+        assert_eq!(free_near(at, &mapped, PAGE)[0], at + 0x1000);
+        let gaps = free_near(at, &mapped, 2 * PAGE);
+        assert!(!gaps.contains(&(at + 0x1000)), "{gaps:x?}");
+        // Below the first mapping, ending where it starts.
+        assert_eq!(gaps[0], at - 0x12000);
+        assert!(
+            gaps.iter()
+                .all(|&g| { mapped.iter().all(|&(s, e)| g + 2 * PAGE <= s || g >= e) })
+        );
+        // At the top of the ±2 GB window the whole run stays in reach.
+        let hi = free_near(at, &[(at - 0x7fff_0000, at + 0x7ffe_0000)], 4 * PAGE);
+        assert!(
+            hi.iter().all(|&g| g + 4 * PAGE <= at + 0x7fff_0000),
+            "{hi:x?}"
         );
     }
 }

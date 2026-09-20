@@ -88,6 +88,44 @@ async fn scripts_are_put_listed_replaced_and_deleted() {
 }
 
 #[tokio::test]
+async fn a_loaded_list_gets_valid_script_names() {
+    let dir = TempDir::new("scriptnames");
+    let t = setup_data(
+        FakeMemory::new().with_region(BASE, vec![0; 0x1000]),
+        Some(dir.to_path_buf()),
+    );
+    t.attach().await;
+    // Saved before scripts had to have variable names, or edited by hand.
+    let list = json!({"entries": [], "scripts": [
+        {"name": "Infinite health", "script": "[ENABLE]\n"},
+        {"name": "god", "script": "[ENABLE]\n"},
+        {"name": "GOD", "script": "[ENABLE]\n"},
+    ]});
+    let (s, v) = t
+        .call("PUT", "/api/files/watch/old/content", Some(list))
+        .await;
+    assert!(s.is_success(), "{s} {v}");
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/files/watch/load",
+            Some(json!({"name": "old"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, list) = t.call("GET", "/api/scripts", None).await;
+    let names: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Infinite_health", "god", "GOD_2"]);
+    let (s, _) = t.call("GET", "/api/scripts/Infinite_health", None).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn scripts_refuse_bad_names_and_limits() {
     let t = setup_data(FakeMemory::new().with_region(BASE, vec![0; 0x1000]), None);
     t.attach().await;
@@ -335,6 +373,75 @@ mod run {
             .call("POST", "/api/files/watch/load", Some(json!({"name": "s"})))
             .await;
         assert_eq!(s, StatusCode::OK, "{v}");
+    }
+
+    #[tokio::test]
+    async fn readmem_keeps_the_original_code_in_the_cave() {
+        let t = game(None);
+        t.attach().await;
+        // `[DISABLE]` copies the originals back from the cave, which exists by then.
+        let text = "[ENABLE]\naobscan(INJECT, 89 68 44 89 d8)\nalloc(newmem, 100)\n\
+                    label(originalcode)\nlabel(returnhere)\nregistersymbol(INJECT)\n\
+                    newmem:\noriginalcode:\nreadmem(INJECT, 5)\njmp returnhere\n\
+                    INJECT:\njmp newmem\nreturnhere:\n\
+                    [DISABLE]\nINJECT:\nreadmem(newmem, 5)\nunregistersymbol(INJECT)\n";
+        put(&t, "cave", text.into()).await;
+        let (s, v) = post(&t, "/api/scripts/cave/check").await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let cave = v["writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["original"] == "")
+            .expect("the cave");
+        assert!(
+            cave["new"]
+                .as_str()
+                .unwrap()
+                .starts_with("89 68 44 89 d8 e9 "),
+            "{cave}"
+        );
+
+        let (s, v) = post(&t, "/api/scripts/cave/enable").await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+        assert_eq!(read(&t, PAGE, 5), CODE[..5]);
+        assert_eq!(read(&t, GAME + 0x200, 1), [0xe9]);
+        let rel = i32::from_le_bytes(read(&t, PAGE + 6, 4).try_into().unwrap());
+        assert_eq!((PAGE + 10) as i64 + rel as i64, (GAME + 0x205) as i64);
+
+        let (s, v) = post(&t, "/api/scripts/cave/disable").await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+        let (_, list) = t.call("GET", "/api/scripts", None).await;
+        assert_eq!(list[0]["error"], Value::Null, "{list}");
+        assert_eq!(read(&t, GAME + 0x200, 6), CODE);
+    }
+
+    #[tokio::test]
+    async fn a_large_alloc_is_mapped_as_one_run() {
+        let mut image = pe_image(0x1000, &[]);
+        image[0x200..0x206].copy_from_slice(&CODE);
+        let t = setup_with(
+            FakeMemory::new()
+                .with_file(GAME, image, "/games/Game.exe")
+                .with_spare_page(PAGE + 0x10000)
+                .with_spare_pages(PAGE, 2),
+        );
+        t.attach().await;
+        // Code at the far end of two pages, and a small alloc that still gets one page.
+        let text = "[ENABLE]\naobscan(hook, 89 68 44 89 d8)\nalloc(big, 2000)\nalloc(small, 10)\n\
+                    label(ret)\nbig+1ff0:\nmov [rax+44], ebp\njmp ret\nsmall:\ndd 1\n\
+                    hook:\njmp big+1ff0\nret:\n";
+        put(&t, "big", text.into()).await;
+        let (s, v) = post(&t, "/api/scripts/big/check").await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["allocs"][0]["size"], 0x2000);
+
+        let (s, v) = post(&t, "/api/scripts/big/enable").await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+        let rel = i32::from_le_bytes(read(&t, GAME + 0x201, 4).try_into().unwrap());
+        assert_eq!((GAME + 0x205) as i64 + rel as i64, (PAGE + 0x1ff0) as i64);
+        assert_eq!(read(&t, PAGE + 0x1ff0, 3), CODE[..3]);
+        assert_eq!(read(&t, PAGE + 0x10000, 4), [1, 0, 0, 0]);
     }
 
     #[tokio::test]
