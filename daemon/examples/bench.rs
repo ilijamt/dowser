@@ -108,9 +108,14 @@ fn main() {
         #[cfg(target_os = "linux")]
         {
             let base = buf.as_ptr() as u64;
-            let mem = dowserd::memory::ProcMemory::open(std::process::id() as i32).unwrap();
+            let host = dowserd::platform::host(dowserd::platform::HostOptions {
+                uid: None,
+                hidden: Vec::new(),
+            });
+            let mem = host.open(std::process::id() as i32).unwrap();
+            let mem = &*mem;
             println!("target: /proc/self/mem (all writable regions, incl. the 1 GB buffer)");
-            run(&mem, &|off, v| {
+            run(mem, &|off, v| {
                 mem.write_at(base + off as u64, &v.to_le_bytes()).unwrap()
             });
             std::hint::black_box(&buf);

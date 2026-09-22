@@ -19,10 +19,9 @@ pub mod location;
 pub mod maps;
 pub mod memory;
 pub mod modules;
+pub mod platform;
 pub mod pointers;
 pub mod process;
-#[cfg(all(feature = "debugger", target_os = "linux", target_arch = "x86_64"))]
-mod ptrace;
 pub mod regs;
 #[cfg(feature = "debugger")]
 pub mod resolve;
