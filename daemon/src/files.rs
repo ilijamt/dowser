@@ -4,11 +4,12 @@
 //! never used as paths on their own.
 
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
+
+use crate::platform;
 
 /// A character that is safe in a file name.
 fn safe_char(c: char) -> bool {
@@ -100,17 +101,9 @@ pub fn write_checked(
     check: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+    platform::fs::private_dir(dir)?;
     let tmp: PathBuf = path.with_extension("tmp");
-    let f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let f = platform::fs::private_file(&tmp)?;
     let mut w = io::BufWriter::with_capacity(1 << 20, f);
     let res = write(&mut w)
         .and_then(|()| w.flush())
@@ -140,13 +133,16 @@ mod tests {
 
     #[test]
     fn writes_private_files_and_lists_them() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("dowser-files-{}", std::process::id()));
         let path = dir.join("game").join("a b.txt");
         write_private(&path, |w: &mut dyn Write| w.write_all(b"hello")).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"hello");
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         std::fs::write(dir.join("game").join(".x.txt"), b"").unwrap();
         let l = list(&dir.join("game"), ".txt").unwrap();
         assert_eq!(l.len(), 1);

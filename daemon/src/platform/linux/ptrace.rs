@@ -7,9 +7,10 @@ use std::io;
 use std::mem::{MaybeUninit, offset_of};
 use std::time::{Duration, Instant};
 
+use super::ProcMemory;
 use crate::inject::free_near;
 use crate::maps::Region;
-use crate::memory::{Memory, ProcMemory};
+use crate::memory::Memory;
 use crate::regs::Regs;
 use crate::trace::{Patch, RawHit, Request, Tracee, apply};
 

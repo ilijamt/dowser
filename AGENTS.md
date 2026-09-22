@@ -17,6 +17,7 @@ Decky plugin (`plugin/`) starts and stops it. Users drive it from a browser on a
 - **No game-specific code.** Game names, offsets and addresses go in saved lists and the
   knowledge notes, never in code. Engine support (Unity IL2CPP, Photon Quantum) must work for
   any game on that engine.
+- Only `daemon/src/platform/` calls the OS. Code outside it never names an OS.
 - Add a crate or an npm package only with a reason, and give that reason in the commit message.
   UI dependencies need a permissive licence: OpenVue, never PrimeVue.
 - Minimal comments. A comment explains why; the code shows what. Change or delete a comment

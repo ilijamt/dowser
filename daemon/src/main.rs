@@ -1,14 +1,13 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use clap::Parser;
 use dowserd::api;
 use dowserd::engine::{Config, Engine};
 use dowserd::features::{Feature, Features};
-use dowserd::process::{LinuxHost, default_hidden};
-use tokio::signal::unix::{SignalKind, signal};
+use dowserd::platform::{self, HostOptions};
+use dowserd::process::default_hidden;
 
 /// Memory scanner daemon for the Steam Deck, driven over HTTP.
 ///
@@ -94,15 +93,10 @@ async fn main() -> ExitCode {
     let uid = u32::try_from(args.uid).ok();
 
     let mut disabled = args.disable.clone();
-    // ptrace and the debug registers are only wired up for x86-64 Linux; elsewhere the
-    // UI should not offer them (tests still drive them through the fake memory).
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        disabled.extend([
-            Feature::Trace,
-            Feature::Catchers,
-            Feature::Scripts,
-            Feature::Speedhack,
-        ]);
+    // Without a platform `Tracee` the UI should not offer them (tests still drive them
+    // through the fake memory).
+    if !platform::CAPS.debugger() {
+        disabled.extend(Feature::DEBUGGER);
     }
     let features = Features::new(&disabled, args.data.is_some());
     let hidden = match args.hide {
@@ -113,9 +107,9 @@ async fn main() -> ExitCode {
             .collect(),
         None => default_hidden(),
     };
-    let host = LinuxHost { uid, hidden };
+    let host = platform::host(HostOptions { uid, hidden });
     let engine = Engine::new(
-        Arc::new(host),
+        host,
         Config {
             workers,
             reserve: args.reserve_mb << 20,
@@ -141,13 +135,6 @@ async fn main() -> ExitCode {
         features.names().join(","),
         if args.no_auth { ", NO PASSWORD" } else { "" },
     );
-    let (Ok(mut term), Ok(mut int)) = (
-        signal(SignalKind::terminate()),
-        signal(SignalKind::interrupt()),
-    ) else {
-        eprintln!("dowserd: cannot handle signals");
-        return ExitCode::FAILURE;
-    };
     let code = tokio::select! {
         r = api::serve(listener, router) => {
             if let Err(e) = &r {
@@ -155,8 +142,13 @@ async fn main() -> ExitCode {
             }
             if r.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         }
-        _ = term.recv() => ExitCode::SUCCESS,
-        _ = int.recv() => ExitCode::SUCCESS,
+        r = platform::shutdown_signal() => match r {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("dowserd: cannot handle signals: {e}");
+                ExitCode::FAILURE
+            }
+        },
     };
     // Also on an error: the game must not keep our hooks or stay paused.
     let _ = tokio::task::spawn_blocking(move || engine.shutdown()).await;

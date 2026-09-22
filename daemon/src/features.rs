@@ -58,17 +58,18 @@ impl Feature {
         }
     }
 
+    /// The features built on the `debugger` cargo feature and a platform `Tracee`.
+    pub const DEBUGGER: &[Feature] = &[
+        Feature::Trace,
+        Feature::Catchers,
+        Feature::Scripts,
+        Feature::Speedhack,
+        Feature::Unrandomizer,
+    ];
+
     /// Whether this build has it.
     fn built(self) -> bool {
-        cfg!(feature = "debugger")
-            || !matches!(
-                self,
-                Feature::Trace
-                    | Feature::Catchers
-                    | Feature::Scripts
-                    | Feature::Speedhack
-                    | Feature::Unrandomizer
-            )
+        cfg!(feature = "debugger") || !Self::DEBUGGER.contains(&self)
     }
 
     fn bit(self) -> u32 {
