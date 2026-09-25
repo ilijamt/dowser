@@ -47,18 +47,10 @@ const ROUTES: &[(&[Feature], &str, &str)] = &[
     // scripts tests cover it.
     (&[Feature::Speedhack], "GET", "/api/speedhack"),
     (&[Feature::Speedhack], "DELETE", "/api/speedhack"),
+    (&[Feature::Unrandomizer], "GET", "/api/unrandomizer"),
+    (&[Feature::Unrandomizer], "PUT", "/api/unrandomizer"),
     (
-        &[Feature::Unrandomizer, Feature::Unity],
-        "GET",
-        "/api/unrandomizer",
-    ),
-    (
-        &[Feature::Unrandomizer, Feature::Unity],
-        "PUT",
-        "/api/unrandomizer",
-    ),
-    (
-        &[Feature::Unrandomizer, Feature::Unity],
+        &[Feature::Unrandomizer],
         "POST",
         "/api/unrandomizer/System.Random%3A%3AInternalSample()/install",
     ),

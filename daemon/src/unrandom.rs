@@ -17,7 +17,7 @@ use crate::modules::Format;
 /// What a target function computes from its arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
-    /// `int f(int min, int max)`: [min, max), min when max ≤ min.
+    /// `int f(int min, int max)`: [min, max), min when max ≤ min (Unity's `Random.Range`).
     IntRange,
     /// `float f(float min, float max)`: [min, max], both ends included.
     FloatRange,
@@ -25,14 +25,27 @@ pub enum Shape {
     Unit,
     /// `int f(this)`: [0, int.MaxValue), as `System.Random.InternalSample`.
     Sample,
+    /// `uint f(this)`: any uint.
+    Uint,
+    /// `uint f(this, uint range)`: [0, range); 0 for an empty range.
+    UintBelow,
+    /// `FP f(this)`: the raw value in [0, 0x10000), or [0, 0x10000] when inclusive.
+    Fp01 { inclusive: bool },
+    /// `int f(this, int a, int b)`: from the smaller end to the larger, which is left out
+    /// unless inclusive; the lower end when both are the same (Quantum's `RNGSession`).
+    IntSwapped { inclusive: bool },
+    /// The same over `FP` raw values (64 bits).
+    FpSwapped { inclusive: bool },
+    /// `int rand()`: [0, max].
+    Rand { max: u32 },
 }
 
 /// Where the arguments are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Conv {
-    /// Windows x64 (a game under Proton): integers in rcx, rdx, floats in xmm0, xmm1.
+    /// Windows x64 (a game under Proton): integers in rcx, rdx, r8, floats in xmm0, xmm1.
     Win64,
-    /// System V (native Linux): integers in rdi, rsi, floats in xmm0, xmm1.
+    /// System V (native Linux): integers in rdi, rsi, rdx, floats in xmm0, xmm1.
     SysV,
 }
 
@@ -43,98 +56,356 @@ impl Conv {
             Format::Elf => Conv::SysV,
         }
     }
+
+    /// The integer argument registers, 64-bit and 32-bit names.
+    fn ints(self) -> [(Register, Register); 3] {
+        use Register as R;
+        match self {
+            Conv::Win64 => [(R::RCX, R::ECX), (R::RDX, R::EDX), (R::R8, R::R8D)],
+            Conv::SysV => [(R::RDI, R::EDI), (R::RSI, R::ESI), (R::RDX, R::EDX)],
+        }
+    }
 }
 
-/// Where a target comes from: its `kind` in the API. The C runtime's `rand` (`crt`) is
-/// planned once exports can be read.
+/// Where a target comes from: its `kind` in the API.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
-    /// An IL2CPP method, found by class, name and parameter types.
+    /// Unity's and .NET's generators: IL2CPP methods.
     Unity,
+    /// Photon Quantum's `RNGSession`: IL2CPP methods (`quantum` feature).
+    Quantum,
+    /// The C runtime's `rand`: an export.
+    Crt,
+}
+
+/// How a target is found in the game.
+#[derive(Debug)]
+pub enum Find {
+    /// An IL2CPP method, by class (`Namespace.Name`), name and parameter types (C# names,
+    /// as `Il2cpp::type_of` gives them). An instance method takes `this` first; the stubs
+    /// never read it.
+    Method {
+        class: &'static str,
+        method: &'static str,
+        params: &'static [&'static str],
+        instance: bool,
+    },
+    /// A function a module exports. A `.so` module is looked for in native games only.
+    Export {
+        module: &'static str,
+        name: &'static str,
+    },
 }
 
 /// A function the unrandomizer can hook.
 #[derive(Debug)]
 pub struct Target {
-    /// Stable, for the API: `Class::method(parameter types)`.
+    /// Stable, for the API: `Class::method(parameter types)`, or `module!name`.
     pub id: &'static str,
     pub source: Source,
     /// As the UI names it.
     pub name: &'static str,
     /// What it returns, for the UI.
     pub range: &'static str,
-    /// `Namespace.Name`.
-    pub class: &'static str,
-    pub method: &'static str,
-    /// C# type names, as `Il2cpp::type_of` gives them.
-    pub params: &'static [&'static str],
-    /// An instance method (`this` first); never read by the stubs.
-    pub instance: bool,
+    pub find: Find,
     pub shape: Shape,
 }
+
+impl Target {
+    /// Whether `this` comes before the arguments.
+    pub fn instance(&self) -> bool {
+        matches!(self.find, Find::Method { instance: true, .. })
+    }
+}
+
+const fn unity(
+    id: &'static str,
+    name: &'static str,
+    range: &'static str,
+    class: &'static str,
+    method: &'static str,
+    params: &'static [&'static str],
+    shape: Shape,
+) -> Target {
+    Target {
+        id,
+        source: Source::Unity,
+        name,
+        range,
+        find: Find::Method {
+            class,
+            method,
+            params,
+            instance: false,
+        },
+        shape,
+    }
+}
+
+const RNG: &str = "Photon.Deterministic.RNGSession";
+
+const fn quantum(
+    id: &'static str,
+    name: &'static str,
+    range: &'static str,
+    method: &'static str,
+    params: &'static [&'static str],
+    shape: Shape,
+) -> Target {
+    Target {
+        id,
+        source: Source::Quantum,
+        name,
+        range,
+        find: Find::Method {
+            class: RNG,
+            method,
+            params,
+            instance: true,
+        },
+        shape,
+    }
+}
+
+const fn crt(
+    id: &'static str,
+    name: &'static str,
+    range: &'static str,
+    module: &'static str,
+    export: &'static str,
+    max: u32,
+) -> Target {
+    Target {
+        id,
+        source: Source::Crt,
+        name,
+        range,
+        find: Find::Export {
+            module,
+            name: export,
+        },
+        shape: Shape::Rand { max },
+    }
+}
+
+const MS_RAND: &str = "an int in [0, 32767]";
+const GLIBC_RAND: &str = "an int in [0, 2147483647]";
 
 /// Every target, in the order the UI lists them. IL2CPP compiles each method to a function
 /// whose arguments are the C# ones (after `this` for an instance method), then a
 /// `const MethodInfo*`, which the stubs ignore.
-pub const TARGETS: [Target; 5] = [
-    Target {
-        id: "UnityEngine.Random::Range(int,int)",
-        source: Source::Unity,
-        name: "Random.Range(int, int)",
-        range: "an int in [min, max)",
-        class: "UnityEngine.Random",
-        method: "Range",
-        params: &["int", "int"],
-        instance: false,
-        shape: Shape::IntRange,
-    },
+pub static TARGETS: &[Target] = &[
+    unity(
+        "UnityEngine.Random::Range(int,int)",
+        "Random.Range(int, int)",
+        "an int in [min, max)",
+        "UnityEngine.Random",
+        "Range",
+        &["int", "int"],
+        Shape::IntRange,
+    ),
     // `Range(int, int)` calls it, so it also covers callers that inlined `Range`.
-    Target {
-        id: "UnityEngine.Random::RandomRangeInt(int,int)",
-        source: Source::Unity,
-        name: "Random.RandomRangeInt(int, int)",
-        range: "an int in [min, max)",
-        class: "UnityEngine.Random",
-        method: "RandomRangeInt",
-        params: &["int", "int"],
-        instance: false,
-        shape: Shape::IntRange,
-    },
-    Target {
-        id: "UnityEngine.Random::Range(float,float)",
-        source: Source::Unity,
-        name: "Random.Range(float, float)",
-        range: "a float in [min, max]",
-        class: "UnityEngine.Random",
-        method: "Range",
-        params: &["float", "float"],
-        instance: false,
-        shape: Shape::FloatRange,
-    },
-    Target {
-        id: "UnityEngine.Random::get_value()",
-        source: Source::Unity,
-        name: "Random.value",
-        range: "a float in [0, 1]",
-        class: "UnityEngine.Random",
-        method: "get_value",
-        params: &[],
-        instance: false,
-        shape: Shape::Unit,
-    },
+    unity(
+        "UnityEngine.Random::RandomRangeInt(int,int)",
+        "Random.RandomRangeInt(int, int)",
+        "an int in [min, max)",
+        "UnityEngine.Random",
+        "RandomRangeInt",
+        &["int", "int"],
+        Shape::IntRange,
+    ),
+    unity(
+        "UnityEngine.Random::Range(float,float)",
+        "Random.Range(float, float)",
+        "a float in [min, max]",
+        "UnityEngine.Random",
+        "Range",
+        &["float", "float"],
+        Shape::FloatRange,
+    ),
+    unity(
+        "UnityEngine.Random::get_value()",
+        "Random.value",
+        "a float in [0, 1]",
+        "UnityEngine.Random",
+        "get_value",
+        &[],
+        Shape::Unit,
+    ),
     // `Next`, `NextDouble` and `NextBytes` draw from it (most through `Sample`).
     Target {
         id: "System.Random::InternalSample()",
         source: Source::Unity,
         name: "System.Random (InternalSample)",
         range: "an int in [0, int.MaxValue)",
-        class: "System.Random",
-        method: "InternalSample",
-        params: &[],
-        instance: true,
+        find: Find::Method {
+            class: "System.Random",
+            method: "InternalSample",
+            params: &[],
+            instance: true,
+        },
         shape: Shape::Sample,
     },
+    // Quantum swaps the ends when min > max.
+    quantum(
+        "Photon.Deterministic.RNGSession::Next(int,int)",
+        "RNGSession.Next(int, int)",
+        "an int in [min, max)",
+        "Next",
+        &["int", "int"],
+        Shape::IntSwapped { inclusive: false },
+    ),
+    quantum(
+        "Photon.Deterministic.RNGSession::NextInclusive(int,int)",
+        "RNGSession.NextInclusive(int, int)",
+        "an int in [min, max]",
+        "NextInclusive",
+        &["int", "int"],
+        Shape::IntSwapped { inclusive: true },
+    ),
+    quantum(
+        "Photon.Deterministic.RNGSession::Next(FP,FP)",
+        "RNGSession.Next(FP, FP)",
+        "an FP in [min, max)",
+        "Next",
+        &["FP", "FP"],
+        Shape::FpSwapped { inclusive: false },
+    ),
+    quantum(
+        "Photon.Deterministic.RNGSession::NextInclusive(FP,FP)",
+        "RNGSession.NextInclusive(FP, FP)",
+        "an FP in [min, max]",
+        "NextInclusive",
+        &["FP", "FP"],
+        Shape::FpSwapped { inclusive: true },
+    ),
+    quantum(
+        "Photon.Deterministic.RNGSession::Next()",
+        "RNGSession.Next()",
+        "an FP in [0, 1)",
+        "Next",
+        &[],
+        Shape::Fp01 { inclusive: false },
+    ),
+    // In some games the same function as `Next()`.
+    quantum(
+        "Photon.Deterministic.RNGSession::NextFP()",
+        "RNGSession.NextFP()",
+        "an FP in [0, 1)",
+        "NextFP",
+        &[],
+        Shape::Fp01 { inclusive: false },
+    ),
+    // Calls `NextUnbiased`.
+    quantum(
+        "Photon.Deterministic.RNGSession::NextInclusive()",
+        "RNGSession.NextInclusive()",
+        "an FP in [0, 1]",
+        "NextInclusive",
+        &[],
+        Shape::Fp01 { inclusive: true },
+    ),
+    // Several of the others call it: a hook here fixes them too.
+    quantum(
+        "Photon.Deterministic.RNGSession::NextUnbiased(uint)",
+        "RNGSession.NextUnbiased(uint)",
+        "a uint in [0, range)",
+        "NextUnbiased",
+        &["uint"],
+        Shape::UintBelow,
+    ),
+    quantum(
+        "Photon.Deterministic.RNGSession::NextUInt32()",
+        "RNGSession.NextUInt32()",
+        "any uint",
+        "NextUInt32",
+        &[],
+        Shape::Uint,
+    ),
+    // Wine's builtins under Proton; exports leading to the same code fold into one.
+    crt(
+        "ucrtbase.dll!rand",
+        "rand (ucrtbase.dll)",
+        MS_RAND,
+        "ucrtbase.dll",
+        "rand",
+        0x7fff,
+    ),
+    crt(
+        "api-ms-win-crt-utility-l1-1-0.dll!rand",
+        "rand (api-ms-win-crt-utility-l1-1-0.dll)",
+        MS_RAND,
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "rand",
+        0x7fff,
+    ),
+    crt(
+        "msvcrt.dll!rand",
+        "rand (msvcrt.dll)",
+        MS_RAND,
+        "msvcrt.dll",
+        "rand",
+        0x7fff,
+    ),
+    crt(
+        "msvcr120.dll!rand",
+        "rand (msvcr120.dll)",
+        MS_RAND,
+        "msvcr120.dll",
+        "rand",
+        0x7fff,
+    ),
+    crt(
+        "msvcr110.dll!rand",
+        "rand (msvcr110.dll)",
+        MS_RAND,
+        "msvcr110.dll",
+        "rand",
+        0x7fff,
+    ),
+    crt(
+        "msvcr100.dll!rand",
+        "rand (msvcr100.dll)",
+        MS_RAND,
+        "msvcr100.dll",
+        "rand",
+        0x7fff,
+    ),
+    crt(
+        "msvcr90.dll!rand",
+        "rand (msvcr90.dll)",
+        MS_RAND,
+        "msvcr90.dll",
+        "rand",
+        0x7fff,
+    ),
+    crt(
+        "msvcr80.dll!rand",
+        "rand (msvcr80.dll)",
+        MS_RAND,
+        "msvcr80.dll",
+        "rand",
+        0x7fff,
+    ),
+    // glibc's `rand` calls `random`, so `random` first: a `rand` that is only a jump to it
+    // folds into it.
+    crt(
+        "libc.so.6!random",
+        "random (libc.so.6)",
+        GLIBC_RAND,
+        "libc.so.6",
+        "random",
+        0x7fff_ffff,
+    ),
+    crt(
+        "libc.so.6!rand",
+        "rand (libc.so.6)",
+        GLIBC_RAND,
+        "libc.so.6",
+        "rand",
+        0x7fff_ffff,
+    ),
 ];
 
 pub fn target(id: &str) -> Option<&'static Target> {
@@ -168,7 +439,8 @@ impl Setting {
         Ok(())
     }
 
-    /// The fraction in Q0.32, at most 0xffff_ffff: 1 then gives max − 1 of an int range.
+    /// The fraction in Q0.32, at most 0xffff_ffff: 1 then gives the last value of a range
+    /// up to 2^32 wide.
     pub fn q(&self) -> u32 {
         (self.fraction * 4_294_967_296.0)
             .round()
@@ -188,17 +460,56 @@ impl Setting {
 /// Count up for a float result steps through this many evenly spaced positions.
 pub const FLOAT_STEPS: u32 = 16;
 
-/// An int range's result for call number `n` (counted from 0), as the stub computes it.
-pub fn int_value(min: i32, max: i32, s: &Setting, n: u64) -> i32 {
-    if max <= min {
-        return min;
-    }
-    let range = max.wrapping_sub(min) as u32 as u64;
-    let off = match s.mode {
-        Mode::Fraction => (s.q() as u64 * range) >> 32,
-        Mode::Count => n % range,
+/// The lower end and the width of a call's range (0: empty, the lower end is returned),
+/// from its first two arguments as the stub reads them (sign-extended for int shapes, all
+/// 64 bits for `FP`). None for the float shapes.
+pub fn bounds(shape: Shape, a: i64, b: i64) -> Option<(i64, u64)> {
+    let int = |v: i64| v as i32 as i64;
+    let swapped = |lo: i64, hi: i64, inclusive: bool| {
+        let (lo, hi) = if lo > hi { (hi, lo) } else { (lo, hi) };
+        let w = hi.wrapping_sub(lo) as u64;
+        // Only an FP range over every raw value does not fit: one short of its top.
+        (lo, if inclusive { w.saturating_add(1) } else { w })
     };
-    min.wrapping_add(off as i32)
+    Some(match shape {
+        Shape::IntRange => {
+            let (lo, hi) = (int(a), int(b));
+            (lo, if hi > lo { (hi - lo) as u64 } else { 0 })
+        }
+        Shape::Sample => (0, i32::MAX as u64),
+        Shape::Uint => (0, 1 << 32),
+        Shape::UintBelow => (0, a as u32 as u64),
+        Shape::Fp01 { inclusive } => (0, 0x10000 + u64::from(inclusive)),
+        Shape::IntSwapped { inclusive } => swapped(int(a), int(b), inclusive),
+        Shape::FpSwapped { inclusive } => swapped(a, b, inclusive),
+        Shape::Rand { max } => (0, max as u64 + 1),
+        Shape::FloatRange | Shape::Unit => return None,
+    })
+}
+
+/// The result in a range of `width` values from `lo`, for call number `n` (counted from 0
+/// over calls with a non-empty range), as the stub computes it: the low 32 bits are an int
+/// shape's result.
+pub fn int_result(lo: i64, width: u64, s: &Setting, n: u64) -> i64 {
+    if width == 0 {
+        return lo;
+    }
+    let off = match s.mode {
+        Mode::Fraction => ((s.q() as u128 * width as u128) >> 32) as u64,
+        Mode::Count => n % width,
+    };
+    lo.wrapping_add(off as i64)
+}
+
+/// `shape`'s result for arguments `a` and `b` (see `bounds`).
+pub fn value(shape: Shape, a: i64, b: i64, s: &Setting, n: u64) -> i64 {
+    let (lo, w) = bounds(shape, a, b).expect("an integer shape");
+    int_result(lo, w, s, n)
+}
+
+/// An int range's result for call number `n`, as Unity's `Random.Range(int, int)`.
+pub fn int_value(min: i32, max: i32, s: &Setting, n: u64) -> i32 {
+    value(Shape::IntRange, min as i64, max as i64, s, n) as i32
 }
 
 /// A float range's result for call number `n`, in the stub's float operations and order.
@@ -212,7 +523,7 @@ pub fn float_value(min: f32, max: f32, s: &Setting, n: u64) -> f32 {
 
 /// `Sample`'s result: an int range of [0, int.MaxValue).
 pub fn sample_value(s: &Setting, n: u64) -> i32 {
-    int_value(0, i32::MAX, s, n)
+    value(Shape::Sample, 0, 0, s, n) as i32
 }
 
 // The page: the setting, constants, the counters, then the stub.
@@ -256,8 +567,9 @@ fn labeled(mut i: Instruction, ip: u64) -> Instruction {
     i
 }
 
-/// The stub for `shape` under `conv`, to sit at `page + STUB`.
-pub fn stub(shape: Shape, conv: Conv, page: u64) -> Result<Vec<u8>, String> {
+/// The stub for `shape` under `conv`, to sit at `page + STUB`; `instance` when `this`
+/// comes before the arguments.
+pub fn stub(shape: Shape, conv: Conv, instance: bool, page: u64) -> Result<Vec<u8>, String> {
     use Code as C;
     use Register as R;
     let e = |e: iced_x86::IcedError| e.to_string();
@@ -270,89 +582,128 @@ pub fn stub(shape: Shape, conv: Conv, page: u64) -> Result<Vec<u8>, String> {
         list.push(xadd);
         Ok(())
     };
-    match shape {
-        Shape::IntRange | Shape::Sample => {
-            let (done, add, counting) = (label(page, 0), label(page, 1), label(page, 2));
-            // min in r10d, max in r11d: volatile in both conventions, and no argument.
-            match (shape, conv) {
-                (Shape::Sample, _) => {
-                    list.push(Instruction::with2(C::Xor_r32_rm32, R::R10D, R::R10D).map_err(e)?);
-                    list.push(
-                        Instruction::with2(C::Mov_r32_imm32, R::R11D, i32::MAX as u32)
-                            .map_err(e)?,
-                    );
-                }
-                (_, Conv::Win64) => {
-                    list.push(Instruction::with2(C::Mov_r32_rm32, R::R10D, R::ECX).map_err(e)?);
-                    list.push(Instruction::with2(C::Mov_r32_rm32, R::R11D, R::EDX).map_err(e)?);
-                }
-                (_, Conv::SysV) => {
-                    list.push(Instruction::with2(C::Mov_r32_rm32, R::R10D, R::EDI).map_err(e)?);
-                    list.push(Instruction::with2(C::Mov_r32_rm32, R::R11D, R::ESI).map_err(e)?);
-                }
-            }
-            list.extend([
-                Instruction::with2(C::Mov_r32_rm32, R::EAX, R::R10D).map_err(e)?,
-                Instruction::with2(C::Cmp_r32_rm32, R::R11D, R::R10D).map_err(e)?,
-                // Signed: max ≤ min gives min.
-                Instruction::with_branch(C::Jle_rel32_64, done).map_err(e)?,
-                // The range fits 32 bits unsigned, and writing r11d clears the top half.
-                Instruction::with2(C::Sub_r32_rm32, R::R11D, R::R10D).map_err(e)?,
-                Instruction::with2(C::Cmp_rm32_imm8, at(page, MODE), 0i32).map_err(e)?,
-                Instruction::with_branch(C::Jne_rel32_64, counting).map_err(e)?,
-                // floor(q × range / 2^32) < range.
-                Instruction::with2(C::Mov_r32_rm32, R::EAX, at(page, Q)).map_err(e)?,
-                Instruction::with1(C::Mul_rm64, R::R11).map_err(e)?,
-                Instruction::with2(C::Shr_rm64_imm8, R::RAX, 32u32).map_err(e)?,
-                Instruction::with_branch(C::Jmp_rel32_64, add).map_err(e)?,
-            ]);
-            let mut counted = Vec::new();
-            count(&mut counted)?;
-            counted[0] = labeled(counted[0], counting);
-            list.extend(counted);
-            list.extend([
-                // n mod range; rdx:rax / r11 never overflows with rdx = 0.
-                Instruction::with2(C::Xor_r32_rm32, R::EDX, R::EDX).map_err(e)?,
-                Instruction::with1(C::Div_rm64, R::R11).map_err(e)?,
-                Instruction::with2(C::Mov_r32_rm32, R::EAX, R::EDX).map_err(e)?,
-                labeled(
-                    Instruction::with2(C::Add_r32_rm32, R::EAX, R::R10D).map_err(e)?,
-                    add,
-                ),
-                labeled(Instruction::with(C::Retnq), done),
-            ]);
+    let args = &conv.ints()[usize::from(instance)..];
+    // The lower end in r10, the width in r11 (0: empty): volatile in both conventions, and
+    // never an argument read after they are written.
+    let constant = |list: &mut Vec<Instruction>, width: u64| -> Result<(), String> {
+        list.push(Instruction::with2(C::Xor_r32_rm32, R::R10D, R::R10D).map_err(e)?);
+        list.push(Instruction::with2(C::Mov_r64_imm64, R::R11, width).map_err(e)?);
+        Ok(())
+    };
+    // Smaller end in r10, larger in r11, then their difference (plus one, saturating, for
+    // an inclusive range); rax is free until the core.
+    let swapped = |list: &mut Vec<Instruction>, inclusive: bool| -> Result<(), String> {
+        list.extend([
+            Instruction::with2(C::Mov_r64_rm64, R::RAX, R::R10).map_err(e)?,
+            Instruction::with2(C::Cmp_r64_rm64, R::R10, R::R11).map_err(e)?,
+            Instruction::with2(C::Cmovg_r64_rm64, R::R10, R::R11).map_err(e)?,
+            Instruction::with2(C::Cmovg_r64_rm64, R::R11, R::RAX).map_err(e)?,
+            Instruction::with2(C::Sub_r64_rm64, R::R11, R::R10).map_err(e)?,
+        ]);
+        if inclusive {
+            list.push(Instruction::with2(C::Add_rm64_imm8, R::R11, 1i32).map_err(e)?);
+            list.push(Instruction::with2(C::Sbb_rm64_imm8, R::R11, 0i32).map_err(e)?);
         }
-        Shape::FloatRange | Shape::Unit => {
-            let fraction = label(page, 0);
-            // min in xmm0, max in xmm1 (both conventions number float arguments by
-            // position); xmm2 holds the fraction. All three are volatile.
-            if shape == Shape::Unit {
-                list.push(Instruction::with2(C::Xorps_xmm_xmmm128, R::XMM0, R::XMM0).map_err(e)?);
-                list.push(
-                    Instruction::with2(C::Movss_xmm_xmmm32, R::XMM1, at(page, ONE)).map_err(e)?,
-                );
-            }
+        Ok(())
+    };
+    let ints = |list: &mut Vec<Instruction>| -> Result<(), String> {
+        list.push(Instruction::with2(C::Movsxd_r64_rm32, R::R10, args[0].1).map_err(e)?);
+        list.push(Instruction::with2(C::Movsxd_r64_rm32, R::R11, args[1].1).map_err(e)?);
+        Ok(())
+    };
+    let core = match shape {
+        Shape::FloatRange | Shape::Unit => false,
+        Shape::IntRange => {
+            ints(&mut list)?;
+            // max ≤ min (signed) is empty: the width becomes 0.
             list.extend([
-                Instruction::with2(C::Movss_xmm_xmmm32, R::XMM2, at(page, FRACTION)).map_err(e)?,
-                Instruction::with2(C::Cmp_rm32_imm8, at(page, MODE), 0i32).map_err(e)?,
-                Instruction::with_branch(C::Je_rel32_64, fraction).map_err(e)?,
+                Instruction::with2(C::Xor_r32_rm32, R::EAX, R::EAX).map_err(e)?,
+                Instruction::with2(C::Sub_r64_rm64, R::R11, R::R10).map_err(e)?,
+                Instruction::with2(C::Cmovle_r64_rm64, R::R11, R::RAX).map_err(e)?,
             ]);
-            count(&mut list)?;
-            list.extend([
-                Instruction::with2(C::And_rm32_imm8, R::EAX, (FLOAT_STEPS - 1) as i32)
-                    .map_err(e)?,
-                Instruction::with2(C::Cvtsi2ss_xmm_rm32, R::XMM2, R::EAX).map_err(e)?,
-                Instruction::with2(C::Mulss_xmm_xmmm32, R::XMM2, at(page, STEP)).map_err(e)?,
-                // min + (max − min) × f
-                labeled(
-                    Instruction::with2(C::Subss_xmm_xmmm32, R::XMM1, R::XMM0).map_err(e)?,
-                    fraction,
-                ),
-                Instruction::with2(C::Mulss_xmm_xmmm32, R::XMM1, R::XMM2).map_err(e)?,
-                Instruction::with2(C::Addss_xmm_xmmm32, R::XMM0, R::XMM1).map_err(e)?,
-                Instruction::with(C::Retnq),
-            ]);
+            true
         }
+        Shape::IntSwapped { inclusive } => {
+            ints(&mut list)?;
+            swapped(&mut list, inclusive)?;
+            true
+        }
+        Shape::FpSwapped { inclusive } => {
+            list.push(Instruction::with2(C::Mov_r64_rm64, R::R10, args[0].0).map_err(e)?);
+            list.push(Instruction::with2(C::Mov_r64_rm64, R::R11, args[1].0).map_err(e)?);
+            swapped(&mut list, inclusive)?;
+            true
+        }
+        Shape::UintBelow => {
+            list.push(Instruction::with2(C::Xor_r32_rm32, R::R10D, R::R10D).map_err(e)?);
+            list.push(Instruction::with2(C::Mov_r32_rm32, R::R11D, args[0].1).map_err(e)?);
+            true
+        }
+        Shape::Sample | Shape::Uint | Shape::Fp01 { .. } | Shape::Rand { .. } => {
+            let (_, w) = bounds(shape, 0, 0).expect("an integer shape");
+            constant(&mut list, w)?;
+            true
+        }
+    };
+    if core {
+        let (done, add, counting) = (label(page, 0), label(page, 1), label(page, 2));
+        list.extend([
+            Instruction::with2(C::Mov_r64_rm64, R::RAX, R::R10).map_err(e)?,
+            Instruction::with2(C::Test_rm64_r64, R::R11, R::R11).map_err(e)?,
+            Instruction::with_branch(C::Je_rel32_64, done).map_err(e)?,
+            Instruction::with2(C::Cmp_rm32_imm8, at(page, MODE), 0i32).map_err(e)?,
+            Instruction::with_branch(C::Jne_rel32_64, counting).map_err(e)?,
+            // floor(q × width / 2^32) < width: rdx:rax holds up to 96 bits.
+            Instruction::with2(C::Mov_r32_rm32, R::EAX, at(page, Q)).map_err(e)?,
+            Instruction::with1(C::Mul_rm64, R::R11).map_err(e)?,
+            Instruction::with3(C::Shrd_rm64_r64_imm8, R::RAX, R::RDX, 32u32).map_err(e)?,
+            Instruction::with_branch(C::Jmp_rel32_64, add).map_err(e)?,
+        ]);
+        let mut counted = Vec::new();
+        count(&mut counted)?;
+        counted[0] = labeled(counted[0], counting);
+        list.extend(counted);
+        list.extend([
+            // n mod width; rdx:rax / r11 never overflows with rdx = 0.
+            Instruction::with2(C::Xor_r32_rm32, R::EDX, R::EDX).map_err(e)?,
+            Instruction::with1(C::Div_rm64, R::R11).map_err(e)?,
+            Instruction::with2(C::Mov_r64_rm64, R::RAX, R::RDX).map_err(e)?,
+            labeled(
+                Instruction::with2(C::Add_r64_rm64, R::RAX, R::R10).map_err(e)?,
+                add,
+            ),
+            labeled(Instruction::with(C::Retnq), done),
+        ]);
+    } else {
+        if instance {
+            return Err("float arguments after this are not supported".into());
+        }
+        let fraction = label(page, 0);
+        // min in xmm0, max in xmm1 (both conventions number float arguments by
+        // position); xmm2 holds the fraction. All three are volatile.
+        if shape == Shape::Unit {
+            list.push(Instruction::with2(C::Xorps_xmm_xmmm128, R::XMM0, R::XMM0).map_err(e)?);
+            list.push(Instruction::with2(C::Movss_xmm_xmmm32, R::XMM1, at(page, ONE)).map_err(e)?);
+        }
+        list.extend([
+            Instruction::with2(C::Movss_xmm_xmmm32, R::XMM2, at(page, FRACTION)).map_err(e)?,
+            Instruction::with2(C::Cmp_rm32_imm8, at(page, MODE), 0i32).map_err(e)?,
+            Instruction::with_branch(C::Je_rel32_64, fraction).map_err(e)?,
+        ]);
+        count(&mut list)?;
+        list.extend([
+            Instruction::with2(C::And_rm32_imm8, R::EAX, (FLOAT_STEPS - 1) as i32).map_err(e)?,
+            Instruction::with2(C::Cvtsi2ss_xmm_rm32, R::XMM2, R::EAX).map_err(e)?,
+            Instruction::with2(C::Mulss_xmm_xmmm32, R::XMM2, at(page, STEP)).map_err(e)?,
+            // min + (max − min) × f
+            labeled(
+                Instruction::with2(C::Subss_xmm_xmmm32, R::XMM1, R::XMM0).map_err(e)?,
+                fraction,
+            ),
+            Instruction::with2(C::Mulss_xmm_xmmm32, R::XMM1, R::XMM2).map_err(e)?,
+            Instruction::with2(C::Addss_xmm_xmmm32, R::XMM0, R::XMM1).map_err(e)?,
+            Instruction::with(C::Retnq),
+        ]);
     }
     let code = BlockEncoder::encode(
         64,
@@ -382,14 +733,14 @@ pub struct Hook {
 pub fn encode(
     stolen: &crate::inject::Stolen,
     page: u64,
-    shape: Shape,
+    target: &Target,
     conv: Conv,
 ) -> Result<Hook, String> {
     let at = stolen.instructions()[0].ip();
     Ok(Hook {
         stolen: stolen.bytes().to_vec(),
         patch: crate::inject::jump(at, stolen.bytes().len(), page + STUB)?,
-        stub: stub(shape, conv, page)?,
+        stub: stub(target.shape, conv, target.instance(), page)?,
     })
 }
 
@@ -415,6 +766,43 @@ mod tests {
 
     fn s(mode: Mode, fraction: f64) -> Setting {
         Setting { mode, fraction }
+    }
+
+    #[test]
+    fn quantum_and_crt_shapes() {
+        let lo = s(Mode::Fraction, 0.0);
+        let hi = s(Mode::Fraction, 1.0);
+        let c = s(Mode::Count, 0.0);
+        let sw = |inclusive| Shape::IntSwapped { inclusive };
+        assert_eq!(value(sw(false), 1, 7, &hi, 0), 6);
+        assert_eq!(value(sw(false), 7, 1, &hi, 0), 6, "ends swapped");
+        assert_eq!(value(sw(true), 7, 1, &hi, 0), 7, "the upper end included");
+        assert_eq!(value(sw(false), 4, 4, &hi, 0), 4, "empty: the lower end");
+        assert_eq!(value(sw(true), 4, 4, &hi, 0), 4);
+        assert_eq!(value(sw(true), -3, 3, &lo, 0), -3);
+        let seq: Vec<i64> = (0..4).map(|n| value(sw(true), 2, 0, &c, n)).collect();
+        assert_eq!(seq, [0, 1, 2, 0]);
+        let fp = |inclusive| Shape::FpSwapped { inclusive };
+        let one = 0x10000;
+        assert_eq!(value(fp(false), 5 * one, one, &lo, 0), one);
+        assert_eq!(value(fp(false), one, 5 * one, &hi, 0), 5 * one - 1);
+        assert_eq!(value(fp(true), one, 5 * one, &hi, 0), 5 * one);
+        // Every raw value: one short of the top, which does not fit 64 bits.
+        let (l, w) = bounds(fp(true), i64::MIN, i64::MAX).unwrap();
+        assert_eq!((l, w), (i64::MIN, u64::MAX));
+        assert_eq!(value(fp(true), i64::MAX, i64::MIN, &lo, 0), i64::MIN);
+        let f01 = |inclusive| Shape::Fp01 { inclusive };
+        assert_eq!(value(f01(false), 0, 0, &hi, 0), one - 1);
+        assert_eq!(value(f01(true), 0, 0, &hi, 0), one);
+        assert_eq!(value(Shape::UintBelow, 10, 0, &hi, 0), 9);
+        assert_eq!(value(Shape::UintBelow, 0, 0, &hi, 0), 0, "range 0 gives 0");
+        assert_eq!(value(Shape::UintBelow, 0, 0, &c, 5), 0);
+        assert_eq!(value(Shape::Uint, 0, 0, &hi, 0) as u32, u32::MAX);
+        assert_eq!(value(Shape::Uint, 0, 0, &c, (1 << 32) + 3), 3);
+        let rand = Shape::Rand { max: 0x7fff };
+        assert_eq!(value(rand, 0, 0, &hi, 0), 0x7fff);
+        assert_eq!(value(rand, 0, 0, &lo, 0), 0);
+        assert_eq!(value(rand, 0, 0, &c, 0x8001), 1);
     }
 
     #[test]
@@ -456,12 +844,17 @@ mod tests {
 
     #[test]
     fn stubs_per_shape_and_convention() {
-        let int = |conv| text(&stub(Shape::IntRange, conv, PAGE).unwrap(), PAGE + STUB);
+        let int = |conv| {
+            text(
+                &stub(Shape::IntRange, conv, false, PAGE).unwrap(),
+                PAGE + STUB,
+            )
+        };
         let win = int(Conv::Win64);
         assert_eq!(win[0], "inc qword ptr [7000_0020h]".replace('_', ""));
-        assert_eq!(&win[1..3], ["mov r10d,ecx", "mov r11d,edx"]);
+        assert_eq!(&win[1..3], ["movsxd r10,ecx", "movsxd r11,edx"]);
         let sysv = int(Conv::SysV);
-        assert_eq!(&sysv[1..3], ["mov r10d,edi", "mov r11d,esi"]);
+        assert_eq!(&sysv[1..3], ["movsxd r10,edi", "movsxd r11,esi"]);
         assert_eq!(sysv.last().unwrap(), "ret");
         assert!(win.iter().any(|l| l == "mul r11"));
         assert!(
@@ -471,10 +864,10 @@ mod tests {
         assert!(win.iter().any(|l| l == "div r11"));
 
         let sample = text(
-            &stub(Shape::Sample, Conv::Win64, PAGE).unwrap(),
+            &stub(Shape::Sample, Conv::Win64, true, PAGE).unwrap(),
             PAGE + STUB,
         );
-        assert_eq!(&sample[1..3], ["xor r10d,r10d", "mov r11d,7FFFFFFFh"]);
+        assert_eq!(&sample[1..3], ["xor r10d,r10d", "mov r11,7FFFFFFFh"]);
         // `this` (rcx or rdi) is never read.
         assert!(
             !sample
@@ -483,7 +876,10 @@ mod tests {
         );
 
         for conv in [Conv::Win64, Conv::SysV] {
-            let f = text(&stub(Shape::FloatRange, conv, PAGE).unwrap(), PAGE + STUB);
+            let f = text(
+                &stub(Shape::FloatRange, conv, false, PAGE).unwrap(),
+                PAGE + STUB,
+            );
             assert_eq!(f[1], "movss xmm2,[70000004h]");
             assert_eq!(
                 f[f.len() - 4..],
@@ -494,18 +890,13 @@ mod tests {
                     "ret"
                 ]
             );
-            let u = text(&stub(Shape::Unit, conv, PAGE).unwrap(), PAGE + STUB);
+            let u = text(&stub(Shape::Unit, conv, false, PAGE).unwrap(), PAGE + STUB);
             assert_eq!(&u[1..3], ["xorps xmm0,xmm0", "movss xmm1,[7000000Ch]"]);
         }
         // Only volatile registers of both conventions are written.
-        for shape in [
-            Shape::IntRange,
-            Shape::FloatRange,
-            Shape::Unit,
-            Shape::Sample,
-        ] {
+        for t in TARGETS {
             for conv in [Conv::Win64, Conv::SysV] {
-                let code = stub(shape, conv, PAGE).unwrap();
+                let (shape, code) = (t.shape, stub(t.shape, conv, t.instance(), PAGE).unwrap());
                 for i in Decoder::with_ip(64, &code, PAGE + STUB, DecoderOptions::NONE) {
                     let info = iced_x86::InstructionInfoFactory::new().info(&i).clone();
                     for r in info.used_registers() {
@@ -540,7 +931,13 @@ mod tests {
         let code = [0x48, 0x83, 0xec, 0x28, 0x90, 0xc3];
         let at = 0x7000_8000;
         let st = crate::inject::steal(&code, at).unwrap();
-        let h = encode(&st, PAGE, Shape::Unit, Conv::Win64).unwrap();
+        let h = encode(
+            &st,
+            PAGE,
+            target("UnityEngine.Random::get_value()").unwrap(),
+            Conv::Win64,
+        )
+        .unwrap();
         assert_eq!(h.stolen, code[..5]);
         assert_eq!(text(&h.patch, at), ["jmp 0000000070000040h"]);
     }
@@ -555,7 +952,7 @@ mod tests {
                 unsafe { libc::munmap(self.0.cast(), 4096) };
             }
         }
-        let map = |shape, conv, set: &Setting| {
+        let map = |shape, conv, instance, set: &Setting| {
             let p = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
@@ -570,7 +967,7 @@ mod tests {
             let p = p as *mut u8;
             let base = p as u64;
             let mut bytes = header(set);
-            bytes.extend(stub(shape, conv, base).unwrap());
+            bytes.extend(stub(shape, conv, instance, base).unwrap());
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()) };
             Page(p)
         };
@@ -593,10 +990,10 @@ mod tests {
         ];
         let floats = [(0.0f32, 1.0f32), (-2.5, 7.25), (5.0, 2.0), (1e6, 1e6 + 3.0)];
         for set in &settings {
-            let p = map(Shape::IntRange, Conv::SysV, set);
+            let p = map(Shape::IntRange, Conv::SysV, false, set);
             let f: extern "C" fn(i32, i32, u64) -> i32 =
                 unsafe { std::mem::transmute(p.0.add(STUB as usize)) };
-            let w = map(Shape::IntRange, Conv::Win64, set);
+            let w = map(Shape::IntRange, Conv::Win64, false, set);
             let g: extern "win64" fn(i32, i32, u64) -> i32 =
                 unsafe { std::mem::transmute(w.0.add(STUB as usize)) };
             let mut n = 0;
@@ -611,10 +1008,10 @@ mod tests {
                 }
             }
             assert_eq!(calls(&p), 18);
-            let p = map(Shape::FloatRange, Conv::SysV, set);
+            let p = map(Shape::FloatRange, Conv::SysV, false, set);
             let f: extern "C" fn(f32, f32, u64) -> f32 =
                 unsafe { std::mem::transmute(p.0.add(STUB as usize)) };
-            let w = map(Shape::FloatRange, Conv::Win64, set);
+            let w = map(Shape::FloatRange, Conv::Win64, false, set);
             let g: extern "win64" fn(f32, f32, u64) -> f32 =
                 unsafe { std::mem::transmute(w.0.add(STUB as usize)) };
             for n in 0..20u64 {
@@ -627,21 +1024,79 @@ mod tests {
                     "{set:?} win64 {a} {b}"
                 );
             }
-            let p = map(Shape::Unit, Conv::Win64, set);
+            let p = map(Shape::Unit, Conv::Win64, false, set);
             let f: extern "win64" fn(u64) -> f32 =
                 unsafe { std::mem::transmute(p.0.add(STUB as usize)) };
             for n in 0..20 {
                 assert_eq!(f(0).to_bits(), float_value(0.0, 1.0, set, n).to_bits());
             }
-            let p = map(Shape::Sample, Conv::SysV, set);
+            let p = map(Shape::Sample, Conv::SysV, true, set);
             let f: extern "C" fn(u64, u64) -> i32 =
                 unsafe { std::mem::transmute(p.0.add(STUB as usize)) };
             for n in 0..5 {
                 assert_eq!(f(0x1234, 0), sample_value(set, n));
             }
         }
+        // The shapes returning an integer, called as `fn(this, a, b, method)`; an int or
+        // uint result is the low 32 bits of rax.
+        let shapes: [(Shape, bool, u32); 10] = [
+            (Shape::IntSwapped { inclusive: false }, true, 32),
+            (Shape::IntSwapped { inclusive: true }, true, 32),
+            (Shape::FpSwapped { inclusive: false }, true, 64),
+            (Shape::FpSwapped { inclusive: true }, true, 64),
+            (Shape::Fp01 { inclusive: false }, true, 64),
+            (Shape::Fp01 { inclusive: true }, true, 64),
+            (Shape::UintBelow, true, 32),
+            (Shape::Uint, true, 32),
+            (Shape::Rand { max: 0x7fff }, false, 32),
+            (Shape::Rand { max: 0x7fff_ffff }, false, 32),
+        ];
+        let args: [(i64, i64); 7] = [
+            (1, 7),
+            (7, 1),
+            (3, 3),
+            (-5, 5),
+            (0, 0),
+            (i32::MIN as i64, i32::MAX as i64),
+            (i64::MIN, i64::MAX),
+        ];
+        for set in &settings {
+            for &(shape, instance, bits) in &shapes {
+                let p = map(shape, Conv::SysV, instance, set);
+                let f: extern "C" fn(u64, i64, i64, u64) -> i64 =
+                    unsafe { std::mem::transmute(p.0.add(STUB as usize)) };
+                let w = map(shape, Conv::Win64, instance, set);
+                let g: extern "win64" fn(u64, i64, i64, u64) -> i64 =
+                    unsafe { std::mem::transmute(w.0.add(STUB as usize)) };
+                let call = |h: &dyn Fn(u64, i64, i64, u64) -> i64, a, b| {
+                    let (this, a, b) = if instance {
+                        (0x1234, a, b)
+                    } else {
+                        (a as u64, 0, 0)
+                    };
+                    h(this, a, b, 0xdead)
+                };
+                let low = |v: i64| if bits == 32 { v as u32 as i64 } else { v };
+                let mut n = 0;
+                for _ in 0..2 {
+                    for &(a, b) in &args {
+                        let (a, b) = if instance { (a, b) } else { (0, 0) };
+                        let want = low(value(shape, a, b, set, n));
+                        let (sv, wv) = (
+                            low(call(&|t, x, y, m| f(t, x, y, m), a, b)),
+                            low(call(&|t, x, y, m| g(t, x, y, m), a, b)),
+                        );
+                        assert_eq!(sv, want, "{set:?} {shape:?} sysv {a} {b}");
+                        assert_eq!(wv, want, "{set:?} {shape:?} win64 {a} {b}");
+                        if bounds(shape, a, b).unwrap().1 != 0 {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+        }
         // A change is a write to the page, read by the next call.
-        let p = map(Shape::IntRange, Conv::SysV, &s(Mode::Fraction, 0.0));
+        let p = map(Shape::IntRange, Conv::SysV, false, &s(Mode::Fraction, 0.0));
         let f: extern "C" fn(i32, i32, u64) -> i32 =
             unsafe { std::mem::transmute(p.0.add(STUB as usize)) };
         assert_eq!(f(0, 100, 0), 0);

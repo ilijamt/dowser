@@ -1,12 +1,13 @@
-//! A game with Unity's `UnityEngine.Random` and .NET's `System.Random`, their methods'
-//! code in `GameAssembly`, for the unrandomizer's tests.
+//! A game with Unity's `UnityEngine.Random`, .NET's `System.Random` and optionally Photon
+//! Quantum's `RNGSession`, their methods' code in `GameAssembly`, for the unrandomizer's
+//! tests.
 
 use super::fake::*;
 use super::fake_loc::Heap;
 use super::*;
 use crate::memory::FakeMemory;
 
-pub const NAMES: [(&str, &str); 7] = [
+pub const NAMES: [(&str, &str); 9] = [
     ("UnityEngine", "Random"),
     ("System", "Random"),
     ("System", "Object"),
@@ -15,6 +16,8 @@ pub const NAMES: [(&str, &str); 7] = [
     ("System", "Int32"),
     ("System", "Single"),
     ("System", "Void"),
+    ("Photon.Deterministic", "RNGSession"),
+    ("Photon.Deterministic", "FP"),
 ];
 
 /// `byvalTypeIndex` of `UnityEngine.Random`, `System.Int32`, `System.Single` and
@@ -32,6 +35,11 @@ pub const VALUE: u64 = GA + 0x18c0;
 pub const INIT_STATE: u64 = GA + 0x18e0;
 pub const INTERNAL_SAMPLE: u64 = GA + 0x1900;
 pub const NEXT: u64 = GA + 0x1940;
+/// `RNGSession`'s methods (`Opts::quantum`); `NextFP` shares `Next()`'s code.
+pub const RNG_NEXT_INT: u64 = GA + 0x1980;
+pub const RNG_NEXT_FP: u64 = GA + 0x19c0;
+pub const RNG_NEXT: u64 = GA + 0x1a00;
+pub const RNG_UNBIASED: u64 = GA + 0x1a40;
 
 /// Each function's first bytes: `sub rsp,28h`, `nop`, `ret` (5 bytes before the `ret`).
 pub const CODE: [u8; 6] = [0x48, 0x83, 0xec, 0x28, 0x90, 0xc3];
@@ -49,10 +57,14 @@ pub struct Opts {
     /// it up only on reflection), so its methods come from the metadata's definitions and
     /// the code-gen module; and `RandomRangeInt` folded into `Range(int,int)`'s code.
     pub lazy: bool,
+    /// Photon Quantum's `Photon.Deterministic.RNGSession` loaded, with some of its methods.
+    pub quantum: bool,
 }
 
 /// The game, and `GameAssembly`.
 pub fn game(o: Opts) -> (FakeMemory, Module) {
+    // A game without Quantum has no such classes at all.
+    let names = &NAMES[..if o.quantum { NAMES.len() } else { 7 }];
     // (name, code, returns, parameters), all static.
     let mut lazy: Vec<(&str, u64, u32, &[u32])> = vec![
         ("Range", RANGE_FLOAT, T_FLOAT, &[T_FLOAT, T_FLOAT]),
@@ -74,9 +86,9 @@ pub fn game(o: Opts) -> (FakeMemory, Module) {
         })
         .collect();
     let meta = if o.lazy {
-        metadata_full(&NAMES, &[], &[], &BYVALS, &[(0, &defs)])
+        metadata_full(names, &[], &[], &BYVALS, &[(0, &defs)])
     } else {
-        metadata(&NAMES)
+        metadata(names)
     };
     let typedefs =
         META + u32::from_le_bytes(meta[8 + 12 * 19..8 + 12 * 19 + 4].try_into().unwrap()) as u64;
@@ -94,11 +106,11 @@ pub fn game(o: Opts) -> (FakeMemory, Module) {
         // Past the 64 entries probed at the class table.
         next: HEAP + 0x200,
     };
-    let ks: Vec<u64> = (0..NAMES.len())
+    let ks: Vec<u64> = (0..names.len())
         .map(|_| h.alloc(V39.class_len as u64))
         .collect();
     for (i, &k) in ks.iter().enumerate() {
-        let loaded = i < 3 && !(i == 1 && o.system_unloaded);
+        let loaded = (i < 3 && !(i == 1 && o.system_unloaded)) || (i == 7 && o.quantum);
         if loaded {
             h.put(HEAP + 8 * i as u64, k);
         }
@@ -137,6 +149,11 @@ pub fn game(o: Opts) -> (FakeMemory, Module) {
             h.h[(m + V39.m_argc - HEAP) as usize] = params.len() as u8;
         }
     };
+    // `FP`: a value type, its data the type definition.
+    let fp = h.alloc(16);
+    h.put(fp, typedefs + 8 * TYPEDEF_LEN);
+    h.put(fp + 8, (et::VALUETYPE as u64) << 16);
+    let uint = ty(&mut h, 0x09);
     let (two_ints, two_floats, one_int) = ([int, int], [float, float], [int]);
     let mut unity: Vec<M> = vec![
         ("Range", RANGE_FLOAT, true, float, &two_floats),
@@ -177,6 +194,23 @@ pub fn game(o: Opts) -> (FakeMemory, Module) {
         ],
     );
 
+    if o.quantum {
+        methods(
+            &mut h,
+            ks[7],
+            &[
+                (".ctor", 0, false, void, &[]),
+                ("Next", RNG_NEXT_INT, false, int, &[int, int]),
+                ("Next", RNG_NEXT_FP, false, fp, &[fp, fp]),
+                ("Next", RNG_NEXT, false, fp, &[]),
+                ("NextFP", RNG_NEXT, false, fp, &[]),
+                ("NextUnbiased", RNG_UNBIASED, false, uint, &[uint]),
+                // Seeding, never a target.
+                ("NextSplitMix64", RNG_UNBIASED + 0x20, true, uint, &[]),
+            ],
+        );
+    }
+
     let mut data = vec![0u8; 0x1000];
     data[0x18..0x20].copy_from_slice(&HEAP.to_le_bytes());
     for at in [
@@ -187,6 +221,10 @@ pub fn game(o: Opts) -> (FakeMemory, Module) {
         INIT_STATE,
         INTERNAL_SAMPLE,
         NEXT,
+        RNG_NEXT_INT,
+        RNG_NEXT_FP,
+        RNG_NEXT,
+        RNG_UNBIASED,
     ] {
         let i = (at - GA - 0x1000) as usize;
         data[i..i + CODE.len()].copy_from_slice(&CODE);

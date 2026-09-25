@@ -466,11 +466,79 @@ pub mod build {
         put32(&mut img, opt + 116, (strings - DIR) as u32);
         img
     }
+
+    /// An ELF64 shared library exporting `syms` (name, value) through
+    /// `DT_GNU_HASH` (or `DT_HASH`), with relative pointers in its dynamic section.
+    #[cfg(test)]
+    pub fn elf(syms: &[(&str, u64)], gnu: bool, relocated: Option<u64>) -> Vec<u8> {
+        let mut h = crate::modules::elf(&[(5, 0, 0x4000, 0x4000)]);
+        h.resize(0x4000, 0);
+        // PT_DYNAMIC as a second program header (the builder wrote one PT_LOAD).
+        let p = 0x40 + 56;
+        h[0x38..0x3a].copy_from_slice(&2u16.to_le_bytes());
+        h[p..p + 4].copy_from_slice(&super::PT_DYNAMIC.to_le_bytes());
+        h[p + 16..p + 24].copy_from_slice(&0x1000u64.to_le_bytes());
+        h[p + 40..p + 48].copy_from_slice(&0x100u64.to_le_bytes());
+        let (strtab, symtab, hash) = (0x1800u64, 0x2000u64, 0x3000u64);
+        let put = |h: &mut Vec<u8>, at: u64, b: &[u8]| {
+            h[at as usize..at as usize + b.len()].copy_from_slice(b)
+        };
+        // Symbol 0 is the null symbol.
+        let mut str_at = strtab + 1;
+        for (i, (name, value)) in syms.iter().enumerate() {
+            let s = symtab + super::SYM_SIZE * (i as u64 + 1);
+            put(&mut h, s, &((str_at - strtab) as u32).to_le_bytes());
+            h[s as usize + 4] = 0x12; // STB_GLOBAL, STT_FUNC
+            put(&mut h, s + 6, &1u16.to_le_bytes());
+            put(&mut h, s + 8, &value.to_le_bytes());
+            put(&mut h, str_at, name.as_bytes());
+            str_at += name.len() as u64 + 1;
+        }
+        let n = syms.len() as u32;
+        if gnu {
+            // One bucket, symbols from index 1, a bloom filter of one word.
+            put(&mut h, hash, &1u32.to_le_bytes());
+            put(&mut h, hash + 4, &1u32.to_le_bytes());
+            put(&mut h, hash + 8, &1u32.to_le_bytes());
+            put(&mut h, hash + 24, &1u32.to_le_bytes());
+            for (i, (name, _)) in syms.iter().enumerate() {
+                let last = if i as u32 + 1 == n { 1 } else { 0 };
+                let v = (super::gnu_hash(name) & !1) | last;
+                put(&mut h, hash + 28 + 4 * i as u64, &v.to_le_bytes());
+            }
+        } else {
+            // One bucket holding the last symbol, each chained to the one before.
+            put(&mut h, hash, &1u32.to_le_bytes());
+            put(&mut h, hash + 4, &(n + 1).to_le_bytes());
+            put(&mut h, hash + 8, &n.to_le_bytes());
+            for i in 1..=n {
+                put(&mut h, hash + 12 + 4 * i as u64, &(i - 1).to_le_bytes());
+            }
+        }
+        let base = relocated.unwrap_or(0);
+        let tag = if gnu {
+            super::DT_GNU_HASH
+        } else {
+            super::DT_HASH
+        };
+        for (i, (t, v)) in [
+            (super::DT_STRTAB, strtab),
+            (super::DT_SYMTAB, symtab),
+            (tag, hash),
+        ]
+        .iter()
+        .enumerate()
+        {
+            put(&mut h, 0x1000 + 16 * i as u64, &t.to_le_bytes());
+            put(&mut h, 0x1008 + 16 * i as u64, &(base + v).to_le_bytes());
+        }
+        h
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::build::{Def, pe};
+    use super::build::{Def, elf, pe};
     use super::*;
     use crate::memory::FakeMemory;
 
@@ -554,65 +622,6 @@ mod tests {
         );
     }
 
-    /// An ELF64 shared library at `start` exporting `syms` (name, value) through
-    /// `DT_GNU_HASH` (or `DT_HASH`), with relative pointers in its dynamic section.
-    fn elf_with(syms: &[(&str, u64)], gnu: bool, relocated: Option<u64>) -> Vec<u8> {
-        let mut h = crate::modules::elf(&[(5, 0, 0x4000, 0x4000)]);
-        h.resize(0x4000, 0);
-        // PT_DYNAMIC as a second program header (the builder wrote one PT_LOAD).
-        let p = 0x40 + 56;
-        h[0x38..0x3a].copy_from_slice(&2u16.to_le_bytes());
-        h[p..p + 4].copy_from_slice(&PT_DYNAMIC.to_le_bytes());
-        h[p + 16..p + 24].copy_from_slice(&0x1000u64.to_le_bytes());
-        h[p + 40..p + 48].copy_from_slice(&0x100u64.to_le_bytes());
-        let (strtab, symtab, hash) = (0x1800u64, 0x2000u64, 0x3000u64);
-        let put = |h: &mut Vec<u8>, at: u64, b: &[u8]| {
-            h[at as usize..at as usize + b.len()].copy_from_slice(b)
-        };
-        // Symbol 0 is the null symbol.
-        let mut str_at = strtab + 1;
-        for (i, (name, value)) in syms.iter().enumerate() {
-            let s = symtab + SYM_SIZE * (i as u64 + 1);
-            put(&mut h, s, &((str_at - strtab) as u32).to_le_bytes());
-            h[s as usize + 4] = 0x12; // STB_GLOBAL, STT_FUNC
-            put(&mut h, s + 6, &1u16.to_le_bytes());
-            put(&mut h, s + 8, &value.to_le_bytes());
-            put(&mut h, str_at, name.as_bytes());
-            str_at += name.len() as u64 + 1;
-        }
-        let n = syms.len() as u32;
-        if gnu {
-            // One bucket, symbols from index 1, a bloom filter of one word.
-            put(&mut h, hash, &1u32.to_le_bytes());
-            put(&mut h, hash + 4, &1u32.to_le_bytes());
-            put(&mut h, hash + 8, &1u32.to_le_bytes());
-            put(&mut h, hash + 24, &1u32.to_le_bytes());
-            for (i, (name, _)) in syms.iter().enumerate() {
-                let last = if i as u32 + 1 == n { 1 } else { 0 };
-                let v = (gnu_hash(name) & !1) | last;
-                put(&mut h, hash + 28 + 4 * i as u64, &v.to_le_bytes());
-            }
-        } else {
-            // One bucket holding the last symbol, each chained to the one before.
-            put(&mut h, hash, &1u32.to_le_bytes());
-            put(&mut h, hash + 4, &(n + 1).to_le_bytes());
-            put(&mut h, hash + 8, &n.to_le_bytes());
-            for i in 1..=n {
-                put(&mut h, hash + 12 + 4 * i as u64, &(i - 1).to_le_bytes());
-            }
-        }
-        let base = relocated.unwrap_or(0);
-        let tag = if gnu { DT_GNU_HASH } else { DT_HASH };
-        for (i, (t, v)) in [(DT_STRTAB, strtab), (DT_SYMTAB, symtab), (tag, hash)]
-            .iter()
-            .enumerate()
-        {
-            put(&mut h, 0x1000 + 16 * i as u64, &t.to_le_bytes());
-            put(&mut h, 0x1008 + 16 * i as u64, &(base + v).to_le_bytes());
-        }
-        h
-    }
-
     #[test]
     fn elf_symbols_by_gnu_and_sysv_hash() {
         const LIBC: u64 = 0x7f00_0000_0000;
@@ -622,11 +631,8 @@ mod tests {
             ("time", 0x3a00),
         ];
         for (gnu, relocated) in [(true, None), (true, Some(LIBC)), (false, None)] {
-            let mem = FakeMemory::new().with_file(
-                LIBC,
-                elf_with(&syms, gnu, relocated),
-                "/usr/lib/libc.so.6",
-            );
+            let mem =
+                FakeMemory::new().with_file(LIBC, elf(&syms, gnu, relocated), "/usr/lib/libc.so.6");
             let mods = Modules::load(&mem, "game").unwrap();
             for (name, v) in syms {
                 assert_eq!(

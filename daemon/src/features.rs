@@ -53,7 +53,7 @@ impl Feature {
     /// The features it cannot work without.
     fn requires(self) -> &'static [Feature] {
         match self {
-            Feature::Quantum | Feature::Unrandomizer => &[Feature::Unity],
+            Feature::Quantum => &[Feature::Unity],
             _ => &[],
         }
     }
@@ -150,10 +150,10 @@ mod tests {
     }
 
     #[test]
-    fn quantum_and_the_unrandomizer_need_unity() {
+    fn quantum_needs_unity_and_the_unrandomizer_does_not() {
         let f = Features::new(&[Feature::Unity], true);
         assert!(!f.has(Feature::Unity) && !f.has(Feature::Quantum));
-        assert!(!f.has(Feature::Unrandomizer));
+        assert_eq!(f.has(Feature::Unrandomizer), cfg!(feature = "debugger"));
         assert_eq!(
             Features::new(&[], true).has(Feature::Unrandomizer),
             cfg!(feature = "debugger")
