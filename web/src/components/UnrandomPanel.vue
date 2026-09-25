@@ -18,8 +18,8 @@ import HelpNote from './HelpNote.vue'
 
 // The unrandomizer: the game's random number functions, each switched on and off on its own,
 // returning one value (a position in each call's range) or counting up. The daemon finds them
-// by name (Unity IL2CPP methods) and counts their calls, so the card shows which ones the
-// game uses while it rolls.
+// by name (IL2CPP methods of Unity, .NET and Photon Quantum; the C runtime's exports) and
+// counts their calls, so the card shows which ones the game uses while it rolls.
 const daemon = useDaemonStore()
 const tools = useToolsStore()
 const { busy, run } = usePending()
@@ -39,6 +39,18 @@ let editing: ReturnType<typeof setTimeout> | undefined
 
 const blocked = computed(patchBlocked)
 const hooked = computed(() => targets.value.filter((t) => t.installed).length)
+
+const SOURCES: { kind: UnrandomTarget['kind']; title: string }[] = [
+  { kind: 'unity', title: 'Unity IL2CPP' },
+  { kind: 'quantum', title: 'Photon Quantum' },
+  { kind: 'crt', title: 'C runtime' },
+]
+const groups = computed(() =>
+  SOURCES.map((s) => ({ ...s, targets: targets.value.filter((t) => t.kind === s.kind) })).filter(
+    (g) => g.targets.length,
+  ),
+)
+const quantum = computed(() => targets.value.some((t) => t.kind === 'quantum'))
 
 async function load() {
   if (!daemon.proc) return
@@ -99,10 +111,12 @@ function toggle(t: UnrandomTarget, on: boolean) {
 
 // What Random.Range(1, 7) returns now, as the stub works it out: an example of the setting.
 const example = computed(() => {
-  if (counting.value) return 'Random.Range(1, 7) returns 1, 2, 3, 4, 5, 6, then 1 again'
+  const call = quantum.value ? 'RNGSession.Next(1, 7)' : 'Random.Range(1, 7)'
+  if (counting.value) return `${call} returns 1, 2, 3, 4, 5, 6, then 1 again`
   const q = Math.min(2 ** 32 - 1, Math.round((percent.value / 100) * 2 ** 32))
   const die = 1 + Math.floor((q * 6) / 2 ** 32)
-  return `Random.Range(1, 7) returns ${die}, Random.value ${(percent.value / 100).toFixed(2)}`
+  if (quantum.value) return `${call} returns ${die}`
+  return `${call} returns ${die}, Random.value ${(percent.value / 100).toFixed(2)}`
 })
 
 function rate(t: UnrandomTarget): string {
@@ -130,11 +144,13 @@ function rate(t: UnrandomTarget): string {
       that roll, or the game's code has the function built into its callers, which no hook reaches. A fixed value
       can hang a game that rerolls until it gets a different number; Count up avoids most of that, and switching
       the function off ends it at its next call. Levels or loot generated meanwhile may be broken and kept in a
-      save: back up your saves first. Online play and replays go out of step.
+      save: back up your saves first. Online play and replays go out of step; Photon Quantum's functions are for
+      offline play only, since every player of a session must draw the same numbers.
     </HelpNote>
     <Message v-if="loadError" severity="warn" :closable="false">{{ loadError }}</Message>
-    <Message v-else-if="unityError" severity="secondary" :closable="false">
-      No random number functions found: {{ unityError }}. The unrandomizer finds them by name in Unity IL2CPP games.
+    <Message v-else-if="unityError && !targets.length" severity="secondary" :closable="false">
+      No random number functions found: {{ unityError }}. The unrandomizer finds them by name in Unity IL2CPP
+      games, and the C runtime's rand where the game maps it.
     </Message>
     <ErrorNote at="unrandom" />
 
@@ -176,27 +192,29 @@ function rate(t: UnrandomTarget): string {
         <p class="muted small">{{ example }}. Changes apply from the next call.</p>
       </fieldset>
 
-      <h3 class="group">Unity IL2CPP</h3>
       <p v-if="blocked" id="ur-blocked" class="muted small">{{ blocked }}</p>
-      <ul class="list">
-        <li v-for="t in targets" :key="t.id">
-          <span class="switch" :title="blocked ?? t.error ?? undefined">
-            <ToggleSwitch
-              :model-value="t.installed"
-              :aria-label="`Unrandomize ${t.name}`"
-              :disabled="!!blocked || busy(t.id) || (!!t.error && !t.installed)"
-              :pt="{ input: { 'aria-describedby': blocked ? 'ur-blocked' : undefined } }"
-              @update:model-value="toggle(t, $event)"
-            />
-          </span>
-          <span class="what">
-            <span class="mono">{{ t.name }}</span>
-            <span class="muted small">{{ t.range }}<template v-if="t.static ?? t.address"> · <span class="mono">{{ t.static ?? t.address }}</span></template></span>
-            <span v-if="t.error" class="muted small">{{ t.error }}</span>
-          </span>
-          <span class="rate small" :class="{ muted: !rates[t.id] }">{{ rate(t) }}</span>
-        </li>
-      </ul>
+      <template v-for="g in groups" :key="g.kind">
+        <h3 class="group">{{ g.title }}</h3>
+        <ul class="list">
+          <li v-for="t in g.targets" :key="t.id">
+            <span class="switch" :title="blocked ?? t.error ?? undefined">
+              <ToggleSwitch
+                :model-value="t.installed"
+                :aria-label="`Unrandomize ${t.name}`"
+                :disabled="!!blocked || busy(t.id) || (!!t.error && !t.installed)"
+                :pt="{ input: { 'aria-describedby': blocked ? 'ur-blocked' : undefined } }"
+                @update:model-value="toggle(t, $event)"
+              />
+            </span>
+            <span class="what">
+              <span class="mono">{{ t.name }}</span>
+              <span class="muted small">{{ t.range }}<template v-if="t.static ?? t.address"> · <span class="mono">{{ t.static ?? t.address }}</span></template></span>
+              <span v-if="t.error" class="muted small">{{ t.error }}</span>
+            </span>
+            <span class="rate small" :class="{ muted: !rates[t.id] }">{{ rate(t) }}</span>
+          </li>
+        </ul>
+      </template>
     </template>
     <p v-else-if="loaded && !unityError" class="muted small">This game has none of the functions the unrandomizer knows.</p>
   </section>

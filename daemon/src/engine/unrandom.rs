@@ -7,9 +7,12 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use super::*;
+use crate::features::Feature;
 use crate::inject::{self, READ};
+use crate::modules::Modules;
+use crate::modules::exports::{self, through_thunks};
 use crate::trace::{Patch, tracee};
-use crate::unrandom::{self, CALLS, CONFIG, Conv, STUB, Setting, Source, TARGETS, Target};
+use crate::unrandom::{self, CALLS, CONFIG, Conv, Find, STUB, Setting, Source, TARGETS, Target};
 
 /// Most hooks installed at once.
 pub const MAX_HOOKS: usize = 16;
@@ -85,7 +88,8 @@ pub struct UnrandomView {
     pub mode: unrandom::Mode,
     pub fraction: f64,
     pub targets: Vec<TargetView>,
-    /// Why no Unity target is listed (not an IL2CPP game), else null.
+    /// Why no Unity or Quantum target is listed (not an IL2CPP game, `unity` off), else
+    /// null.
     pub unity_error: Option<String>,
 }
 
@@ -106,8 +110,9 @@ pub struct TargetView {
     pub error: Option<String>,
 }
 
-/// A target found in the game: its code, or why it cannot be hooked now.
-type Found = (&'static Target, std::result::Result<u64, String>);
+/// A target found in the game: its code, or why it cannot be hooked now, and the calling
+/// convention its module uses.
+type Found = (&'static Target, std::result::Result<u64, String>, Conv);
 
 impl State {
     /// Refuses where the game cannot be patched now: a job (find what writes holds
@@ -118,48 +123,96 @@ impl State {
     }
 }
 
+/// Whether the process runs Windows code (Proton): it maps PE images. Its `libc.so.6` is
+/// then Wine's and the Steam runtime's, never the game's.
+fn windows(mods: &Modules) -> bool {
+    mods.images().any(|m| {
+        let n = m.name.to_ascii_lowercase();
+        n.ends_with(".dll") || n.ends_with(".exe")
+    })
+}
+
 impl Engine {
-    /// The targets this game has, found by name (IL2CPP methods), with the calling
-    /// convention; the reason when the game is not an IL2CPP one.
-    fn unrandom_targets(&self) -> Result<(Vec<Found>, Conv, Option<String>)> {
-        let (mem, u, _) = match self.unity() {
-            Ok(f) => f,
-            Err(Error::BadRequest(e)) => return Ok((Vec::new(), Conv::Win64, Some(e))),
+    /// The targets this game has: IL2CPP methods found by name, and exports; the reason
+    /// when no IL2CPP target can be looked for (not an IL2CPP game, `unity` off).
+    fn unrandom_targets(&self) -> Result<(Vec<Found>, Option<String>)> {
+        let mut found: Vec<Found> = Vec::new();
+        let unity_error = match self.unity() {
+            Ok((mem, u, _)) => {
+                let conv = Conv::of(u.format());
+                let quantum = self.features.has(Feature::Quantum);
+                for t in TARGETS {
+                    let Find::Method {
+                        class,
+                        method,
+                        params,
+                        instance,
+                    } = t.find
+                    else {
+                        continue;
+                    };
+                    if t.source == Source::Quantum && !quantum {
+                        continue;
+                    }
+                    if let Some(code) = u.method_code(&*mem, class, method, params, instance) {
+                        found.push((t, code, conv));
+                    }
+                }
+                None
+            }
+            Err(Error::BadRequest(e)) => Some(e),
             Err(e) => return Err(e),
         };
-        let mut found: Vec<Found> = TARGETS
-            .iter()
-            .filter(|t| t.source == Source::Unity)
-            .filter_map(|t| {
-                let code = u.method_code(&*mem, t.class, t.method, t.params, t.instance)?;
-                Some((t, code))
-            })
-            .collect();
+        let (mem, mods) = {
+            let mut st = self.lock();
+            let t = st.target_mut()?;
+            (t.mem.clone(), t.modules(std::iter::empty()).clone())
+        };
+        let windows = windows(&mods);
+        // A thunk leads into another module's code; a hook's jump leads out of every
+        // module, and is not followed.
+        let in_module = |t: u64| mods.images().any(|m| (m.start..m.end).contains(&t));
+        for t in TARGETS {
+            let Find::Export { module, name } = t.find else {
+                continue;
+            };
+            let elf = module.contains(".so");
+            if elf == windows {
+                continue;
+            }
+            let Ok(addr) = exports::export(&*mem, &mods, module, name) else {
+                continue;
+            };
+            let at = through_thunks(&*mem, addr, &in_module);
+            let conv = if elf { Conv::SysV } else { Conv::Win64 };
+            found.push((t, Ok(at), conv));
+        }
         // The compiler folds identical methods into one function (in one game
-        // `Range(int,int)` and `RandomRangeInt`): one hook covers both.
+        // `Range(int,int)` and `RandomRangeInt`), and exports lead to the same code: one
+        // hook covers both.
         for i in 1..found.len() {
             let Ok(at) = found[i].1 else { continue };
-            if let Some((first, _)) = found[..i].iter().find(|(_, c)| *c == Ok(at)) {
+            if let Some((first, _, _)) = found[..i].iter().find(|(_, c, _)| *c == Ok(at)) {
                 found[i].1 = Err(format!(
                     "the same function as {}: its hook covers this one too",
                     first.name
                 ));
             }
         }
-        Ok((found, Conv::of(u.format()), None))
+        Ok((found, unity_error))
     }
 
     /// The value and every target of the attached game, with its hook's call count.
     pub fn unrandomizer(&self) -> Result<UnrandomView> {
         self.lock().target()?;
-        let (found, _, unity_error) = self.unrandom_targets()?;
+        let (found, unity_error) = self.unrandom_targets()?;
         let mut st = self.lock();
         let mods = st.target_mut()?.modules(std::iter::empty()).clone();
         let mem = st.target()?.mem.clone();
         let u = &st.unrandom;
         let mut targets: Vec<TargetView> = found
             .into_iter()
-            .map(|(t, code)| {
+            .map(|(t, code, _)| {
                 let h = u.hooks.get(t.id);
                 // An installed hook stays listed where it went in.
                 let at = h.map(|h| h.at).or(code.as_ref().ok().copied());
@@ -232,13 +285,15 @@ impl Engine {
             st.target()?.session
         };
         // Finding the methods may read megabytes the first time: without the lock.
-        let (found, conv, unity_error) = self.unrandom_targets()?;
-        let at = match found.into_iter().find(|(t, _)| t.id == target.id) {
-            Some((_, Ok(at))) => at,
-            Some((_, Err(e))) => return Err(Error::BadRequest(e)),
+        let (found, unity_error) = self.unrandom_targets()?;
+        let (at, conv) = match found.into_iter().find(|(t, _, _)| t.id == target.id) {
+            Some((_, Ok(at), conv)) => (at, conv),
+            Some((_, Err(e), _)) => return Err(Error::BadRequest(e)),
             None => {
                 return Err(Error::BadRequest(
-                    unity_error.unwrap_or_else(|| format!("this game has no {}", target.name)),
+                    unity_error
+                        .filter(|_| target.source != Source::Crt)
+                        .unwrap_or_else(|| format!("this game has no {}", target.name)),
                 ));
             }
         };
@@ -295,8 +350,7 @@ impl Engine {
         let page = tracee(&*mem)
             .and_then(|t| t.alloc_near(at, inject::PAGE))
             .map_err(|e| fail("allocating memory in the game", e))?;
-        let hook =
-            unrandom::encode(&stolen, page, target.shape, conv).map_err(Error::BadRequest)?;
+        let hook = unrandom::encode(&stolen, page, target, conv).map_err(Error::BadRequest)?;
         // The page is new, so no thread runs it yet: write it before the jump exists.
         mem.write_at(page, &unrandom::header(&st.unrandom.setting))
             .and_then(|()| mem.write_at(page + STUB, &hook.stub))

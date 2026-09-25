@@ -397,9 +397,10 @@ export type UnrandomMode = 'fraction' | 'count'
 
 /** A random number function the unrandomizer can hook (`unrandomizer` feature). */
 export interface UnrandomTarget {
-  /** Stable: `Class::method(parameter types)`. */
+  /** Stable: `Class::method(parameter types)`, or `module!export` for the C runtime. */
   id: string
-  kind: 'unity'
+  /** Where it comes from: Unity's and .NET's classes, Photon Quantum, the C runtime. */
+  kind: 'unity' | 'quantum' | 'crt'
   name: string
   /** What the function returns, as "an int in [min, max)". */
   range: string
@@ -417,7 +418,7 @@ export interface UnrandomView {
   /** 0 (lowest) to 1 (highest). */
   fraction: number
   targets: UnrandomTarget[]
-  /** Why no Unity target is listed (not an IL2CPP game). */
+  /** Why no Unity or Quantum target is listed (not an IL2CPP game, the unity feature off). */
   unityError: string | null
 }
 
