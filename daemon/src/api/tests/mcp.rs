@@ -1,0 +1,327 @@
+//! The MCP endpoint (`/mcp`), driven over HTTP as an agent's client would.
+
+use super::*;
+
+/// The fake game with `enabled` opt-in features (`--enable`) and every other feature on.
+fn setup_mcp(enabled: &[Feature], disabled: &[Feature]) -> T {
+    let mut bytes = vec![0u8; 1 << 16];
+    bytes[0x40..0x44].copy_from_slice(&123456i32.to_le_bytes());
+    let mem = Arc::new(FakeMemory::new().with_region(BASE, bytes));
+    let host = FakeHost {
+        procs: vec![(
+            ProcInfo {
+                pid: 42,
+                name: "Game.exe".into(),
+                cmdline: r"Z:\Game.exe".into(),
+            },
+            mem.clone() as Arc<dyn crate::memory::Memory>,
+        )],
+    };
+    let config = Config {
+        workers: 2,
+        reserve: 0,
+        features: Features::with(enabled, disabled, false),
+        data: None,
+    };
+    let engine = Engine::with_meminfo(Arc::new(host), config, || None);
+    T {
+        router: router(engine.clone(), Some(PASS), None),
+        mem,
+        engine,
+    }
+}
+
+impl T {
+    /// One JSON-RPC request to /mcp: the HTTP status and the JSON answer.
+    async fn rpc(&self, pass: Option<&str>, method: &str, params: Value) -> (StatusCode, Value) {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", "10.0.0.1:8787")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2025-06-18");
+        if let Some(p) = pass {
+            req = req.header("authorization", format!("Bearer {p}"));
+        }
+        let mut req = req.body(HttpBody::from(body.to_string())).unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([10, 0, 0, 2], 50000))));
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn tool_names(&self) -> Vec<String> {
+        let (s, v) = self.rpc(Some(PASS), "tools/list", json!({})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{v}"))
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Calls `tool`: whether it failed, and its text.
+    async fn tool(&self, tool: &str, args: Value) -> (bool, String) {
+        let (s, v) = self
+            .rpc(
+                Some(PASS),
+                "tools/call",
+                json!({"name": tool, "arguments": args}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let r = &v["result"];
+        let text = r["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{v}"));
+        (r["isError"] == true, text.to_string())
+    }
+
+    async fn ok(&self, tool: &str, args: Value) -> String {
+        let (err, text) = self.tool(tool, args).await;
+        assert!(!err, "{tool}: {text}");
+        text
+    }
+}
+
+#[tokio::test]
+async fn off_unless_enabled() {
+    let t = setup_mcp(&[], &[]);
+    let (s, _) = t.rpc(Some(PASS), "tools/list", json!({})).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, st) = t.call("GET", "/api/status", None).await;
+    assert!(
+        !st["features"].as_array().unwrap().contains(&json!("mcp")),
+        "{st}"
+    );
+}
+
+#[tokio::test]
+async fn needs_the_password() {
+    let t = setup_mcp(&[Feature::Mcp], &[]);
+    let (s, _) = t.rpc(None, "tools/list", json!({})).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = t.rpc(Some("wrong"), "tools/list", json!({})).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, v) = t
+        .rpc(
+            Some(PASS),
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1"}
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(
+        v["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Finding a value"),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn tools_follow_the_features() {
+    let t = setup_mcp(&[Feature::Mcp], &[]);
+    let names = t.tool_names().await;
+    for core in [
+        "status",
+        "attach",
+        "scan",
+        "results",
+        "write",
+        "address_list",
+        "job",
+    ] {
+        assert!(names.contains(&core.to_string()), "{names:?}");
+    }
+    assert!(names.contains(&"read".into()) && names.contains(&"pointers".into()));
+    // Saved lists need --data; code injection needs mcp-inject.
+    assert!(!names.contains(&"saved_lists".into()), "{names:?}");
+    assert!(!names.contains(&"catcher".into()), "{names:?}");
+
+    let t = setup_mcp(&[Feature::Mcp], &[Feature::Memory, Feature::Pointers]);
+    let names = t.tool_names().await;
+    assert!(!names.contains(&"read".into()) && !names.contains(&"pointers".into()));
+    let (s, v) = t
+        .rpc(
+            Some(PASS),
+            "tools/call",
+            json!({"name": "read", "arguments": {"address": "0x10000"}}),
+        )
+        .await;
+    assert!(s != StatusCode::OK || v["error"].is_object(), "{v}");
+
+    #[cfg(feature = "debugger")]
+    {
+        let t = setup_mcp(&[Feature::Mcp, Feature::McpInject], &[]);
+        let names = t.tool_names().await;
+        for inject in [
+            "catcher",
+            "script",
+            "speedhack",
+            "unrandomizer",
+            "find_writes",
+        ] {
+            assert!(names.contains(&inject.to_string()), "{names:?}");
+        }
+        let (_, v) = t.rpc(Some(PASS), "tools/list", json!({})).await;
+        let catcher = v["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "catcher")
+            .unwrap();
+        assert_eq!(catcher["annotations"]["destructiveHint"], true, "{catcher}");
+    }
+}
+
+#[tokio::test]
+async fn find_and_change_a_value() {
+    let t = setup_mcp(&[Feature::Mcp], &[]);
+    let (err, text) = t.tool("scan", json!({"op": "eq", "value": 123456})).await;
+    assert!(err && text.starts_with("not_attached:"), "{text}");
+
+    assert!(t.ok("processes", json!({})).await.contains("42 Game.exe"));
+    assert!(
+        t.ok("attach", json!({"name": "game"}))
+            .await
+            .contains("pid 42")
+    );
+
+    let text = t.ok("scan", json!({"op": "eq", "value": 123456})).await;
+    assert!(text.contains("1 result after 1 scan"), "{text}");
+    assert!(text.contains("0x10040 = 123456"), "{text}");
+
+    t.ok(
+        "write",
+        json!({"address": "0x10040", "type": "int32", "value": "123457"}),
+    )
+    .await;
+    assert_eq!(t.read_i32(BASE + 0x40), 123457);
+    let text = t.ok("scan", json!({"op": "increased"})).await;
+    assert!(text.contains("1 result after 2 scans"), "{text}");
+    assert!(text.contains("0x10040 = 123457"), "{text}");
+
+    let text = t
+        .ok(
+            "address_list",
+            json!({"ops": [
+                {"op": "add", "base": "0x10040", "type": "int32", "label": "HP"},
+                {"op": "set", "id": 1, "value": 99, "frozen": true}
+            ]}),
+        )
+        .await;
+    assert!(
+        text.contains("#1 HP: int32 = 99 frozen at 0x10040"),
+        "{text}"
+    );
+    assert_eq!(t.read_i32(BASE + 0x40), 99);
+
+    let text = t
+        .ok(
+            "read",
+            json!({"address": "0x10040", "as": "int32", "length": 8}),
+        )
+        .await;
+    assert!(text.starts_with("0x10040: 99 0"), "{text}");
+    let text = t
+        .ok("read", json!({"address": "0x10040", "length": 4}))
+        .await;
+    assert!(text.starts_with("0x10040: 63 00 00 00  c..."), "{text}");
+
+    let (err, text) = t
+        .tool("address_list", json!({"ops": [{"op": "remove", "id": 7}]}))
+        .await;
+    assert!(err && text.contains("op 1 (remove) failed"), "{text}");
+    let text = t.ok("status", json!({})).await;
+    assert!(text.contains("process: Game.exe (pid 42)"), "{text}");
+    assert!(
+        text.contains("tab 1: int32, 1 result after 2 scans"),
+        "{text}"
+    );
+}
+
+#[cfg(feature = "debugger")]
+#[tokio::test]
+async fn jobs_refuse_and_wait() {
+    let t = setup_mcp(&[Feature::Mcp], &[]);
+    t.attach().await;
+    let body = json!({"address": "0x10040", "kind": "write", "seconds": 1});
+    let (s, v) = t.call("POST", "/api/trace", Some(body)).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+
+    let (err, text) = t.tool("scan", json!({"op": "eq", "value": "1"})).await;
+    assert!(err && text.starts_with("busy:"), "{text}");
+    let text = t.ok("job", json!({"action": "wait", "timeout": 0})).await;
+    assert!(text.contains("still runs"), "{text}");
+    let text = t.ok("job", json!({"action": "wait", "timeout": 10})).await;
+    assert!(text.contains("ended"), "{text}");
+    let text = t.ok("find_writes", json!({})).await;
+    assert!(text.contains("hits on 0x10040"), "{text}");
+}
+
+#[tokio::test]
+async fn a_scan_still_running_answers_so() {
+    // 64 MB to scan for every value: long enough that a wait of 0 s returns first.
+    let mem = FakeMemory::new().with_region(BASE, vec![0u8; 64 << 20]);
+    let mut t = setup_mcp(&[Feature::Mcp], &[]);
+    let host = FakeHost {
+        procs: vec![(
+            ProcInfo {
+                pid: 42,
+                name: "Game.exe".into(),
+                cmdline: String::new(),
+            },
+            Arc::new(mem) as Arc<dyn crate::memory::Memory>,
+        )],
+    };
+    let config = Config {
+        workers: 1,
+        reserve: 0,
+        features: Features::with(&[Feature::Mcp], &[], false),
+        data: None,
+    };
+    t.engine = Engine::with_meminfo(Arc::new(host), config, || None);
+    t.router = router(t.engine.clone(), Some(PASS), None);
+    t.ok("attach", json!({"pid": 42})).await;
+    let text = t.ok("scan", json!({"op": "any", "wait": 0})).await;
+    if text.contains("still runs") {
+        let text = t.ok("job", json!({"action": "wait", "timeout": 60})).await;
+        assert!(text.contains("ended"), "{text}");
+    }
+    let text = t.ok("status", json!({})).await;
+    assert!(text.contains("after 1 scan"), "{text}");
+}
+
+#[test]
+fn compact_text() {
+    let v = json!({
+        "total": 2,
+        "empty": [],
+        "none": null,
+        "items": [
+            {"name": "a", "value": 1, "off": false},
+            {"name": "b", "value": 2, "tags": ["x", "y"]}
+        ],
+        "nested": {"k": "v"}
+    });
+    assert_eq!(
+        crate::mcp::text(&v),
+        "total: 2\nitems (2):\n  name | value | tags\n  a | 1 | \n  b | 2 | x, y\nnested:\n  k: v"
+    );
+}

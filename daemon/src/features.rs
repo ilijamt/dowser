@@ -25,10 +25,15 @@ pub enum Feature {
     Unity,
     /// Asset names of Photon Quantum games (`engines/quantum.rs`), in the Unity browser.
     Quantum,
+    /// The MCP endpoint (`/mcp`) for AI agents. Opt-in: on only with `--enable`.
+    Mcp,
+    /// MCP tools that change the game's code (catchers, scripts, speedhack,
+    /// unrandomizer). Opt-in like `mcp`.
+    McpInject,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 10] = [
+    pub const ALL: [Feature; 12] = [
         Feature::Memory,
         Feature::Pointers,
         Feature::Files,
@@ -39,6 +44,8 @@ impl Feature {
         Feature::Unrandomizer,
         Feature::Unity,
         Feature::Quantum,
+        Feature::Mcp,
+        Feature::McpInject,
     ];
 
     /// Its name in `--disable` and status `features`.
@@ -54,6 +61,7 @@ impl Feature {
     fn requires(self) -> &'static [Feature] {
         match self {
             Feature::Quantum => &[Feature::Unity],
+            Feature::McpInject => &[Feature::Mcp],
             _ => &[],
         }
     }
@@ -67,8 +75,18 @@ impl Feature {
         Feature::Unrandomizer,
     ];
 
+    /// Off unless asked for (`--enable`): letting an AI agent drive the game is a choice.
+    fn opt_in(self) -> bool {
+        matches!(self, Feature::Mcp | Feature::McpInject)
+    }
+
     /// Whether this build has it.
     fn built(self) -> bool {
+        match self {
+            Feature::Mcp => return cfg!(feature = "mcp"),
+            Feature::McpInject => return cfg!(all(feature = "mcp", feature = "debugger")),
+            _ => {}
+        }
         cfg!(feature = "debugger") || !Self::DEBUGGER.contains(&self)
     }
 
@@ -82,18 +100,27 @@ impl Feature {
 pub struct Features(u32);
 
 impl Features {
-    /// Every feature built in, except `disabled` and those whose requirements are off;
-    /// `files` only with a data folder.
+    /// Every feature built in, except `disabled`, opt-in ones and those whose
+    /// requirements are off; `files` only with a data folder.
     pub fn new(disabled: &[Feature], data: bool) -> Self {
-        fn wanted(f: Feature, disabled: &[Feature], data: bool) -> bool {
-            f.built()
-                && !disabled.contains(&f)
-                && (data || f != Feature::Files)
-                && f.requires().iter().all(|&r| wanted(r, disabled, data))
-        }
+        Self::with(&[], disabled, data)
+    }
+
+    /// As `new`, with the opt-in features in `enabled` (`--enable`) on as well.
+    pub fn with(enabled: &[Feature], disabled: &[Feature], data: bool) -> Self {
+        let wanted = |f: Feature| {
+            fn ok(f: Feature, enabled: &[Feature], disabled: &[Feature], data: bool) -> bool {
+                f.built()
+                    && !disabled.contains(&f)
+                    && (!f.opt_in() || enabled.contains(&f))
+                    && (data || f != Feature::Files)
+                    && f.requires().iter().all(|&r| ok(r, enabled, disabled, data))
+            }
+            ok(f, enabled, disabled, data)
+        };
         let mut on = Self(0);
         for f in Feature::ALL {
-            if wanted(f, disabled, data) {
+            if wanted(f) {
                 on.0 |= f.bit();
             }
         }
@@ -147,6 +174,21 @@ mod tests {
         let some = Features::new(&[Feature::Trace, Feature::Memory], true);
         assert!(!some.has(Feature::Trace) && !some.has(Feature::Memory));
         assert!(some.has_all(&[Feature::Files, Feature::Pointers]));
+    }
+
+    #[test]
+    fn mcp_is_opt_in() {
+        assert!(!Features::new(&[], true).has(Feature::Mcp));
+        let on = Features::with(&[Feature::Mcp, Feature::McpInject], &[], false);
+        assert_eq!(on.has(Feature::Mcp), cfg!(feature = "mcp"));
+        assert_eq!(
+            on.has(Feature::McpInject),
+            cfg!(all(feature = "mcp", feature = "debugger"))
+        );
+        // Injecting needs the endpoint itself.
+        assert!(!Features::with(&[Feature::McpInject], &[], false).has(Feature::McpInject));
+        let off = Features::with(&[Feature::Mcp], &[Feature::Mcp], false);
+        assert!(!off.has(Feature::Mcp));
     }
 
     #[test]

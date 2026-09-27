@@ -55,6 +55,11 @@ struct Args {
     /// left out.
     #[arg(long, value_enum, value_delimiter = ',')]
     disable: Vec<Feature>,
+
+    /// Opt-in features to switch on, comma-separated: `mcp` (the MCP endpoint for AI
+    /// agents at /mcp) and `mcp-inject` (its code injection tools).
+    #[arg(long, value_enum, value_delimiter = ',')]
+    enable: Vec<Feature>,
 }
 
 /// Matches the Decky plugin layout: bin/dowserd next to dist/web.
@@ -98,7 +103,7 @@ async fn main() -> ExitCode {
     if !platform::CAPS.debugger() {
         disabled.extend(Feature::DEBUGGER);
     }
-    let features = Features::new(&disabled, args.data.is_some());
+    let features = Features::with(&args.enable, &disabled, args.data.is_some());
     let hidden = match args.hide {
         Some(list) => list
             .iter()

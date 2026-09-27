@@ -22,6 +22,8 @@ interface Settings {
   all_users: boolean;
   workers: number | null;
   debugger: boolean;
+  mcp: boolean;
+  mcp_inject: boolean;
   hidden: string[];
   hidden_custom: boolean;
   running: boolean;
@@ -39,6 +41,8 @@ const setAllUsers = callable<[boolean], Settings>("set_all_users");
 const setRequirePassword = callable<[boolean], Settings>("set_require_password");
 const setWorkers = callable<[number | null], Settings>("set_workers");
 const setDebugger = callable<[boolean], Settings>("set_debugger");
+const setMcp = callable<[boolean], Settings>("set_mcp");
+const setMcpInject = callable<[boolean], Settings>("set_mcp_inject");
 const setHidden = callable<[string[] | null], Settings>("set_hidden");
 
 function errorText(e: unknown): string {
@@ -226,6 +230,28 @@ function Content() {
             onChange={(v) => apply(setDebugger(v))}
           />
         </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label="AI agent access (MCP)"
+            description={
+              s.mcp
+                ? `Agents connect to /mcp on the address below${s.require_password ? ", with the password as a Bearer token" : ""}; they can read and change game memory`
+                : "Off: no MCP endpoint"
+            }
+            checked={s.mcp}
+            onChange={(v) => apply(setMcp(v))}
+          />
+        </PanelSectionRow>
+        {s.mcp && s.debugger && (
+        <PanelSectionRow>
+          <ToggleField
+            label="Let agents inject code"
+            description="Catchers, scripts, speedhack and unrandomizer for agents; a wrong guess can crash the game"
+            checked={s.mcp_inject}
+            onChange={(v) => apply(setMcpInject(v))}
+          />
+        </PanelSectionRow>
+        )}
         <PanelSectionRow>
           <SliderField
             label="Scan threads"

@@ -153,6 +153,7 @@ impl<'a> JobGuard<'a> {
         self.done = true;
         let mut st = self.engine.lock();
         st.job = None;
+        self.engine.job_ended.notify_all();
         st
     }
 }
@@ -161,6 +162,7 @@ impl Drop for JobGuard<'_> {
     fn drop(&mut self) {
         if !self.done {
             self.engine.lock().job = None;
+            self.engine.job_ended.notify_all();
         }
     }
 }
@@ -191,6 +193,24 @@ impl Engine {
         if id.is_none_or(|id| st.job.is_some() && st.job_id == id) {
             self.progress.cancel();
         }
+    }
+
+    /// The running job's number (status `job.id`), if one runs.
+    pub fn running_job(&self) -> Option<u64> {
+        let st = self.lock();
+        st.job.map(|_| st.job_id)
+    }
+
+    /// Waits up to `timeout` for job `id` to end; whether it has. Another job started
+    /// since does not count as `id` still running.
+    pub fn wait_job(&self, id: u64, timeout: std::time::Duration) -> bool {
+        let runs = |st: &mut State| st.job.is_some() && st.job_id == id;
+        let st = self.lock();
+        let (mut st, _) = self
+            .job_ended
+            .wait_timeout_while(st, timeout, runs)
+            .unwrap_or_else(|e| e.into_inner());
+        !runs(&mut st)
     }
 
     /// What the scanner needs to run a job on `mem` within `budget` bytes.
@@ -237,6 +257,7 @@ impl Engine {
         if let Err(e) = spawned {
             let mut st = self.lock();
             st.job = None;
+            self.job_ended.notify_all();
             if let Some(data) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 restore(&mut st, data);
             }
@@ -267,6 +288,24 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("the job was never cleared");
+    }
+
+    #[test]
+    fn wait_job_returns_when_the_job_ends() {
+        let e = engine();
+        let st = e.lock();
+        e.spawn_job(
+            st,
+            Job::Scan { tab: 1, file: None },
+            (),
+            |_, (), _guard| std::thread::sleep(std::time::Duration::from_millis(50)),
+            |_, ()| {},
+        )
+        .unwrap();
+        let id = e.running_job().expect("the job runs");
+        assert!(!e.wait_job(id, std::time::Duration::from_millis(1)));
+        assert!(e.wait_job(id, std::time::Duration::from_secs(5)));
+        assert_eq!(e.running_job(), None);
     }
 
     #[test]
