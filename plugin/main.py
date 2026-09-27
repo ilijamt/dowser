@@ -18,6 +18,9 @@ DEFAULTS = {
     "all_users": False,
     "workers": None,
     "debugger": True,
+    # MCP for AI agents (`--enable mcp`), and its code injection tools (`mcp-inject`).
+    "mcp": False,
+    "mcp_inject": False,
     # None follows the default list shipped with the daemon (hidden.txt); a list replaces it.
     "hidden": None,
 }
@@ -155,6 +158,8 @@ VALIDATORS = {
     "all_users": _bool,
     "workers": _workers,
     "debugger": _bool,
+    "mcp": _bool,
+    "mcp_inject": _bool,
     "hidden": _hidden,
 }
 
@@ -222,6 +227,10 @@ class Plugin:
             argv += ["--disable", "trace,catchers,scripts,speedhack,unrandomizer"]
         if s["hidden"] is not None:
             argv += ["--hide", ",".join(s["hidden"])]
+        if s["mcp"]:
+            # Code injection for agents needs the ptrace features as well.
+            inject = s["mcp_inject"] and s["debugger"]
+            argv += ["--enable", "mcp,mcp-inject" if inject else "mcp"]
         return argv
 
     def _env(self) -> dict:
@@ -377,6 +386,12 @@ class Plugin:
 
     async def set_debugger(self, debugger: bool) -> dict:
         return await self._set("debugger", debugger)
+
+    async def set_mcp(self, mcp: bool) -> dict:
+        return await self._set("mcp", mcp)
+
+    async def set_mcp_inject(self, inject: bool) -> dict:
+        return await self._set("mcp_inject", inject)
 
     async def set_hidden(self, hidden) -> dict:
         """The whole list of hidden process patterns; None goes back to the default."""

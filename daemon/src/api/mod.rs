@@ -283,6 +283,8 @@ async fn cache_headers(req: Request, next: Next) -> Response {
 /// `password`: None serves the API without one (open mode).
 pub fn router(engine: Arc<Engine>, password: Option<&str>, web: Option<&Path>) -> Router {
     let features = engine.features();
+    #[cfg(feature = "mcp")]
+    let mcp_engine = engine.clone();
     let app = App {
         engine,
         password: password.map(Into::into),
@@ -325,9 +327,20 @@ pub fn router(engine: Arc<Engine>, password: Option<&str>, web: Option<&Path>) -
         api.route_layer(middleware::from_fn(same_site_only))
             .route("/auth", auth_info)
     }
-    .with_state(app);
+    .with_state(app.clone());
 
     let mut router = Router::new().nest("/api", api);
+    #[cfg(feature = "mcp")]
+    if features.has(Feature::Mcp) {
+        // Same checks as /api: the password (with lockout), or open mode's same-site rule.
+        let mcp = Router::new().route_service("/mcp", crate::mcp::service(mcp_engine));
+        let mcp = if app.password.is_some() {
+            mcp.route_layer(middleware::from_fn_with_state(app.clone(), auth))
+        } else {
+            mcp.route_layer(middleware::from_fn(same_site_only))
+        };
+        router = router.merge(mcp);
+    }
     if let Some(dir) = web {
         router = router.fallback_service(
             Router::new()

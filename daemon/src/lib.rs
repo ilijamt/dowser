@@ -17,6 +17,8 @@ pub mod il2cpp;
 pub mod inject;
 pub mod location;
 pub mod maps;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod memory;
 pub mod modules;
 pub mod platform;

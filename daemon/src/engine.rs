@@ -357,6 +357,8 @@ pub struct Engine {
     reserve: u64,
     mem_available: fn() -> Option<u64>,
     state: Mutex<State>,
+    /// Signalled with `state` whenever a job ends, for callers that wait for one.
+    job_ended: std::sync::Condvar,
     features: Features,
     /// `--data`: where saved lists go; None (or `files` off) refuses saving and loading.
     data: Option<PathBuf>,
@@ -693,6 +695,7 @@ impl Engine {
             reserve,
             mem_available,
             state: Mutex::default(),
+            job_ended: std::sync::Condvar::new(),
             features,
             data: data.filter(|_| features.has(Feature::Files)),
             asset_engines: Mutex::new(crate::engines::enabled(features)),

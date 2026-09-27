@@ -88,6 +88,8 @@ class PluginTest(unittest.TestCase):
             (self.p.set_require_password, 0),
             (self.p.set_all_users, "no"),
             (self.p.set_debugger, "false"),
+            (self.p.set_mcp, 1),
+            (self.p.set_mcp_inject, "yes"),
         ]
         for fn, arg in bad:
             with self.assertRaises(ValueError, msg=(fn.__name__, arg)):
@@ -127,6 +129,19 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--disable") + 1], "trace,catchers,scripts,speedhack,unrandomizer")
         run(self.p.set_debugger(True))
         self.assertNotIn("--disable", self.p._argv())
+
+    def test_mcp_flags(self):
+        self.assertNotIn("--enable", self.p._argv())
+        run(self.p.set_mcp_inject(True))
+        self.assertNotIn("--enable", self.p._argv(), "inject alone does nothing")
+        run(self.p.set_mcp(True))
+        argv = self.p._argv()
+        self.assertEqual(argv[argv.index("--enable") + 1], "mcp,mcp-inject")
+        run(self.p.set_debugger(False))
+        argv = self.p._argv()
+        self.assertEqual(argv[argv.index("--enable") + 1], "mcp")
+        run(self.p.set_mcp(False))
+        self.assertNotIn("--enable", self.p._argv())
 
     def test_hidden_processes(self):
         os.makedirs(self.mod.decky.DECKY_PLUGIN_DIR, exist_ok=True)

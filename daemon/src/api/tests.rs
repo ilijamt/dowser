@@ -205,6 +205,8 @@ mod catchers;
 mod ct;
 mod features;
 mod files;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod memory;
 mod pointers;
 mod presets;

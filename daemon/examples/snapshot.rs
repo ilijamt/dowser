@@ -8,7 +8,8 @@
 //! and code patches are plain writes. Find what writes is not.
 //!
 //! `cargo run --release --example snapshot -- <dir> [127.0.0.1:8790] [web dir]`; the
-//! environment may set `DOWSER_DISABLE` (features to switch off, as `--disable`) and
+//! environment may set `DOWSER_DISABLE` (features to switch off, as `--disable`),
+//! `DOWSER_ENABLE` (opt-in features, as `--enable`: `mcp`, `mcp-inject`) and
 //! `DOWSER_DATA` (a data folder, for saved lists).
 
 use std::collections::HashMap;
@@ -222,15 +223,20 @@ async fn main() -> io::Result<()> {
         .to_string();
     let mem = Arc::new(Snapshot::open(&dir)?);
     let n = mem.files.iter().filter(|f| f.is_some()).count();
-    let disabled: Vec<Feature> = std::env::var("DOWSER_DISABLE")
-        .unwrap_or_default()
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(|s| Feature::from_str(s, true).expect("an unknown feature in DOWSER_DISABLE"))
-        .collect();
+    let features = |var: &str| -> Vec<Feature> {
+        std::env::var(var)
+            .unwrap_or_default()
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                Feature::from_str(s, true).unwrap_or_else(|_| panic!("an unknown feature in {var}"))
+            })
+            .collect()
+    };
+    let (enabled, disabled) = (features("DOWSER_ENABLE"), features("DOWSER_DISABLE"));
     let data = std::env::var_os("DOWSER_DATA").map(PathBuf::from);
     let config = dowserd::engine::Config {
-        features: Features::new(&disabled, data.is_some()),
+        features: Features::with(&enabled, &disabled, data.is_some()),
         data,
         ..dowserd::engine::Config::with_workers(8)
     };

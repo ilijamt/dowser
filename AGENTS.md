@@ -2,8 +2,9 @@
 
 dowser is a memory scanner for the Steam Deck that aims at Cheat Engine parity. `dowserd` is a
 headless Rust daemon (`daemon/`). It runs on the Deck as root, scans the game's memory on every
-core, and serves a password-protected HTTP API and the web UI (`web/`: Vue 3, Pinia, OpenVue). A
-Decky plugin (`plugin/`) starts and stops it. Users drive it from a browser on another device.
+core, and serves a password-protected HTTP API, an MCP endpoint and the web UI (`web/`: Vue 3,
+Pinia, OpenVue). A Decky plugin (`plugin/`) starts and stops it. Users drive it from a browser
+on another device.
 
 ## Rules
 
@@ -118,6 +119,8 @@ change spans several.
   Deck. Say so instead of claiming they work.
 - Only one tracer can attach to a process. Detach the plugin's dowserd from the game before
   `make deck-dev`.
+- The MCP server instructions must stay under 2 KB. Claude Code keeps only the first 2 KB, and
+  a test checks the size.
 - pnpm enforces a minimum release age. Widen a version range instead of adding an exclusion.
 
 ## Docs
@@ -125,6 +128,7 @@ change spans several.
 | Task touches | Doc |
 | --- | --- |
 | building, trying it without a Deck, feature status | `README.md` |
+| MCP tools | `docs/mcp-tools.json` (generated) |
 | end-to-end tests and checks on the Deck | `e2e/README.md` |
 | scans, types, results, saved results files | `docs/dev/scanner.md` |
 | locations, pointer map and scan, variables, saved lists | `docs/dev/pointers.md` |

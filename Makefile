@@ -10,7 +10,7 @@ docker run --rm $(1) \
 		$(RUST_IMAGE) sh -c 'apk add --no-cache musl-dev >/dev/null && cargo $(3)'
 endef
 
-.PHONY: typecheck build daemon daemon-linux web plugin-ui plugin test test-linux e2e dev deck-dev deck-targets lint fmt clean
+.PHONY: typecheck build daemon daemon-linux web plugin-ui plugin test test-linux e2e dev deck-dev deck-targets lint fmt docs clean
 
 DECK ?= deck@steamdeck.local
 DECK_DEV_PORT ?= 8788
@@ -52,6 +52,11 @@ test: typecheck
 	cargo test
 	cargo test --no-default-features
 	cd plugin && python3 -m unittest discover -s tests
+
+# Rewrites the generated docs (docs/mcp-tools.json); `make test` fails while they are out
+# of date.
+docs:
+	DOWSER_BLESS=1 cargo test --lib mcp::doc
 
 # Rust tests on Linux (native architecture), for the /proc code paths.
 test-linux:

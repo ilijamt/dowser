@@ -1,0 +1,1220 @@
+{
+  "resultType": "complete",
+  "tools": [
+    {
+      "name": "status",
+      "description": "The attached process, the running job, every search tab and pointer tab.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": []
+      }
+    },
+    {
+      "name": "processes",
+      "description": "Processes that can be attached to, newest first.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "filter": {
+            "type": "string",
+            "description": "Part of the name, case ignored."
+          }
+        },
+        "required": []
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": []
+      }
+    },
+    {
+      "name": "attach",
+      "description": "Attaches to a process by pid or by (part of its) name. Drops the results and the address list of the process attached before.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "pid": {
+            "type": "integer",
+            "description": "The process id."
+          },
+          "name": {
+            "type": "string",
+            "description": "Part of the name; must match one process."
+          }
+        },
+        "required": []
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": []
+      }
+    },
+    {
+      "name": "detach",
+      "description": "Lets the process go: drops results and the address list, stops freezes, takes hooks out of its code.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": []
+      }
+    },
+    {
+      "name": "pause",
+      "description": "Stops (SIGSTOP) or resumes the game.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "paused": {
+            "type": "boolean",
+            "description": "true stops it, false resumes it."
+          }
+        },
+        "required": [
+          "paused"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": []
+      }
+    },
+    {
+      "name": "modules",
+      "description": "Modules (executables and libraries) the game maps, with their ranges.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "filter": {
+            "type": "string",
+            "description": "Part of the name, case ignored."
+          }
+        },
+        "required": []
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": []
+      }
+    },
+    {
+      "name": "scan",
+      "description": "Runs a first scan, or a next scan that narrows the tab's results, and waits for it. Answers the count and the first results. type and aligned are fixed after the first scan (scan_tab reset to change them).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tab": {
+            "type": "integer",
+            "description": "Search tab id; the first tab when left out."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "int8",
+              "uint8",
+              "int16",
+              "uint16",
+              "int32",
+              "uint32",
+              "int64",
+              "uint64",
+              "float32",
+              "float64",
+              "fixed",
+              "bytes",
+              "utf8",
+              "utf16",
+              "all"
+            ],
+            "description": "Value type (default int32). all: every numeric type."
+          },
+          "op": {
+            "type": "string",
+            "enum": [
+              "eq",
+              "ne",
+              "gt",
+              "lt",
+              "range",
+              "any",
+              "changed",
+              "unchanged",
+              "increased",
+              "decreased",
+              "increased_by",
+              "decreased_by"
+            ],
+            "description": "eq/ne/gt/lt/range compare with value; any (first scan only) snapshots an unknown value; the others compare with the previous scan."
+          },
+          "value": {
+            "type": "string",
+            "description": "The value; integers may be hex with 0x."
+          },
+          "value2": {
+            "type": "string",
+            "description": "range: the other end."
+          },
+          "not": {
+            "type": "boolean",
+            "description": "Inverts the search."
+          },
+          "aligned": {
+            "type": "boolean",
+            "description": "First scan: only aligned addresses (default true)."
+          },
+          "rounding": {
+            "type": "string",
+            "enum": [
+              "rounded",
+              "extreme",
+              "truncated"
+            ],
+            "description": "How a decimal matches floats."
+          },
+          "caseSensitive": {
+            "type": "boolean",
+            "description": "Strings (default true)."
+          },
+          "pause": {
+            "type": "boolean",
+            "description": "Stop the game while scanning."
+          },
+          "compareFirst": {
+            "type": "boolean",
+            "description": "Relative ops compare with the first scan."
+          },
+          "compareTo": {
+            "type": "string",
+            "description": "Relative ops compare with this saved scan."
+          },
+          "start": {
+            "type": "string",
+            "description": "First scan: from this address (hex)."
+          },
+          "end": {
+            "type": "string",
+            "description": "First scan: up to this address (hex)."
+          },
+          "wait": {
+            "type": "integer",
+            "description": "Seconds to wait for the job before answering (default 60)."
+          },
+          "preview": {
+            "type": "integer",
+            "description": "Results to show (default 10)."
+          }
+        },
+        "required": [
+          "op"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": []
+      }
+    },
+    {
+      "name": "results",
+      "description": "A page of a search tab's results, current values read now.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tab": {
+            "type": "integer",
+            "description": "Search tab id; the first tab when left out."
+          },
+          "offset": {
+            "type": "integer",
+            "description": "First result, 0-based."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Results to show (default 20, at most 1000)."
+          }
+        },
+        "required": []
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": []
+      }
+    },
+    {
+      "name": "scan_tab",
+      "description": "Search tab actions: undo (the last next scan), reset (drop results), new (another tab for a separate search), close, rename, save (keep a copy of the results by name, for compareTo), write_all (write value to every result, at most 10 000).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "undo",
+              "reset",
+              "new",
+              "close",
+              "rename",
+              "save",
+              "write_all"
+            ],
+            "description": ""
+          },
+          "tab": {
+            "type": "integer",
+            "description": "Search tab id; the first tab when left out."
+          },
+          "name": {
+            "type": "string",
+            "description": "rename and save: the name."
+          },
+          "value": {
+            "type": "string",
+            "description": "write_all: the value, as the results' type."
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": []
+      }
+    },
+    {
+      "name": "write",
+      "description": "Writes a value once. address: 0x..., Module+0x..., $var or a named path.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "Where to write."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "int8",
+              "uint8",
+              "int16",
+              "uint16",
+              "int32",
+              "uint32",
+              "int64",
+              "uint64",
+              "float32",
+              "float64",
+              "fixed",
+              "bytes",
+              "utf8",
+              "utf16",
+              "all"
+            ],
+            "description": "The value's type."
+          },
+          "value": {
+            "type": "string",
+            "description": "The value, as text (hex with 0x for integers)."
+          }
+        },
+        "required": [
+          "address",
+          "type",
+          "value"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": []
+      }
+    },
+    {
+      "name": "address_list",
+      "description": "The address list (Cheat Engine's cheat table) and its variables. Without ops, lists them. ops run in order: add {base, offsets?, type, label?, group?, length?}, set {id, value?, frozen?, label?, base?, offsets?, group?} (frozen without value freezes the current one), remove {id}, var {name, base, offsets?} (defines $name), unvar {name}.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ops": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "op": {
+                  "type": "string",
+                  "enum": [
+                    "add",
+                    "set",
+                    "remove",
+                    "var",
+                    "unvar"
+                  ]
+                },
+                "id": {
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "base": {
+                  "type": "string",
+                  "description": "0x..., Module+0x..., $var or a named path"
+                },
+                "offsets": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Pointer offsets, hex, applied in order"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "int8",
+                    "uint8",
+                    "int16",
+                    "uint16",
+                    "int32",
+                    "uint32",
+                    "int64",
+                    "uint64",
+                    "float32",
+                    "float64",
+                    "fixed",
+                    "bytes",
+                    "utf8",
+                    "utf16",
+                    "all"
+                  ]
+                },
+                "label": {
+                  "type": "string"
+                },
+                "group": {
+                  "type": "string"
+                },
+                "length": {
+                  "type": "integer",
+                  "description": "bytes / utf8 / utf16: bytes"
+                },
+                "value": {
+                  "type": "string"
+                },
+                "frozen": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "op"
+              ]
+            }
+          }
+        },
+        "required": []
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": []
+      }
+    },
+    {
+      "name": "job",
+      "description": "The running job (scan, pointer scan, find_writes, ...): wait for it (up to timeout seconds, default 30) or stop it. A stopped next scan has filtered only part of the results.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "wait",
+              "stop"
+            ],
+            "description": ""
+          },
+          "timeout": {
+            "type": "integer",
+            "description": "wait: seconds, at most 300."
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": []
+      }
+    },
+    {
+      "name": "read",
+      "description": "Reads memory at an address (0x..., Module+0x..., $var or a named path). as: hex (default; with ASCII), a numeric type (values in a row), disasm (instructions), struct (fields guessed: numbers, pointers with what they point at, text).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "Where to read."
+          },
+          "as": {
+            "type": "string",
+            "enum": [
+              "hex",
+              "disasm",
+              "struct",
+              "int8",
+              "uint8",
+              "int16",
+              "uint16",
+              "int32",
+              "uint32",
+              "int64",
+              "uint64",
+              "float32",
+              "float64",
+              "fixed"
+            ],
+            "description": "How to show it."
+          },
+          "length": {
+            "type": "integer",
+            "description": "Bytes (default 128; hex at most 4096, struct at most 4096). disasm: instructions (default 24, at most 256)."
+          },
+          "struct": {
+            "type": "string",
+            "description": "struct: a saved structure definition to use."
+          }
+        },
+        "required": [
+          "address"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": [
+          "memory"
+        ]
+      }
+    },
+    {
+      "name": "pointers",
+      "description": "Pointer paths from a static module address to a value, so it is found again after a restart. scan {address}: finds paths (waits). rescan {address} after the game restarted (attach first), or {type, value}: keeps the paths that still lead there; seconds keeps checking that long. paths: lists them, shortest first. targets: where the paths lead now. compare {name}: keeps paths also in a saved list. clear, new (another pointer tab).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "scan",
+              "rescan",
+              "paths",
+              "targets",
+              "compare",
+              "clear",
+              "new"
+            ],
+            "description": ""
+          },
+          "tab": {
+            "type": "integer",
+            "description": "Pointer tab id; the first when left out."
+          },
+          "address": {
+            "type": "string",
+            "description": "scan, rescan: the value's address now."
+          },
+          "maxDepth": {
+            "type": "integer",
+            "description": "scan: most offsets (default 5, at most 10)."
+          },
+          "maxOffset": {
+            "type": "integer",
+            "description": "scan: largest offset (default 4096)."
+          },
+          "maxResults": {
+            "type": "integer",
+            "description": "scan: stop after this many paths (default 100000)."
+          },
+          "module": {
+            "type": "string",
+            "description": "scan: only paths starting in this module."
+          },
+          "negative": {
+            "type": "boolean",
+            "description": "scan: allow negative offsets."
+          },
+          "seconds": {
+            "type": "integer",
+            "description": "rescan by address: keep checking this long (1-300)."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "int8",
+              "uint8",
+              "int16",
+              "uint16",
+              "int32",
+              "uint32",
+              "int64",
+              "uint64",
+              "float32",
+              "float64",
+              "fixed",
+              "bytes",
+              "utf8",
+              "utf16",
+              "all"
+            ],
+            "description": "rescan by value, paths: the value's type."
+          },
+          "value": {
+            "type": "string",
+            "description": "rescan by value: the value now."
+          },
+          "name": {
+            "type": "string",
+            "description": "compare: the saved pointer list."
+          },
+          "offset": {
+            "type": "integer",
+            "description": "paths, targets: first item."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "paths, targets: items to show (default 20)."
+          },
+          "wait": {
+            "type": "integer",
+            "description": "Seconds to wait for the job before answering (default 120)."
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": [
+          "pointers"
+        ]
+      }
+    },
+    {
+      "name": "unity_classes",
+      "description": "Finds classes of a Unity IL2CPP game by name (Namespace.Name). Also says whether the game is IL2CPP.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "q": {
+            "type": "string",
+            "description": "Part of the class name."
+          },
+          "all": {
+            "type": "boolean",
+            "description": "Also classes the game has not used yet."
+          },
+          "offset": {
+            "type": "integer",
+            "description": ""
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Default 30, at most 500."
+          }
+        },
+        "required": [
+          "q"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": [
+          "unity"
+        ]
+      }
+    },
+    {
+      "name": "unity_class",
+      "description": "A class: parent, static fields' address, fields with offsets and types; methods with their code address when methods is given.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "class": {
+            "type": "string",
+            "description": "Namespace.Name, or its index."
+          },
+          "methods": {
+            "type": "string",
+            "description": "List methods whose name contains this; * for all."
+          }
+        },
+        "required": [
+          "class"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": [
+          "unity"
+        ]
+      }
+    },
+    {
+      "name": "unity_browse",
+      "description": "What a named path leads to: a value, an object's fields with values, a collection's elements. Paths: Class::staticField, then .field and [index] (a dictionary by key), @asset or @0xobject to start at an object. owners: what points at the object (to find a path to it).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "The named path (or an object's address for owners)."
+          },
+          "owners": {
+            "type": "boolean",
+            "description": "List what points at it instead."
+          },
+          "offset": {
+            "type": "integer",
+            "description": "owners: first item."
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": [
+          "unity"
+        ]
+      }
+    },
+    {
+      "name": "unity_instances",
+      "description": "Objects of a class found in memory, with chosen fields as columns. Browse one with path @<address>.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "class": {
+            "type": "string",
+            "description": "Namespace.Name, or its index."
+          },
+          "fields": {
+            "type": "string",
+            "description": "Comma-separated field names; default: a name and an asset."
+          },
+          "sub": {
+            "type": "boolean",
+            "description": "Also classes deriving from it."
+          },
+          "offset": {
+            "type": "integer",
+            "description": ""
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Default 50."
+          }
+        },
+        "required": [
+          "class"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": [
+          "unity"
+        ]
+      }
+    },
+    {
+      "name": "unity_dict",
+      "description": "A .NET Dictionary by key: its entries (filtered by q) and the enum keys it lacks. Edit with unity_write dict.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "The field holding the dictionary, as a named path."
+          },
+          "q": {
+            "type": "string",
+            "description": "Keep entries whose key or value contains this."
+          },
+          "offset": {
+            "type": "integer",
+            "description": ""
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Default 50."
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": [
+          "unity"
+        ]
+      }
+    },
+    {
+      "name": "unity_write",
+      "description": "Writes through a named path. value: a number, enum name, bool or asset id at path. dict {action set|add|remove, key, value?}: a dictionary entry (key and value as lists of parts). list {action add|remove|move, index, to?}: add copies element index to the end. copies: also every copy of the object (Photon Quantum keeps one per frame; without it the game may overwrite the edit). Answers the previous value.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "The named path."
+          },
+          "value": {
+            "type": "string",
+            "description": "The value to write there."
+          },
+          "dict": {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "set",
+                  "add",
+                  "remove"
+                ]
+              },
+              "key": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "value": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "action",
+              "key"
+            ]
+          },
+          "list": {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "add",
+                  "remove",
+                  "move"
+                ]
+              },
+              "index": {
+                "type": "integer"
+              },
+              "to": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "action",
+              "index"
+            ]
+          },
+          "copies": {
+            "type": "boolean",
+            "description": "Also every copy (default true)."
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": [
+          "unity"
+        ]
+      }
+    },
+    {
+      "name": "saved_lists",
+      "description": "Lists saved on the Deck for this game. kind watch: the address list (with its variables and scripts); pointers: a pointer tab's paths; scans: a search tab's results. action list, save, load (replaces what is there; never freezes), delete.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "watch",
+              "pointers",
+              "scans"
+            ],
+            "description": ""
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "save",
+              "load",
+              "delete"
+            ],
+            "description": ""
+          },
+          "name": {
+            "type": "string",
+            "description": "The list's name (letters, digits, space, _ . -)."
+          },
+          "tab": {
+            "type": "integer",
+            "description": "Search tab id; the first tab when left out."
+          },
+          "wait": {
+            "type": "integer",
+            "description": "Seconds to wait for the job before answering (default 60)."
+          }
+        },
+        "required": [
+          "kind",
+          "action"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": [
+          "files"
+        ]
+      }
+    },
+    {
+      "name": "find_writes",
+      "description": "Watches an address with a hardware breakpoint for some seconds (the game must change the value meanwhile, so ask the user to) and answers the instructions that wrote (or accessed) it, with how often, the effective address and where it was called from. Without address, shows the last watch again.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "The value's address (0x..., Module+0x..., $var, a named path)."
+          },
+          "size": {
+            "type": "integer",
+            "description": "1, 2, 4 or 8 bytes (default 4); the address must be a multiple of it."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "write",
+              "access"
+            ],
+            "description": "access also catches reads (default write)."
+          },
+          "seconds": {
+            "type": "integer",
+            "description": "How long to watch, 1-60 (default 10)."
+          },
+          "details": {
+            "type": "boolean",
+            "description": "Also each instruction's registers and call stacks."
+          }
+        },
+        "required": []
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": [
+          "trace"
+        ]
+      }
+    },
+    {
+      "name": "catcher",
+      "description": "A pointer catcher: hooks the instruction at code (from find_writes) and keeps register's value in $name, so $name+0x.. finds the object every session. define {code, register, when?}, install, uninstall, show (the hook's code).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "define",
+              "install",
+              "uninstall",
+              "show"
+            ],
+            "description": ""
+          },
+          "name": {
+            "type": "string",
+            "description": "The variable's name, without $."
+          },
+          "code": {
+            "type": "string",
+            "description": "define: the instruction's address, Module+0x... preferred."
+          },
+          "register": {
+            "type": "string",
+            "description": "define: the register to keep (rsi, rax, ...)."
+          },
+          "when": {
+            "type": "object",
+            "description": "define: keep it only when what (a register or [rsp+0x..]) holds value (a number or Module+0x.. return address).",
+            "properties": {
+              "what": {
+                "type": "string"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "what",
+              "value"
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "name"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": [
+          "mcp-inject",
+          "catchers"
+        ]
+      }
+    },
+    {
+      "name": "script",
+      "description": "Cheat Engine Auto Assembler scripts ([ENABLE] / [DISABLE]). list, get, put {text} (stores it), template {address} (a code-cave script at an instruction, not stored), check (what enable would write; writes nothing), enable (checks, then writes into the game), disable, delete.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "get",
+              "put",
+              "template",
+              "check",
+              "enable",
+              "disable",
+              "delete"
+            ],
+            "description": ""
+          },
+          "name": {
+            "type": "string",
+            "description": "The script's name."
+          },
+          "text": {
+            "type": "string",
+            "description": "put: the script."
+          },
+          "address": {
+            "type": "string",
+            "description": "template: the instruction's address."
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": [
+          "mcp-inject",
+          "scripts"
+        ]
+      }
+    },
+    {
+      "name": "speedhack",
+      "description": "Runs the game's clocks faster or slower (Proton games). Without arguments shows the hooks. speed 0.1-10 hooks the time functions on first use; remove takes them out (refused while a clock is ahead of real time: set 1 then).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "speed": {
+            "type": "number",
+            "description": "0.1 to 10; 1 is normal."
+          },
+          "remove": {
+            "type": "boolean",
+            "description": "Take the hooks out."
+          }
+        },
+        "required": []
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": [
+          "mcp-inject",
+          "speedhack"
+        ]
+      }
+    },
+    {
+      "name": "unrandomizer",
+      "description": "Makes a game's random number functions (Unity's Random, .NET's System.Random, Photon Quantum's RNGSession, the C runtime's rand) return a chosen position in their range. Offline only for Quantum. list (targets and calls), set {mode fraction|count, fraction 0-1}, install {id}, uninstall {id}. Switch one target on at a time and watch its calls.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "set",
+              "install",
+              "uninstall"
+            ],
+            "description": ""
+          },
+          "id": {
+            "type": "string",
+            "description": "install, uninstall: the target's id from list."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "fraction",
+              "count"
+            ],
+            "description": "set: count steps through the range."
+          },
+          "fraction": {
+            "type": "number",
+            "description": "set: 0 lowest to 1 highest."
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": [
+          "mcp-inject",
+          "unrandomizer"
+        ]
+      }
+    }
+  ]
+}
