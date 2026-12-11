@@ -109,6 +109,8 @@ pub(super) struct AddressList {
     pub(super) script_errors: std::collections::BTreeMap<String, (String, String)>,
     /// Structure dissector definitions.
     pub(super) structs: NamedList<StructDef>,
+    /// The saved list this one was last loaded from or saved as.
+    pub(super) source: Option<String>,
 }
 
 impl AddressList {

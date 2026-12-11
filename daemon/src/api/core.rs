@@ -40,6 +40,7 @@ pub fn routes() -> OpenApiRouter<App> {
         .routes(routes!(watch_patch, watch_delete))
         .routes(routes!(vars_list))
         .routes(routes!(var_set, var_delete))
+        .merge(super::settings::routes())
 }
 
 /// The attached process, the running job, every search tab and pointer tab, and the enabled features.

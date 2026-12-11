@@ -714,4 +714,84 @@ async fn unity_engine_booleans() {
         .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(pos().await["value"], "false");
+    // The struct itself takes false or true, as the browser shows it.
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/unity/browse",
+            Some(json!({"path": "@0x801900.Pos", "value": "true"})),
+        )
+        .await;
+    assert_eq!(
+        (s, &v["previous"]),
+        (StatusCode::OK, &json!("false")),
+        "{v}"
+    );
+    assert_eq!(pos().await["value"], "true");
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/unity/browse",
+            Some(json!({"path": "@0x801900.Pos", "value": "maybe"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+}
+
+/// The fake game's `Vec` taken for an engine fixed-point number with 4 fraction bits in `x`.
+struct Fixeds;
+
+impl crate::engines::Hints for Fixeds {
+    fn engine(&self) -> &'static str {
+        "Photon Quantum"
+    }
+    fn reference(&self, t: &str) -> Option<crate::engines::Reference> {
+        crate::engines::Hints::reference(&crate::engines::quantum::Quantum, t)
+    }
+    fn fixed(&self, t: &str) -> Option<crate::engines::Fixed> {
+        (t == "Vec").then_some(crate::engines::Fixed {
+            steps: ".x",
+            bits: 4,
+        })
+    }
+}
+
+static FIXED_ASSETS: crate::engines::AssetEngine = crate::engines::AssetEngine {
+    feature: Feature::Quantum,
+    classes: &[],
+    detect: |g| {
+        let mut a = fake_assets(g)?;
+        a.hints = Arc::new(Fixeds);
+        Ok(a)
+    },
+};
+
+#[tokio::test]
+async fn unity_engine_fixed_written_as_shown() {
+    use crate::il2cpp::fake_dict::game;
+    let (mem, _) = game();
+    let t = setup_with(mem);
+    t.engine.set_asset_engines(vec![&FIXED_ASSETS]);
+    t.attach().await;
+    let write = async |value: &str| {
+        t.call(
+            "POST",
+            "/api/unity/browse",
+            Some(json!({"path": "@0x801900.Pos", "value": value})),
+        )
+        .await
+    };
+    // x is 3 (raw): 0.1875, shown at the precision of 4 fraction bits.
+    let (s, v) = write("2.5").await;
+    assert_eq!((s, &v["previous"]), (StatusCode::OK, &json!("0.19")), "{v}");
+    let (_, v) = t
+        .call(
+            "GET",
+            &format!("/api/unity/browse?path={}", urlencode("@0x801900.Pos.x")),
+            None,
+        )
+        .await;
+    assert_eq!(v["value"], "40", "2.5 × 16: {v}");
+    let (s, v) = write("ten").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
 }

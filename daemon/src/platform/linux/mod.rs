@@ -29,3 +29,9 @@ pub fn host(opts: HostOptions) -> Arc<dyn Host> {
         hidden: opts.hidden,
     })
 }
+
+/// The running executable, for restarting it: still the same file after a reinstall
+/// replaced the one on disk.
+pub fn self_exe() -> std::path::PathBuf {
+    "/proc/self/exe".into()
+}

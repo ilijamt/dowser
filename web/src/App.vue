@@ -20,6 +20,7 @@ import KnowledgePanel from './components/KnowledgePanel.vue'
 import UnrandomPanel from './components/UnrandomPanel.vue'
 import WatchList from './components/WatchList.vue'
 import NameDialog from './components/NameDialog.vue'
+import SettingsPanel from './components/SettingsPanel.vue'
 import { api, type TabInfo } from './api'
 import { TYPE_LABELS, count } from './format'
 import { useDaemonStore } from './stores/daemon'
@@ -29,6 +30,7 @@ import { useToolsStore, type Tool } from './stores/tools'
 import { useWatchStore } from './stores/watch'
 import { useTraceStore } from './stores/trace'
 import { useModulesStore } from './stores/modules'
+import { useSettingsStore } from './stores/settings'
 import { SECTIONS, can, closeTool, reveal } from './actions'
 import { UNDO_GROUP, forgetUndo, takeUndo, useGuard, type UndoDetail } from './composables/guard'
 import { hints } from './composables/hints'
@@ -40,6 +42,7 @@ const daemon = useDaemonStore()
 const watchStore = useWatchStore()
 const tools = useToolsStore()
 const trace = useTraceStore()
+const settings = useSettingsStore()
 
 // `offered`: whether the daemon (and the game's engine) offers the tool. `unity`: shown in the
 // Unity group, which says where they come from.
@@ -226,6 +229,16 @@ watch(
           title="End the game process at once (SIGKILL)"
           @click="kill"
         />
+        <Button
+          v-if="settings.available"
+          label="Settings"
+          size="small"
+          severity="secondary"
+          text
+          :aria-pressed="settings.open"
+          title="dowser's settings on the Deck: port, password, features"
+          @click="settings.open = !settings.open"
+        />
         <Button label="Disconnect" size="small" severity="secondary" text @click="s.disconnect()" />
       </div>
     </template>
@@ -242,7 +255,10 @@ watch(
 
   <Message v-if="s.error && !s.errorAt" severity="error" class="banner" closable @close="s.error = ''">{{ s.error }}</Message>
 
-  <main v-if="s.connected && picker" class="picker">
+  <main v-if="settings.restarting || (s.connected && settings.open)" class="picker">
+    <SettingsPanel />
+  </main>
+  <main v-else-if="s.connected && picker" class="picker">
     <ProcessList />
   </main>
   <main v-else-if="s.connected" class="layout" :class="{ 'under-strip': paused }">

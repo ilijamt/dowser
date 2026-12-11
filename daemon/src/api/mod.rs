@@ -32,6 +32,7 @@ mod openapi;
 mod pointers;
 #[cfg(feature = "debugger")]
 mod scripts;
+mod settings;
 #[cfg(feature = "debugger")]
 mod speedhack;
 #[cfg(feature = "debugger")]
@@ -107,6 +108,10 @@ struct App {
     password: Option<Arc<str>>,
     /// Wrong-password count per client; an entry expires 5 minutes after the last failure.
     failures: moka::sync::Cache<IpAddr, u32>,
+    /// The settings file, with `--settings`.
+    settings: Option<Arc<crate::settings::Store>>,
+    /// When this process started (ms since 1970), so a client sees a restart.
+    started: u64,
 }
 
 impl App {
@@ -240,6 +245,7 @@ const FEATURE_ROUTES: &[(&[Feature], Routes)] = &[
 async fn auth_info(State(app): State<App>) -> Json<AuthInfo> {
     Json(AuthInfo {
         password: app.password.is_some(),
+        started: app.started,
     })
 }
 
@@ -247,6 +253,9 @@ async fn auth_info(State(app): State<App>) -> Json<AuthInfo> {
 struct AuthInfo {
     /// Whether a password is required (false in open mode).
     password: bool,
+    /// When this daemon started (ms since 1970): it changes when a settings change
+    /// restarts it.
+    started: u64,
 }
 
 /// Whether `host` (from a Host header, port stripped) names this machine on the LAN rather
@@ -317,6 +326,16 @@ async fn cache_headers(req: Request, next: Next) -> Response {
 
 /// `password`: None serves the API without one (open mode).
 pub fn router(engine: Arc<Engine>, password: Option<&str>, web: Option<&Path>) -> Router {
+    router_with(engine, password, web, None)
+}
+
+/// As `router`, with the settings file (`--settings`) the settings routes change.
+pub fn router_with(
+    engine: Arc<Engine>,
+    password: Option<&str>,
+    web: Option<&Path>,
+    settings: Option<Arc<crate::settings::Store>>,
+) -> Router {
     let features = engine.features();
     #[cfg(feature = "mcp")]
     let mcp_engine = engine.clone();
@@ -327,6 +346,10 @@ pub fn router(engine: Arc<Engine>, password: Option<&str>, web: Option<&Path>) -
             .max_capacity(10_000)
             .time_to_live(LOCKOUT)
             .build(),
+        settings,
+        started: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64),
     };
 
     // Auth is a header, not a cookie, so allowing any origin is safe; it lets a UI served
@@ -352,14 +375,24 @@ pub fn router(engine: Arc<Engine>, password: Option<&str>, web: Option<&Path>) -
     let (api, _) = api.split_for_parts();
     // `/auth` sits outside the password check: the UI asks it whether to show the
     // password form before trying, so a locked Deck is not a 401 in the console.
-    let auth_info = axum::routing::get(auth_info);
+    // It is readable from any page, also in open mode: after a settings change moved the
+    // daemon (another port or address), the UI waits there for `started` to change. It
+    // tells only whether a password is needed and when the daemon started.
+    let auth_info = Router::new()
+        .route("/auth", axum::routing::get(auth_info))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::any())
+                .allow_methods([Method::GET])
+                .allow_private_network(true),
+        );
     let api = if app.password.is_some() {
         api.route_layer(middleware::from_fn_with_state(app.clone(), auth))
-            .route("/auth", auth_info)
             .layer(cors)
+            .merge(auth_info)
     } else {
         api.route_layer(middleware::from_fn(same_site_only))
-            .route("/auth", auth_info)
+            .merge(auth_info)
     }
     .with_state(app.clone());
 

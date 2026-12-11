@@ -587,6 +587,68 @@ export type ErrorCode =
   | '' | 'bad_request' | 'not_found' | 'conflict' | 'busy' | 'not_attached' | 'process_changed' | 'failed'
   | 'unauthorized' | 'locked_out' | 'forbidden'
 
+/** `GET /api/settings`: the Deck's settings, without the password and the upload token. */
+export interface Settings {
+  /** Whether the Decky plugin starts dowserd (changed only in the panel). */
+  enabled: boolean
+  port: number
+  /** `all`, `localhost` or one of `ips`. */
+  listen: string
+  passwordSet: boolean
+  requirePassword: boolean
+  allUsers: boolean
+  /** Scan threads; null: one per CPU. */
+  workers: number | null
+  debugger: boolean
+  mcp: boolean
+  mcpInject: boolean
+  repos: string[]
+  repoTokenSet: boolean
+  hidden: string[]
+  hiddenCustom: boolean
+  ips: string[]
+  cpus: number
+}
+
+/** A change to the settings: only what changes. */
+export interface SettingsPatch {
+  port?: number
+  listen?: string
+  password?: string
+  requirePassword?: boolean
+  allUsers?: boolean
+  workers?: number | null
+  debugger?: boolean
+  mcp?: boolean
+  mcpInject?: boolean
+  repos?: string[]
+  /** Empty removes it. */
+  repoToken?: string
+  /** null: the built-in list. */
+  hidden?: string[] | null
+}
+
+/** What saving settings did. */
+export interface SettingsSaved {
+  settings: Settings
+  /** dowserd restarts to apply it, about a second after the answer. */
+  restart: boolean
+  /** Where it answers then; host null: the address in use. */
+  reconnect: { host: string | null; port: number } | null
+  /** The restarted daemon asks for a password. */
+  auth: boolean
+  /** ... and another one than the one in use. */
+  passwordChanged: boolean
+  /** A generated password, sent this once. */
+  password?: string
+}
+
+export interface AuthInfo {
+  password: boolean
+  /** When the daemon started (ms since 1970); changes when it restarts. */
+  started: number
+}
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -604,11 +666,26 @@ let base = ''
 let password = ''
 let onUnauthorized: (() => void) | null = null
 
-export function configure(host: string, port: number, pass: string) {
+/** `host:port` as a URL writes it (IPv6 in brackets). */
+export function authority(host: string, port: number) {
   const h = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+  return `${h}:${port}`
+}
+
+export function configure(host: string, port: number, pass: string) {
   // Same-origin when the daemon serves this page; otherwise a cross-origin call (CORS is allowed).
-  base = `${h}:${port}` === location.host ? '' : `http://${h}:${port}`
+  base = authority(host, port) === location.host ? '' : `http://${authority(host, port)}`
   password = pass
+}
+
+/** `GET /api/auth` at an address, without the password; any page may read it. Throws when
+ * nothing answers there within 2 s. */
+export async function authAt(host: string, port: number): Promise<AuthInfo> {
+  const a = authority(host, port)
+  const url = `${a === location.host ? '' : `http://${a}`}/api/auth`
+  const res = await fetch(url, { signal: AbortSignal.timeout(2000), cache: 'no-store' })
+  if (!res.ok) throw new ApiError(res.statusText, res.status)
+  return res.json()
 }
 
 export function clearCredentials() {
@@ -695,7 +772,10 @@ const tabRoutes = (base: string) => ({
 
 export const api = {
   /** Whether the Deck wants a password; answers without one. */
-  auth: () => request<{ password: boolean }>('GET', '/api/auth', undefined, STATUS_TIMEOUT_MS),
+  auth: () => request<AuthInfo>('GET', '/api/auth', undefined, STATUS_TIMEOUT_MS),
+  settings: () => request<Settings>('GET', '/api/settings'),
+  saveSettings: (patch: SettingsPatch) => request<SettingsSaved>('PUT', '/api/settings', patch),
+  generatePassword: () => request<SettingsSaved>('POST', '/api/settings/password'),
   status: () => request<Status>('GET', '/api/status', undefined, STATUS_TIMEOUT_MS),
   processes: () => request<Proc[]>('GET', '/api/processes'),
   modules: () => request<Module[]>('GET', '/api/modules'),

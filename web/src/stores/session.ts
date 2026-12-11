@@ -5,7 +5,7 @@ import { api, ApiError, clearCredentials, errorText, configure, setUnauthorizedH
 const LAST_SERVER = 'dowser:last-server'
 
 /** Where an action's error is shown: next to its card's controls, or '' for the banner under the top bar. */
-export type ErrorPlace = '' | 'connect' | 'processes' | 'scan' | 'watch' | 'pointers' | 'trace' | 'unity' | 'browse' | 'dict' | 'presets' | 'instances' | 'assets' | 'struct' | 'scripts' | 'speedhack' | 'memory' | 'unrandom' | 'knowledge'
+export type ErrorPlace = '' | 'connect' | 'processes' | 'scan' | 'watch' | 'pointers' | 'trace' | 'unity' | 'browse' | 'dict' | 'presets' | 'instances' | 'assets' | 'struct' | 'scripts' | 'speedhack' | 'memory' | 'unrandom' | 'knowledge' | 'settings'
 
 export const useSessionStore = defineStore('session', () => {
   const saved = JSON.parse(localStorage.getItem(LAST_SERVER) ?? '{}')
@@ -20,6 +20,8 @@ export const useSessionStore = defineStore('session', () => {
   // Process picker open on request; it also shows whenever nothing is attached.
   const picking = ref(false)
   const error = ref('')
+  /** A note for the connect form that is not an error (the password changed in Settings). */
+  const notice = ref('')
   const errorAt = ref<ErrorPlace>('')
   // The Deck answered 401: its password is switched on, so the field is not optional.
   const needsPassword = ref(false)
@@ -61,6 +63,7 @@ export const useSessionStore = defineStore('session', () => {
   async function connect(quiet = false) {
     busy.value = true
     error.value = ''
+    notice.value = ''
     errorAt.value = ''
     configure(host.value.trim(), port.value, password.value)
     try {
@@ -108,5 +111,5 @@ export const useSessionStore = defineStore('session', () => {
     }
   }
 
-  return { served, host, port, password, needsPassword, connected, processes, busy, picking, error, errorAt, address, connect, disconnect, loadProcesses, report, withReload }
+  return { served, host, port, password, needsPassword, connected, processes, busy, picking, error, errorAt, notice, address, connect, disconnect, loadProcesses, report, withReload }
 })

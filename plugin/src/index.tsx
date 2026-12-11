@@ -1,17 +1,15 @@
 import {
   ButtonItem,
-  DialogButton,
   DropdownItem,
   Field,
   PanelSection,
   PanelSectionRow,
-  SliderField,
   TextField,
   ToggleField,
   staticClasses,
 } from "@decky/ui";
 import { callable, definePlugin, toaster } from "@decky/api";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 
 interface Settings {
   enabled: boolean;
@@ -19,18 +17,8 @@ interface Settings {
   listen: string;
   password: string;
   require_password: boolean;
-  all_users: boolean;
-  workers: number | null;
-  debugger: boolean;
-  mcp: boolean;
-  mcp_inject: boolean;
-  repos: string[];
-  repo_token_set: boolean;
-  hidden: string[];
-  hidden_custom: boolean;
   running: boolean;
   ips: string[];
-  cpus: number;
 }
 
 const getSettings = callable<[], Settings>("get_settings");
@@ -39,15 +27,7 @@ const setPort = callable<[number], Settings>("set_port");
 const setListen = callable<[string], Settings>("set_listen");
 const setPassword = callable<[string], Settings>("set_password");
 const generatePassword = callable<[], Settings>("generate_password");
-const setAllUsers = callable<[boolean], Settings>("set_all_users");
 const setRequirePassword = callable<[boolean], Settings>("set_require_password");
-const setWorkers = callable<[number | null], Settings>("set_workers");
-const setDebugger = callable<[boolean], Settings>("set_debugger");
-const setMcp = callable<[boolean], Settings>("set_mcp");
-const setMcpInject = callable<[boolean], Settings>("set_mcp_inject");
-const setRepos = callable<[string[]], Settings>("set_repos");
-const setRepoToken = callable<[string], Settings>("set_repo_token");
-const setHidden = callable<[string[] | null], Settings>("set_hidden");
 
 function errorText(e: unknown): string {
   const m = e instanceof Error ? e.message : String(e);
@@ -59,12 +39,6 @@ function Content() {
   const [reveal, setReveal] = useState(false);
   const [portText, setPortText] = useState("");
   const [pwText, setPwText] = useState("");
-  const [repoText, setRepoText] = useState("");
-  const [tokenText, setTokenText] = useState("");
-  const [hideText, setHideText] = useState("");
-  const [showHidden, setShowHidden] = useState(false);
-  const [workersDraft, setWorkersDraft] = useState<number | null>(null);
-  const workersTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   const apply = async (p: Promise<Settings>) => {
     try {
@@ -94,31 +68,9 @@ function Content() {
     };
   }, []);
 
-  // The value waiting for the timer, applied at once if the panel closes first.
-  const workersPending = useRef<{ workers: number | null } | null>(null);
-  const flushWorkers = () => {
-    clearTimeout(workersTimer.current);
-    const p = workersPending.current;
-    workersPending.current = null;
-    return p ? apply(setWorkers(p.workers)) : Promise.resolve();
-  };
-  useEffect(() => () => void flushWorkers(), []);
-
-  // Each change restarts dowserd, so wait until the slider stops moving.
-  const changeWorkers = (cpus: number, v: number) => {
-    setWorkersDraft(v);
-    clearTimeout(workersTimer.current);
-    workersPending.current = { workers: v >= cpus ? null : v };
-    workersTimer.current = setTimeout(() => {
-      flushWorkers().then(() => setWorkersDraft((d) => (d === v ? null : d)));
-    }, 500);
-  };
-
   useEffect(() => {
     if (s) setPortText(String(s.port));
   }, [s?.port]);
-
-
 
   if (!s) {
     return (
@@ -161,7 +113,7 @@ function Content() {
             description={
               s.require_password
                 ? undefined
-                : "Off: anyone on your network can read and change game memory"
+                : "Off: anyone on your network can read and change game memory, and change these settings"
             }
             checked={s.require_password}
             onChange={(v) => apply(setRequirePassword(v))}
@@ -223,152 +175,8 @@ function Content() {
         </PanelSectionRow>
         )}
         <PanelSectionRow>
-          <ToggleField
-            label="All users' processes"
-            description="Off lists only the deck user's processes"
-            checked={s.all_users}
-            onChange={(v) => apply(setAllUsers(v))}
-          />
+          {`Everything else (threads, features, AI agents, repositories, hidden processes) is in dowser's Settings in the web UI${urlIps.length ? `: http://${urlIps[0]}:${s.port}` : ""}.`}
         </PanelSectionRow>
-        <PanelSectionRow>
-          <ToggleField
-            label="Find what writes and code injection"
-            description="Off disables the ptrace-based features"
-            checked={s.debugger}
-            onChange={(v) => apply(setDebugger(v))}
-          />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ToggleField
-            label="AI agent access (MCP)"
-            description={
-              s.mcp
-                ? `Agents connect to /mcp on the address below${s.require_password ? ", with the password as a Bearer token" : ""}; they can read and change game memory`
-                : "Off: no MCP endpoint"
-            }
-            checked={s.mcp}
-            onChange={(v) => apply(setMcp(v))}
-          />
-        </PanelSectionRow>
-        {s.mcp && s.debugger && (
-        <PanelSectionRow>
-          <ToggleField
-            label="Let agents inject code"
-            description="Catchers, scripts, speedhack and unrandomizer for agents; a wrong guess can crash the game"
-            checked={s.mcp_inject}
-            onChange={(v) => apply(setMcpInject(v))}
-          />
-        </PanelSectionRow>
-        )}
-        <PanelSectionRow>
-          <TextField
-            label="Add a knowledge repository"
-            description="GitHub owner/name with game notes and saved lists (download, and upload as pull requests). The first one is the default. Needs internet."
-            value={repoText}
-            onChange={(e) => setRepoText(e.target.value)}
-          />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ButtonItem
-            layout="below"
-            disabled={!repoText.trim()}
-            onClick={() => apply(setRepos([...s.repos, repoText.trim()])).then(() => setRepoText(""))}
-          >
-            Add repository
-          </ButtonItem>
-        </PanelSectionRow>
-        {s.repos.map((r, i) => (
-          <PanelSectionRow key={r}>
-            <ButtonItem
-              layout="inline"
-              label={i === 0 ? `${r} (default)` : r}
-              onClick={() => apply(setRepos(s.repos.filter((x) => x !== r)))}
-            >
-              Remove
-            </ButtonItem>
-          </PanelSectionRow>
-        ))}
-        {s.repos.length > 0 && (
-        <PanelSectionRow>
-          <TextField
-            label={s.repo_token_set ? "Upload token (set; type to replace)" : "Upload token (optional)"}
-            description="A GitHub token that may open pull requests; kept on the Deck only. Without one, download only."
-            bIsPassword
-            value={tokenText}
-            onChange={(e) => setTokenText(e.target.value)}
-            onBlur={() => {
-              if (tokenText) apply(setRepoToken(tokenText)).then(() => setTokenText(""));
-            }}
-          />
-        </PanelSectionRow>
-        )}
-        {s.repos.length > 0 && s.repo_token_set && (
-        <PanelSectionRow>
-          <ButtonItem layout="below" onClick={() => apply(setRepoToken(""))}>
-            Remove the upload token
-          </ButtonItem>
-        </PanelSectionRow>
-        )}
-        <PanelSectionRow>
-          <SliderField
-            label="Scan threads"
-            description={s.workers === null && workersDraft === null ? `Auto (${s.cpus})` : undefined}
-            value={workersDraft ?? s.workers ?? s.cpus}
-            min={1}
-            max={s.cpus}
-            step={1}
-            showValue
-            notchTicksVisible
-            onChange={(v) => changeWorkers(s.cpus, v)}
-          />
-        </PanelSectionRow>
-      </PanelSection>
-      <PanelSection title="Hidden processes">
-        <PanelSectionRow>
-          Never listed in the remote UI. Names are matched without .exe, ignoring case; * matches
-          anything. A change restarts dowserd.
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <TextField
-            label="Hide a process name"
-            value={hideText}
-            onChange={(e) => setHideText(e.target.value)}
-          />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ButtonItem
-            layout="below"
-            disabled={!hideText.trim()}
-            onClick={() => apply(setHidden([...s.hidden, hideText])).then(() => setHideText(""))}
-          >
-            Hide it
-          </ButtonItem>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ButtonItem layout="below" onClick={() => setShowHidden(!showHidden)}>
-            {showHidden ? "Hide the list" : `Show the list (${s.hidden.length})`}
-          </ButtonItem>
-        </PanelSectionRow>
-        {showHidden &&
-          s.hidden.map((p) => (
-            <PanelSectionRow key={p}>
-              <Field label={p}>
-                <DialogButton
-                  style={{ minWidth: "auto", padding: "0 0.75em" }}
-                  onClick={() => apply(setHidden(s.hidden.filter((x) => x !== p)))}
-                >
-                  Show
-                </DialogButton>
-              </Field>
-            </PanelSectionRow>
-          ))}
-        {s.hidden_custom && (
-          <PanelSectionRow>
-            <ButtonItem layout="below" onClick={() => apply(setHidden(null))}>
-              Reset to the default list
-            </ButtonItem>
-          </PanelSectionRow>
-        )}
       </PanelSection>
     </>
   );

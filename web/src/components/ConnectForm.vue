@@ -2,6 +2,7 @@
 import { computed, onMounted } from 'vue'
 import Button from 'openvue/button'
 import InputText from 'openvue/inputtext'
+import Message from 'openvue/message'
 import Password from 'openvue/password'
 import { useSessionStore } from '../stores/session'
 import ErrorNote from './ErrorNote.vue'
@@ -67,9 +68,10 @@ onMounted(() => document.getElementById(s.host ? 'password' : 'host')?.focus())
       />
       <!-- Once the Deck has asked for a password, the field is required and the hint would mislead. -->
       <small v-if="!s.needsPassword" id="password-hint" class="muted">
-        Leave empty if Require password is off in dowser's Deck panel.
+        Leave empty if Require password is off in dowser's settings.
       </small>
     </div>
+    <Message v-if="s.notice" severity="info" role="status">{{ s.notice }}</Message>
     <ErrorNote at="connect" />
 
     <Button type="submit" :label="s.busy ? 'Connecting…' : 'Connect'" :loading="s.busy" />

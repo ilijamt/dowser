@@ -35,6 +35,7 @@ impl Engine {
         if !append {
             st.list.entries = st.list.entries.cleared();
             st.list.scripts.clear();
+            st.list.source = None;
         }
         let room_s = MAX_SCRIPTS.saturating_sub(st.list.scripts.len());
         let s = table.scripts.len();

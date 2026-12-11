@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "dowser",
-    "description": "dowser's HTTP API, served by `dowserd` on the Steam Deck. Settings are not changeable\nhere; that is the Decky panel's job.\n\n**Auth.** Every route except `GET /api/auth` needs `Authorization: Bearer <password>`.\nAfter 10 wrong passwords an IP is locked out for 5 minutes (`429 locked_out`). In open\nmode (no password, switched off in the Decky panel) no password is asked, CORS is off,\nand only requests whose `Origin` (when sent) matches `Host`, for a `Host` that is an IP\naddress, `localhost`, a bare hostname or `*.local`, are answered (`403 forbidden`\notherwise). Plain HTTP: use it on trusted networks only.\n\n**Values.** Addresses are hex strings (`\"0x7f12...\"`), since JSON numbers lose precision\nabove 2^53. Values are strings formatted per type, which also keeps NaN and Inf from\nbreaking JSON. Where a route takes an address it also takes `module+offset`, `$variable`\nand a Unity named path, unless it says otherwise.\n\n**Errors.** `{\"error\": message, \"code\": kind}`; match on `code`, never on the message:\n\n| code | status | when |\n|---|---|---|\n| `bad_request` | 400 | the request is wrong (a value, a name, a limit) |\n| `not_found` | 404 | no such tab, entry, saved list, ... |\n| `conflict` | 409 | the state refuses it (a variable in use, a list order that misses entries) |\n| `busy` | 409 | a job runs that excludes it |\n| `not_attached` | 409 | nothing is attached |\n| `process_changed` | 409 | the process was released or replaced while the request ran |\n| `failed` | 500 | reading /proc or the data folder failed |\n| `unauthorized` / `locked_out` / `forbidden` | 401 / 429 / 403 | auth, lockout, open mode's same-site rule |\n\n**Answers.** A route with nothing to return answers `204`; one that starts a job answers\n`202`, and status `job` follows it.\n\n**Jobs.** One job (a scan, a results file save or load, a pointer job, a trace or a preset\napply) runs at a time. While one runs, `attach`, `detach`, `kill` and `scan` (in any tab)\nreturn `409`, and so do `undo`, `reset`, `results`, `write-all`, saving a scan and closing\nthe tab for the tab it works on; other tabs stay usable.\n\n**Tabs.** Searches live in tabs, each with its own results, undo, first-scan copy and\nsaved scans. The per-search routes take `?tab=<id>`; without it they use the first tab.\n\n**Paging.** Paged lists take `?offset=&limit=` and answer `{total, offset, items}`:\n`items` from place `offset` of `total`. A limit above a route's maximum is lowered to it.\n\n**Features.** Each operation's tags name the features it needs (`core` when none). A\nfeature that is off has no routes (`404`); `GET /api/status` lists the enabled ones in\n`features`.\n",
+    "description": "dowser's HTTP API, served by `dowserd` on the Steam Deck. When it was started with\n`--settings` (as the Decky plugin starts it), `/api/settings` reads and changes the same\nsettings as the Decky panel; a change restarts the daemon.\n\n**Auth.** Every route except `GET /api/auth` needs `Authorization: Bearer <password>`.\n\nAfter 10 wrong passwords an IP is locked out for 5 minutes (`429 locked_out`). In open\nmode (no password, switched off in the Decky panel) no password is asked, CORS is off,\nand only requests whose `Origin` (when sent) matches `Host`, for a `Host` that is an IP\naddress, `localhost`, a bare hostname or `*.local`, are answered (`403 forbidden`\notherwise). The settings routes follow the same rules, so in open mode anyone who reaches\nthe port can change every setting. `GET /api/auth` is readable from any page (it says only\nwhether a password is needed and when the daemon started), so the UI can find the daemon\nagain after a settings change moved it. Plain HTTP: use it on trusted networks only.\n\n**Values.** Addresses are hex strings (`\"0x7f12...\"`), since JSON numbers lose precision\nabove 2^53. Values are strings formatted per type, which also keeps NaN and Inf from\nbreaking JSON. Where a route takes an address it also takes `module+offset`, `$variable`\nand a Unity named path, unless it says otherwise.\n\n**Errors.** `{\"error\": message, \"code\": kind}`; match on `code`, never on the message:\n\n| code | status | when |\n|---|---|---|\n| `bad_request` | 400 | the request is wrong (a value, a name, a limit) |\n| `not_found` | 404 | no such tab, entry, saved list, ... |\n| `conflict` | 409 | the state refuses it (a variable in use, a list order that misses entries) |\n| `busy` | 409 | a job runs that excludes it |\n| `not_attached` | 409 | nothing is attached |\n| `process_changed` | 409 | the process was released or replaced while the request ran |\n| `failed` | 500 | reading /proc or the data folder failed |\n| `unauthorized` / `locked_out` / `forbidden` | 401 / 429 / 403 | auth, lockout, open mode's same-site rule |\n\n**Answers.** A route with nothing to return answers `204`; one that starts a job answers\n`202`, and status `job` follows it.\n\n**Jobs.** One job (a scan, a results file save or load, a pointer job, a trace or a preset\napply) runs at a time. While one runs, `attach`, `detach`, `kill` and `scan` (in any tab)\nreturn `409`, and so do `undo`, `reset`, `results`, `write-all`, saving a scan and closing\nthe tab for the tab it works on; other tabs stay usable.\n\n**Tabs.** Searches live in tabs, each with its own results, undo, first-scan copy and\nsaved scans. The per-search routes take `?tab=<id>`; without it they use the first tab.\n\n**Paging.** Paged lists take `?offset=&limit=` and answer `{total, offset, items}`:\n`items` from place `offset` of `total`. A limit above a route's maximum is lowered to it.\n\n**Features.** Each operation's tags name the features it needs (`core` when none). A\nfeature that is off has no routes (`404`); `GET /api/status` lists the enabled ones in\n`features`.\n",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -1380,6 +1380,140 @@
         "responses": {
           "204": {
             "description": "Done"
+          },
+          "4XX": {
+            "description": "An error: `{error, code}`; match on `code`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "5XX": {
+            "description": "An error: `{error, code}`; match on `code`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/settings": {
+      "get": {
+        "tags": [
+          "core"
+        ],
+        "summary": "The settings (the Decky panel's), without the password and the upload token.",
+        "description": "`404` when dowserd was started without `--settings`.",
+        "operationId": "get_settings",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "An error: `{error, code}`; match on `code`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "5XX": {
+            "description": "An error: `{error, code}`; match on `code`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "core"
+        ],
+        "summary": "Changes some settings.",
+        "description": "All or nothing: `400` names every bad key. A change the running daemon cannot take as it\nis (most are, as the configuration is read at start) restarts it once answered: the job\nends, a paused game is resumed and hooks are taken out, as on SIGTERM; `reconnect` says\nwhere it answers then. `enabled` is changed only in the Decky panel. `404` when dowserd\nwas started without `--settings`.",
+        "operationId": "put_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Patch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Saved"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "An error: `{error, code}`; match on `code`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "5XX": {
+            "description": "An error: `{error, code}`; match on `code`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/settings/password": {
+      "post": {
+        "tags": [
+          "core"
+        ],
+        "summary": "Saves a new random password and sends it back, this once.",
+        "description": "It is required at once when a password is (the daemon restarts, `passwordChanged`),\notherwise once Require password is switched on. `404` when dowserd was started without\n`--settings`.",
+        "operationId": "generate_password",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Saved"
+                }
+              }
+            }
           },
           "4XX": {
             "description": "An error: `{error, code}`; match on `code`",
@@ -5217,7 +5351,7 @@
           "unity"
         ],
         "summary": "Writes the number or enum a named path leads to.",
-        "description": "With `copies` the write also reaches every copy of the object holding it. `previous` is what it replaced, for Undo.",
+        "description": "An engine's fixed-point number (Photon Quantum's `FP`) takes the decimal as the browser\nshows it (`97.5`) and its boolean (`QBoolean`) `false` or `true`; both are written as the\nraw integer behind them, and `previous` is given back the same way. With `copies` the write also reaches every copy of the object holding it. `previous` is what it replaced, for Undo.",
         "operationId": "edit_browse",
         "requestBody": {
           "content": {
@@ -6105,18 +6239,25 @@
       "AuthInfo": {
         "type": "object",
         "required": [
-          "password"
+          "password",
+          "started"
         ],
         "properties": {
           "password": {
             "type": "boolean",
             "description": "Whether a password is required (false in open mode)."
+          },
+          "started": {
+            "type": "integer",
+            "format": "u-int64",
+            "description": "When this daemon started (ms since 1970): it changes when a settings change\nrestarts it.",
+            "minimum": 0
           }
         }
       },
       "BrowseEdit": {
         "type": "object",
-        "description": "`POST /api/unity/browse`: writes the number a path leads to.",
+        "description": "`POST /api/unity/browse`: writes the number a path leads to (an engine's fixed-point\nnumber as a decimal, its boolean as `false` or `true`).",
         "required": [
           "path",
           "value"
@@ -8387,6 +8528,99 @@
           }
         }
       },
+      "Patch": {
+        "type": "object",
+        "description": "A change: only the settings given, each checked; null `workers` is one thread per\nCPU, null `hidden` the built-in list, an empty `repoToken` removes the token.",
+        "properties": {
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "u-int16",
+            "description": "1024 to 65535.",
+            "minimum": 0
+          },
+          "listen": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`all`, `localhost` or one of the machine's LAN addresses (`ips`)."
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "At least 12 characters, no whitespace."
+          },
+          "requirePassword": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "allUsers": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "workers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "debugger": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "mcp": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "mcpInject": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "repos": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "At most 8, `owner/name` or `owner/name@branch`."
+          },
+          "repoToken": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Up to 255 characters without spaces."
+          },
+          "hidden": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "At most 256 patterns of 1 to 64 characters, no commas; `*` matches any run."
+          }
+        }
+      },
       "Pause": {
         "type": "object",
         "required": [
@@ -8638,6 +8872,27 @@
           },
           "script": {
             "type": "string"
+          }
+        }
+      },
+      "Reconnect": {
+        "type": "object",
+        "description": "Where to find the daemon once it restarted.",
+        "required": [
+          "port"
+        ],
+        "properties": {
+          "host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The address to use; null keeps the one used now (it listens on every interface)."
+          },
+          "port": {
+            "type": "integer",
+            "format": "u-int16",
+            "minimum": 0
           }
         }
       },
@@ -9060,6 +9315,51 @@
               "null"
             ],
             "description": "The register a pointer catcher here most likely keeps: the memory operand's base,\nelse the first register operand (64-bit name; never rsp or rip)."
+          }
+        }
+      },
+      "Saved": {
+        "type": "object",
+        "description": "What a change did.",
+        "required": [
+          "settings",
+          "restart",
+          "auth",
+          "passwordChanged"
+        ],
+        "properties": {
+          "settings": {
+            "$ref": "#/components/schemas/View"
+          },
+          "restart": {
+            "type": "boolean",
+            "description": "The daemon restarts to apply it, about a second after this answer; `GET /api/auth`'s\n`started` changes once it is back."
+          },
+          "reconnect": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Reconnect",
+                "description": "Where it answers after the restart (only with `restart`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "auth": {
+            "type": "boolean",
+            "description": "Whether the restarted daemon asks for a password."
+          },
+          "passwordChanged": {
+            "type": "boolean",
+            "description": "The restarted daemon asks for another password than the one in use."
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The new password, from `POST /api/settings/password` only: the one time it is sent."
           }
         }
       },
@@ -10064,6 +10364,106 @@
           }
         ],
         "description": "A variable: a location, or a pointer catcher. A catcher's definition is plain data\nand always stored; installing it is the `catchers` feature."
+      },
+      "View": {
+        "type": "object",
+        "description": "The settings, without the password and the upload token.",
+        "required": [
+          "enabled",
+          "port",
+          "listen",
+          "passwordSet",
+          "requirePassword",
+          "allUsers",
+          "debugger",
+          "mcp",
+          "mcpInject",
+          "repos",
+          "repoTokenSet",
+          "hidden",
+          "hiddenCustom",
+          "ips",
+          "cpus"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the Decky plugin starts dowserd (changed only in the panel)."
+          },
+          "port": {
+            "type": "integer",
+            "format": "u-int16",
+            "minimum": 0
+          },
+          "listen": {
+            "type": "string",
+            "description": "`all`, `localhost` or one of `ips`."
+          },
+          "passwordSet": {
+            "type": "boolean",
+            "description": "Whether a password is saved (it always is once the file exists)."
+          },
+          "requirePassword": {
+            "type": "boolean"
+          },
+          "allUsers": {
+            "type": "boolean",
+            "description": "Every user's processes, not only the `deck` user's."
+          },
+          "workers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Scan threads, 1 to `cpus`; null: one per CPU.",
+            "minimum": 0
+          },
+          "debugger": {
+            "type": "boolean",
+            "description": "Find what writes and code injection."
+          },
+          "mcp": {
+            "type": "boolean",
+            "description": "The MCP endpoint for AI agents (`/mcp`)."
+          },
+          "mcpInject": {
+            "type": "boolean",
+            "description": "The MCP code injection tools (only with `mcp` and `debugger`)."
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Shared knowledge repositories, `owner/name[@branch]`, the default first."
+          },
+          "repoTokenSet": {
+            "type": "boolean",
+            "description": "Whether an upload token is saved."
+          },
+          "hidden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The process name patterns never listed, the built-in list unless `hiddenCustom`."
+          },
+          "hiddenCustom": {
+            "type": "boolean"
+          },
+          "ips": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "This machine's LAN addresses, for `listen`."
+          },
+          "cpus": {
+            "type": "integer",
+            "description": "CPUs, the most `workers` can be.",
+            "minimum": 0
+          }
+        }
       },
       "WatchAdd": {
         "type": "object",

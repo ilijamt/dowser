@@ -1,12 +1,17 @@
-dowser's HTTP API, served by `dowserd` on the Steam Deck. Settings are not changeable
-here; that is the Decky panel's job.
+dowser's HTTP API, served by `dowserd` on the Steam Deck. When it was started with
+`--settings` (as the Decky plugin starts it), `/api/settings` reads and changes the same
+settings as the Decky panel; a change restarts the daemon.
 
 **Auth.** Every route except `GET /api/auth` needs `Authorization: Bearer <password>`.
+
 After 10 wrong passwords an IP is locked out for 5 minutes (`429 locked_out`). In open
 mode (no password, switched off in the Decky panel) no password is asked, CORS is off,
 and only requests whose `Origin` (when sent) matches `Host`, for a `Host` that is an IP
 address, `localhost`, a bare hostname or `*.local`, are answered (`403 forbidden`
-otherwise). Plain HTTP: use it on trusted networks only.
+otherwise). The settings routes follow the same rules, so in open mode anyone who reaches
+the port can change every setting. `GET /api/auth` is readable from any page (it says only
+whether a password is needed and when the daemon started), so the UI can find the daemon
+again after a settings change moved it. Plain HTTP: use it on trusted networks only.
 
 **Values.** Addresses are hex strings (`"0x7f12..."`), since JSON numbers lose precision
 above 2^53. Values are strings formatted per type, which also keeps NaN and Inf from
