@@ -12,6 +12,7 @@ import { api, type DissectField, type FieldType, type PointerTarget, type ValueT
 import { addressActions, asMenu, closeTool, viewMemory } from '../actions'
 import { ask } from '../composables/ask'
 import { useGuard } from '../composables/guard'
+import { useRowMenu } from '../composables/rowMenu'
 import { NUMBER_TYPES, TEXT_TYPES, TYPE_LABELS, count, isText, toHex } from '../format'
 import { LENGTHS, MAX_COLUMNS, MAX_DEPTH, nodeKey, useStructStore, type StructNode } from '../stores/structs'
 import { useWatchStore } from '../stores/watch'
@@ -102,16 +103,12 @@ function addCompare() {
 }
 
 // One menu for every row, as the address list has.
-const menu = ref<InstanceType<typeof Menu> | null>(null)
-const menuFor = ref<(Row & { kind: 'field' }) | null>(null)
-const menuOpen = ref(false)
-function openMenu(e: Event, r: Row & { kind: 'field' }, at?: HTMLElement) {
-  const m = menu.value
-  if (!m) return
-  if (menuOpen.value && menuFor.value?.id === r.id && e.type === 'click') return m.hide()
-  menuFor.value = r
-  m.show(e, at ?? (e.currentTarget as HTMLElement))
-}
+const {
+  row: menuFor,
+  shown: menuOpen,
+  isOpen: menuOpenFor,
+  open: openMenu,
+} = useRowMenu<Row & { kind: 'field' }>((r) => r.id)
 
 const newStructName = () =>
   ask({
@@ -409,7 +406,7 @@ function onContext(e: MouseEvent, r: Row & { kind: 'field' }) {
                   tabindex="-1"
                   :aria-label="`Actions for the field at ${r.field.offset}`"
                   aria-haspopup="menu"
-                  :aria-expanded="menuOpen && menuFor?.id === r.id"
+                  :aria-expanded="menuOpenFor(r)"
                   title="More: add to list, view memory, set type, ..."
                   @click="openMenu($event, r)"
                 >

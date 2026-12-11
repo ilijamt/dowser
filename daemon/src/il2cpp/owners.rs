@@ -3,9 +3,7 @@
 
 use std::sync::Arc;
 
-use super::{
-    ARRAY_DATA, ARRAY_LEN, ClassInfo, FieldInfo, Held, Il2cpp, read, read_u64, u32_at, u64_at,
-};
+use super::{ARRAY_DATA, ARRAY_LEN, ClassInfo, FieldInfo, Held, Il2cpp, MemExt, read_ptr, u64_at};
 use crate::memory::Memory;
 
 /// How far before a pointer its object's start is looked for.
@@ -37,8 +35,8 @@ impl Il2cpp {
             .into_iter()
             .filter(|&k| k != 0)
             .filter_map(|k| {
-                let s = read_u64(mem, k + l.static_fields).filter(|&s| s != 0)?;
-                let size = read(mem, k + l.static_size, 4).map(|b| u32_at(&b, 0) as u64)?;
+                let s = read_ptr(mem, k + l.static_fields).filter(|&s| s != 0)?;
+                let size = mem.u32_at(k + l.static_size).map(u64::from)?;
                 (size > 0).then_some((s, s + size, k))
             })
             .collect();
@@ -93,12 +91,12 @@ impl Il2cpp {
     pub fn is_instance(&self, mem: &dyn Memory, obj: u64, k: u64) -> bool {
         let l = self.layout;
         let in_table = (self.table..self.table + 8 * self.count as u64).contains(&obj);
-        if in_table || read_u64(mem, obj) != Some(k) || !self.is_class(mem, k) {
+        if in_table || read_ptr(mem, obj) != Some(k) || !self.is_class(mem, k) {
             return false;
         }
         let back = l.class_len as u64;
         let from = obj.saturating_sub(back) & !7;
-        if let Some(b) = read(mem, from, (obj - from + l.this) as usize + 8) {
+        if let Some(b) = mem.bytes(from, (obj - from + l.this) as usize + 8) {
             let inside = (from..=obj).step_by(8).any(|c| {
                 // A class points at itself (`klass`): cheap to test before `is_class`.
                 let at = (c + l.this).wrapping_sub(from);
@@ -109,13 +107,13 @@ impl Il2cpp {
             }
         }
         // A monitor is never a class.
-        if read_u64(mem, obj + 8).is_some_and(|m| m != 0 && self.is_class(mem, m)) {
+        if read_ptr(mem, obj + 8).is_some_and(|m| m != 0 && self.is_class(mem, m)) {
             return false;
         }
         let Some(size) = self.info(mem, k).map(|c| c.instance_size) else {
             return false;
         };
-        if size < 0x10 || read(mem, obj, size as usize).is_none() {
+        if size < 0x10 || mem.bytes(obj, size as usize).is_none() {
             return false;
         }
         self.instance_fields(mem, k)
@@ -123,9 +121,9 @@ impl Il2cpp {
             .filter(|f| f.offset >= 0x10 && (f.offset as u64) + 8 <= size)
             .filter(|f| self.held(mem, f.ty) == Held::Object)
             .take(16)
-            .all(|f| match read_u64(mem, obj + f.offset as u64) {
+            .all(|f| match read_ptr(mem, obj + f.offset as u64) {
                 Some(0) => true,
-                Some(p) => read_u64(mem, p).is_some_and(|pk| self.is_class(mem, pk)),
+                Some(p) => read_ptr(mem, p).is_some_and(|pk| self.is_class(mem, pk)),
                 None => false,
             })
     }
@@ -151,7 +149,7 @@ impl Il2cpp {
         }
         // The object's start: the nearest class pointer before it.
         let from = at.saturating_sub(LOOK_BACK) & !7;
-        let block = read(mem, from, (at - from) as usize + 8)?;
+        let block = mem.bytes(from, (at - from) as usize + 8)?;
         for back in (0..=(at - from)).step_by(8) {
             let c = at - back;
             let k = u64_at(&block, c - from);
@@ -160,7 +158,7 @@ impl Il2cpp {
             }
             let info = self.info(mem, k)?;
             if info.is_array() {
-                let len = read_u64(mem, c + ARRAY_LEN)?;
+                let len = read_ptr(mem, c + ARRAY_LEN)?;
                 let size = info.element.1;
                 let off = at.checked_sub(c + ARRAY_DATA)?;
                 let index = (size > 0 && off % size == 0).then_some(off / size)?;

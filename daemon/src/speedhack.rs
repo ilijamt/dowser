@@ -248,32 +248,6 @@ impl Desc {
     }
 }
 
-/// The original bytes of a hook, checked to be a function's start that can be moved:
-/// `inject::steal`'s refusals, and control flow that leaves within them (a `ret` or a jump
-/// before the end), since the bytes after it may be another function's.
-pub fn check_stolen(stolen: &Stolen) -> Result<(), String> {
-    let ins = stolen.instructions();
-    if ins.len() > 1
-        && let Some(i) = ins[..ins.len() - 1].iter().find(|i| {
-            matches!(
-                i.flow_control(),
-                FlowControl::Return
-                    | FlowControl::UnconditionalBranch
-                    | FlowControl::IndirectBranch
-            )
-        })
-    {
-        return Err(format!(
-            "the function leaves at 0x{:x}, within the 5 bytes a hook needs",
-            i.ip()
-        ));
-    }
-    if stolen.bytes().len() > MAX_STOLEN {
-        return Err("the first instructions are too long to move".into());
-    }
-    Ok(())
-}
-
 /// The trampoline at `ip`: the stolen instructions (relocated) and a jump back after them.
 pub fn trampoline(stolen: &Stolen, at: u64, ip: u64) -> Result<Vec<u8>, String> {
     let end = at + stolen.bytes().len() as u64;
@@ -433,6 +407,10 @@ fn build_stub(kind: Kind, state: u64, line: usize, tramp: u64) -> Result<CodeAss
     a.inc(rcx)?;
     a.mov(qword_ptr(f(SEQ)), rcx)?;
     a.jmp(retry)?;
+    // Unbounded: while a thread holds the line (seq odd, mid-rebase) and is suspended,
+    // every other caller of the line spins here until it runs again; and should the
+    // original call the hooked function on that same thread during the rebase, that call
+    // spins for good.
     a.set_label(&mut spin)?;
     a.pause()?;
     a.jmp(retry)?;

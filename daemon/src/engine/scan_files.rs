@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use super::job::{FileOp, Job, JobGuard, Outcome};
 use super::saved::{Kind, open_saved};
-use super::{Engine, Error, Result, Tab, summarize};
+use super::{Engine, Error, Result, summarize};
 use crate::files;
 use crate::maps::RangeSet;
 use crate::memory::Memory;
@@ -74,9 +74,10 @@ fn give_back(st: &mut super::State, tab: u32, set: ScanSet) {
     }
 }
 
-/// Checks an uploaded results file: its format, not the process.
+/// Checks an uploaded results file: its format, not the process. Results that would not
+/// fit in the largest upload are refused.
 pub(super) fn check_file(r: &mut dyn Read, name: &str) -> Result<()> {
-    read_set(r, None, u64::MAX, &Progress::default())
+    read_set(r, None, Kind::Scans.upload_limit(), &Progress::default())
         .map(|_| ())
         .map_err(|e| Error::BadRequest(format!("{name:?} is not a results file: {e}")))
 }
@@ -94,7 +95,7 @@ fn readable(mem: &dyn Memory) -> std::result::Result<RangeSet, String> {
 impl Engine {
     /// Saves tab `tab`'s results as `name` for the attached game, replacing a file of
     /// that name. In the background; poll status.
-    pub fn save_scan_file(self: &Arc<Self>, tab: Option<u32>, name: &str) -> Result<()> {
+    pub fn save_scan_file(self: &Arc<Self>, tab: Option<u32>, name: &str) -> Result<u64> {
         let mut st = self.lock();
         let (path, name) = self.saved_path(&st, Kind::Scans, name)?;
         let name = name.to_string();
@@ -118,7 +119,7 @@ impl Engine {
 
     /// Replaces tab `tab`'s results with the saved results `name`, keeping those still
     /// in readable memory of the attached process. In the background; poll status.
-    pub fn load_scan_file(self: &Arc<Self>, tab: Option<u32>, name: &str) -> Result<()> {
+    pub fn load_scan_file(self: &Arc<Self>, tab: Option<u32>, name: &str) -> Result<u64> {
         let mut st = self.lock();
         let (path, name) = self.saved_path(&st, Kind::Scans, name)?;
         let name = name.to_string();
@@ -143,7 +144,7 @@ impl Engine {
         st: std::sync::MutexGuard<'_, super::State>,
         op: FileOp,
         job: FileJob,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let tab = job.tab;
         self.spawn_job(
             st,
@@ -224,14 +225,10 @@ impl Engine {
                 };
                 let (err, kept, dropped) = match loaded {
                     Ok(l) if same => {
-                        *t = Tab {
-                            id: tab,
-                            name: std::mem::take(&mut t.name),
-                            summary: Some(summarize(&l.set)),
-                            results: Some(l.set),
-                            outcome: Outcome::ended(started, None, None),
-                            ..Tab::default()
-                        };
+                        t.fresh();
+                        t.summary = Some(summarize(&l.set));
+                        t.results = Some(l.set);
+                        t.outcome = Outcome::ended(started, None, None);
                         (None, l.kept, l.dropped)
                     }
                     Ok(_) => (Some("the process changed meanwhile".into()), 0, 0),

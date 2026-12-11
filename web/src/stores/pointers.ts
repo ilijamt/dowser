@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, reactive, ref, watch } from 'vue'
 import { api, type PathItem, type PointerOptions, type PointerTargets, type ValueType } from '../api'
 import { useSavedFiles } from '../composables/savedFiles'
-import { steady } from '../poll'
+import { steady, useLatest } from '../poll'
 import { useDaemonStore } from './daemon'
 import { useSessionStore } from './session'
 
@@ -48,22 +48,36 @@ export const usePointerStore = defineStore('pointers', () => {
     if (list.length && !list.some((t) => t.id === tab.value)) tab.value = list[0].id
   })
 
+  // A reply overtaken by a newer load, or for another tab, page or type, is dropped.
+  const loads = useLatest()
   async function load() {
+    const latest = loads.begin()
     if (!daemon.has('pointers') || !info.value?.count || running.value) {
       items.value = []
       return
     }
+    const [t, o, ty] = [tab.value, offset.value, type.value]
+    const current = () => latest() && t === tab.value && o === offset.value && ty === type.value
     try {
-      items.value = (await api.pointers(tab.value, offset.value, PATH_PAGE, type.value)).items
+      const page = (await api.pointers(t, o, PATH_PAGE, ty)).items
+      if (current()) items.value = page
     } catch (e) {
-      session.report(e)
+      if (current()) session.report(e)
     }
   }
 
-  // A finished scan, rescan, load or clear reloads from the first page.
+  // A finished scan, rescan, load or clear, or another process, reloads from the first page.
   watch(
     // One getter per value: a single getter returning a new array would fire on every status poll.
-    [() => tab.value, () => info.value?.durationMs, () => info.value?.count, () => info.value?.file, () => running.value],
+    [
+      () => tab.value,
+      () => info.value?.durationMs,
+      () => info.value?.count,
+      () => info.value?.file,
+      () => running.value,
+      // Another process resolves the same paths elsewhere.
+      () => daemon.proc?.pid,
+    ],
     () => {
       offset.value = 0
       void load()

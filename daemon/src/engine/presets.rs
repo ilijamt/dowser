@@ -51,6 +51,16 @@ pub struct PresetView {
     pub inputs: Vec<String>,
 }
 
+impl Preset {
+    pub(super) fn view(&self) -> PresetView {
+        PresetView {
+            name: self.name.clone(),
+            edits: self.edits.clone(),
+            inputs: inputs_of(&self.edits),
+        }
+    }
+}
+
 /// Splits `text` into literal parts and `{input}` names (the `bool` is true for a name).
 fn parse_inputs(text: &str) -> std::result::Result<Vec<(&str, bool)>, String> {
     let mut out = Vec::new();
@@ -199,16 +209,7 @@ pub(super) fn import_presets(list: Vec<Preset>, file: &str) -> Result<NamedList<
 
 impl Engine {
     pub fn presets(&self) -> Vec<PresetView> {
-        self.lock()
-            .list
-            .presets
-            .iter()
-            .map(|p| PresetView {
-                name: p.name.clone(),
-                edits: p.edits.clone(),
-                inputs: inputs_of(&p.edits),
-            })
-            .collect()
+        self.lock().list.presets.iter().map(Preset::view).collect()
     }
 
     /// Creates or replaces preset `name`.
@@ -234,7 +235,7 @@ impl Engine {
         name: &str,
         copies: bool,
         inputs: &HashMap<String, String>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let mut st = self.lock();
         let session = st.target()?.session;
         st.idle()?;

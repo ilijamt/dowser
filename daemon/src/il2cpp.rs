@@ -142,8 +142,19 @@ const STRING_CHARS: u64 = 0x14;
 /// `Il2CppTypeEnum` (ECMA-335 `ELEMENT_TYPE_*`) values the readers branch on; the
 /// primitives are mapped in tables (`primitive`).
 pub mod et {
+    pub const VOID: u8 = 0x01;
     pub const BOOLEAN: u8 = 0x02;
     pub const CHAR: u8 = 0x03;
+    pub const I1: u8 = 0x04;
+    pub const U1: u8 = 0x05;
+    pub const I2: u8 = 0x06;
+    pub const U2: u8 = 0x07;
+    pub const I4: u8 = 0x08;
+    pub const U4: u8 = 0x09;
+    pub const I8: u8 = 0x0a;
+    pub const U8: u8 = 0x0b;
+    pub const R4: u8 = 0x0c;
+    pub const R8: u8 = 0x0d;
     pub const STRING: u8 = 0x0e;
     pub const PTR: u8 = 0x0f;
     pub const VALUETYPE: u8 = 0x11;
@@ -151,6 +162,9 @@ pub mod et {
     pub const VAR: u8 = 0x13;
     pub const ARRAY: u8 = 0x14;
     pub const GENERICINST: u8 = 0x15;
+    pub const TYPEDBYREF: u8 = 0x16;
+    pub const I: u8 = 0x18;
+    pub const U: u8 = 0x19;
     pub const OBJECT: u8 = 0x1c;
     pub const SZARRAY: u8 = 0x1d;
     pub const MVAR: u8 = 0x1e;
@@ -222,17 +236,9 @@ fn u64_at(b: &[u8], o: u64) -> u64 {
     u64::from_le_bytes(b[o as usize..o as usize + 8].try_into().unwrap())
 }
 
-fn read(mem: &dyn Memory, at: u64, len: usize) -> Option<Vec<u8>> {
-    mem.bytes(at, len)
-}
-
-fn read_u64(mem: &dyn Memory, at: u64) -> Option<u64> {
-    read(mem, at, 8).map(|b| u64_at(&b, 0))
-}
-
 /// A 64-bit pointer (IL2CPP support is 64-bit only).
 pub fn read_ptr(mem: &dyn Memory, at: u64) -> Option<u64> {
-    read_u64(mem, at)
+    mem.i64_at(at).map(|v| v as u64)
 }
 
 /// What dowser knows about an IL2CPP process.
@@ -461,6 +467,18 @@ pub struct Method {
     pub param_types: Vec<String>,
 }
 
+/// A `MethodInfo` as the runtime set it up.
+pub(crate) struct MethodInfo {
+    pub name: String,
+    pub code: u64,
+    pub flags: u16,
+    pub argc: u8,
+    /// The `Il2CppType` it returns.
+    pub returns: u64,
+    /// Its `const Il2CppType**`, one per parameter.
+    pub params: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Class {
     pub address: u64,
@@ -475,24 +493,24 @@ pub struct Class {
 fn primitive(kind: u8) -> Option<(&'static str, Option<ValueType>)> {
     use ValueType as V;
     Some(match kind {
-        0x01 => ("void", None),
-        0x02 => ("bool", Some(V::Uint8)),
-        0x03 => ("char", Some(V::Uint16)),
-        0x04 => ("sbyte", Some(V::Int8)),
-        0x05 => ("byte", Some(V::Uint8)),
-        0x06 => ("short", Some(V::Int16)),
-        0x07 => ("ushort", Some(V::Uint16)),
-        0x08 => ("int", Some(V::Int32)),
-        0x09 => ("uint", Some(V::Uint32)),
-        0x0a => ("long", Some(V::Int64)),
-        0x0b => ("ulong", Some(V::Uint64)),
-        0x0c => ("float", Some(V::Float32)),
-        0x0d => ("double", Some(V::Float64)),
-        0x0e => ("string", Some(V::Uint64)),
-        0x16 => ("TypedReference", None),
-        0x18 => ("IntPtr", Some(V::Uint64)),
-        0x19 => ("UIntPtr", Some(V::Uint64)),
-        0x1c => ("object", Some(V::Uint64)),
+        et::VOID => ("void", None),
+        et::BOOLEAN => ("bool", Some(V::Uint8)),
+        et::CHAR => ("char", Some(V::Uint16)),
+        et::I1 => ("sbyte", Some(V::Int8)),
+        et::U1 => ("byte", Some(V::Uint8)),
+        et::I2 => ("short", Some(V::Int16)),
+        et::U2 => ("ushort", Some(V::Uint16)),
+        et::I4 => ("int", Some(V::Int32)),
+        et::U4 => ("uint", Some(V::Uint32)),
+        et::I8 => ("long", Some(V::Int64)),
+        et::U8 => ("ulong", Some(V::Uint64)),
+        et::R4 => ("float", Some(V::Float32)),
+        et::R8 => ("double", Some(V::Float64)),
+        et::STRING => ("string", Some(V::Uint64)),
+        et::TYPEDBYREF => ("TypedReference", None),
+        et::I => ("IntPtr", Some(V::Uint64)),
+        et::U => ("UIntPtr", Some(V::Uint64)),
+        et::OBJECT => ("object", Some(V::Uint64)),
         _ => return None,
     })
 }
@@ -542,7 +560,9 @@ impl Il2cpp {
         let meta = metadata_region(regions).ok_or(
             "no global-metadata.dat is mapped (not loaded yet, or the game moved or encrypted it)",
         )?;
-        let head = read(mem, meta.0, 8).ok_or("the metadata could not be read")?;
+        let head = mem
+            .bytes(meta.0, 8)
+            .ok_or("the metadata could not be read")?;
         if u32_at(&head, 0) != MAGIC {
             return Err(
                 "global-metadata.dat does not start with IL2CPP's magic; it may be encrypted"
@@ -557,7 +577,7 @@ impl Il2cpp {
                 "IL2CPP metadata version {version} is not supported yet"
             ))?;
         let section = |i: usize| -> Option<(u64, u64, u64)> {
-            let b = read(mem, meta.0 + 8 + 12 * i as u64, 12)?;
+            let b = mem.bytes(meta.0 + 8 + 12 * i as u64, 12)?;
             Some((
                 u32_at(&b, 0) as u64,
                 u32_at(&b, 4) as u64,
@@ -589,7 +609,7 @@ impl Il2cpp {
             cache: Default::default(),
         };
         // Every name in the metadata is read from this copy (megabytes at most).
-        if let Some(b) = read(mem, me.strings, strings_size as usize) {
+        if let Some(b) = mem.bytes(me.strings, strings_size as usize) {
             let _ = me.cache.strings.set(Bytes(b));
         }
         let writable: Vec<(u64, u64)> = image
@@ -620,19 +640,21 @@ impl Il2cpp {
         let l = self.layout;
         k != 0
             && k.is_multiple_of(8)
-            && read(mem, k, l.this.max(l.element_class) as usize + 8).is_some_and(|b| {
-                if u64_at(&b, l.this) != k {
-                    return false;
-                }
-                if self.in_meta(u64_at(&b, l.name)) {
-                    return self.in_meta(u64_at(&b, l.namespace));
-                }
-                let ek = u64_at(&b, l.element_class);
-                depth > 0
-                    && ek != k
-                    && self.is_class_in(mem, ek, depth - 1)
-                    && self.cstr(mem, u64_at(&b, l.name)).ends_with("[]")
-            })
+            && mem
+                .bytes(k, l.this.max(l.element_class) as usize + 8)
+                .is_some_and(|b| {
+                    if u64_at(&b, l.this) != k {
+                        return false;
+                    }
+                    if self.in_meta(u64_at(&b, l.name)) {
+                        return self.in_meta(u64_at(&b, l.namespace));
+                    }
+                    let ek = u64_at(&b, l.element_class);
+                    depth > 0
+                        && ek != k
+                        && self.is_class_in(mem, ek, depth - 1)
+                        && self.cstr(mem, u64_at(&b, l.name)).ends_with("[]")
+                })
     }
 
     /// A pointer in the image's writable data to an array of `count` entries whose
@@ -654,7 +676,7 @@ impl Il2cpp {
                     if !tried.insert(v) {
                         continue;
                     }
-                    let Some(head) = read(mem, v, PROBE * 8) else {
+                    let Some(head) = mem.bytes(v, PROBE * 8) else {
                         continue;
                     };
                     let entries: Vec<u64> = head
@@ -690,7 +712,7 @@ impl Il2cpp {
             .step_by(step)
             .chain([self.count - 1])
             .all(|i| {
-                read_u64(mem, v + i as u64 * 8).is_some_and(|k| k == 0 || self.is_class(mem, k))
+                read_ptr(mem, v + i as u64 * 8).is_some_and(|k| k == 0 || self.is_class(mem, k))
             })
     }
 
@@ -730,7 +752,7 @@ impl Il2cpp {
         if index >= self.count {
             return None;
         }
-        let d = read(mem, self.typedefs + index as u64 * self.typedef_len, 8)?;
+        let d = mem.bytes(self.typedefs + index as u64 * self.typedef_len, 8)?;
         Some(self.def_name(mem, &d))
     }
 
@@ -743,7 +765,7 @@ impl Il2cpp {
 
     /// Every type definition's name, in table order, from one read of the definitions.
     pub fn names(&self, mem: &dyn Memory) -> Vec<ClassName> {
-        let all = read(mem, self.typedefs, self.count * self.typedef_len as usize);
+        let all = mem.bytes(self.typedefs, self.count * self.typedef_len as usize);
         (0..self.count)
             .map(|i| {
                 let at = i * self.typedef_len as usize;
@@ -768,14 +790,14 @@ impl Il2cpp {
             return None;
         }
         let l = self.layout;
-        let b = read(mem, k, l.class_len)?;
+        let b = mem.bytes(k, l.class_len)?;
         let fp = u64_at(&b, l.fields);
         let fc = (u16_at(&b, l.field_count) as usize).min(MAX_MEMBERS);
         let mut fields = Vec::new();
         let mut complete = fc == 0;
         if fp != 0
             && fc > 0
-            && let Some(fb) = read(mem, fp, fc * FIELD_LEN)
+            && let Some(fb) = mem.bytes(fp, fc * FIELD_LEN)
         {
             complete = true;
             for f in fb.as_chunks::<FIELD_LEN>().0 {
@@ -867,7 +889,7 @@ impl Il2cpp {
             ARRAY => (
                 format!(
                     "{}[,]",
-                    self.type_name(mem, read_u64(mem, data).unwrap_or(0), depth + 1)
+                    self.type_name(mem, read_ptr(mem, data).unwrap_or(0), depth + 1)
                         .0
                 ),
                 Some(ValueType::Uint64),
@@ -878,19 +900,20 @@ impl Il2cpp {
             ),
             // genericinst: Il2CppGenericClass {type, class_inst, ..}
             GENERICINST => {
-                let Some(g) = read(mem, data, 16) else {
+                let Some(g) = mem.bytes(data, 16) else {
                     return unknown;
                 };
                 let (base, value) = self.type_name(mem, u64_at(&g, 0), depth + 1);
                 let base = base.split('`').next().unwrap_or(&base).to_string();
                 let inst = u64_at(&g, 8);
-                let args = read(mem, inst, 16)
+                let args = mem
+                    .bytes(inst, 16)
                     .map(|i| {
                         let argc = (u32_at(&i, 0) as u64).min(8);
                         let argv = u64_at(&i, 8);
                         (0..argc)
                             .map(|j| {
-                                read_u64(mem, argv + 8 * j)
+                                read_ptr(mem, argv + 8 * j)
                                     .map_or("?".into(), |t| self.type_name(mem, t, depth + 1).0)
                             })
                             .collect::<Vec<_>>()
@@ -913,7 +936,7 @@ impl Il2cpp {
     pub fn class_at(&self, mem: &dyn Memory, k: u64) -> Option<Class> {
         let l = self.layout;
         let info = self.info(mem, k)?;
-        let b = read(mem, k, l.class_len)?;
+        let b = mem.bytes(k, l.class_len)?;
         let statics = u64_at(&b, l.static_fields);
         let fields = info
             .fields
@@ -937,41 +960,33 @@ impl Il2cpp {
             })
             .collect();
 
-        let mut methods = Vec::new();
-        let mp = u64_at(&b, l.methods);
-        let mc = (u16_at(&b, l.method_count) as usize).min(MAX_MEMBERS);
-        if mp == 0 && mc > 0 {
+        let methods = match self.method_infos(mem, k, &b) {
+            Some(infos) => infos
+                .into_iter()
+                .map(|m| {
+                    let param_types = mem
+                        .bytes(m.params, m.argc as usize * 8)
+                        .map(|p| {
+                            p.as_chunks::<8>()
+                                .0
+                                .iter()
+                                .map(|t| self.type_name(mem, u64::from_le_bytes(*t), 0).0)
+                                .collect()
+                        })
+                        .unwrap_or_else(|| vec!["?".into(); m.argc as usize]);
+                    Method {
+                        name: m.name,
+                        address: m.code,
+                        is_static: m.flags & METHOD_ATTRIBUTE_STATIC != 0,
+                        returns: self.type_name(mem, m.returns, 0).0,
+                        params: m.argc,
+                        param_types,
+                    }
+                })
+                .collect(),
             // IL2CPP sets up `methods` only when asked by reflection.
-            methods = self.metadata_methods(mem, k, &b).unwrap_or_default();
-        } else if let Some(list) = read(mem, mp, mc * 8) {
-            for w in list.as_chunks::<8>().0 {
-                let m = u64::from_le_bytes(*w);
-                let Some(mb) = read(mem, m, l.method_len) else {
-                    continue;
-                };
-                if u64_at(&mb, l.m_klass) != k {
-                    continue;
-                }
-                let params = mb[l.m_argc as usize];
-                let param_types = read(mem, u64_at(&mb, l.m_params), params as usize * 8)
-                    .map(|p| {
-                        p.as_chunks::<8>()
-                            .0
-                            .iter()
-                            .map(|t| self.type_name(mem, u64::from_le_bytes(*t), 0).0)
-                            .collect()
-                    })
-                    .unwrap_or_else(|| vec!["?".into(); params as usize]);
-                methods.push(Method {
-                    name: self.cstr(mem, u64_at(&mb, l.m_name)),
-                    address: u64_at(&mb, 0),
-                    is_static: u16_at(&mb, l.m_flags) & METHOD_ATTRIBUTE_STATIC != 0,
-                    returns: self.type_name(mem, u64_at(&mb, l.m_return), 0).0,
-                    params,
-                    param_types,
-                });
-            }
-        }
+            None => self.metadata_methods(mem, k, &b).unwrap_or_default(),
+        };
         Some(Class {
             address: k,
             name: info.name.clone(),
@@ -980,6 +995,42 @@ impl Il2cpp {
             fields,
             methods,
         })
+    }
+
+    /// The class's own `MethodInfo`s (`b` its bytes), from its `methods` array; None
+    /// while IL2CPP has not set that array up although the class has methods.
+    pub(crate) fn method_infos(
+        &self,
+        mem: &dyn Memory,
+        k: u64,
+        b: &[u8],
+    ) -> Option<Vec<MethodInfo>> {
+        let l = self.layout;
+        let mp = u64_at(b, l.methods);
+        let mc = (u16_at(b, l.method_count) as usize).min(MAX_MEMBERS);
+        if mp == 0 && mc > 0 {
+            return None;
+        }
+        let Some(list) = mem.bytes(mp, mc * 8) else {
+            return Some(Vec::new());
+        };
+        Some(
+            list.as_chunks::<8>()
+                .0
+                .iter()
+                .filter_map(|w| {
+                    let mb = mem.bytes(u64::from_le_bytes(*w), l.method_len)?;
+                    (u64_at(&mb, l.m_klass) == k).then(|| MethodInfo {
+                        name: self.cstr(mem, u64_at(&mb, l.m_name)),
+                        code: u64_at(&mb, 0),
+                        flags: u16_at(&mb, l.m_flags),
+                        argc: mb[l.m_argc as usize],
+                        returns: u64_at(&mb, l.m_return),
+                        params: u64_at(&mb, l.m_params),
+                    })
+                })
+                .collect(),
+        )
     }
 
     /// The methods of class `k` (`b` its bytes) from the metadata's definitions, with their
@@ -996,23 +1047,22 @@ impl Il2cpp {
         {
             return None;
         }
-        let t = read(mem, td, self.typedef_len as usize)?;
+        let t = mem.bytes(td, self.typedef_len as usize)?;
         let fs = d.field_start();
         let start = u32_at(&t, fs + 4) as u64;
         let count = (u16_at(&t, fs + 32) as u64).min(MAX_MEMBERS as u64);
         if start + count > d.method_count {
             return None;
         }
-        let pointers = read_u64(mem, u64_at(b, l.class_image) + l.image_codegen)
-            .and_then(|cg| read(mem, cg, (l.codegen_pointers + 8) as usize))
+        let pointers = read_ptr(mem, u64_at(b, l.class_image) + l.image_codegen)
+            .and_then(|cg| mem.bytes(cg, (l.codegen_pointers + 8) as usize))
             .map(|cg| {
                 (
                     u32_at(&cg, l.codegen_count) as u64,
                     u64_at(&cg, l.codegen_pointers),
                 )
             });
-        let list = read(
-            mem,
+        let list = mem.bytes(
             d.methods + start * d.method_len,
             (count * d.method_len) as usize,
         )?;
@@ -1034,13 +1084,12 @@ impl Il2cpp {
                     let row = token & 0xff_ffff;
                     let address = pointers
                         .filter(|&(n, _)| (1..=n).contains(&row))
-                        .and_then(|(_, p)| read_u64(mem, p + (row - 1) * 8))
+                        .and_then(|(_, p)| read_ptr(mem, p + (row - 1) * 8))
                         .unwrap_or(0);
                     let first = u32_at(m, params_at) as u64;
                     let param_types = (first + argc as u64 <= d.param_count)
                         .then(|| {
-                            read(
-                                mem,
+                            mem.bytes(
                                 d.params + first * d.param_len,
                                 argc as usize * d.param_len as usize,
                             )
@@ -1072,7 +1121,7 @@ impl Il2cpp {
             return Some(m);
         }
         let d = self.defs?;
-        let all = read(mem, self.typedefs, self.count * self.typedef_len as usize)?;
+        let all = mem.bytes(self.typedefs, self.count * self.typedef_len as usize)?;
         let map = all
             .chunks_exact(self.typedef_len as usize)
             .filter_map(|t| {
@@ -1094,7 +1143,7 @@ impl Il2cpp {
         if let Some(&t) = self.cache.types.lock().unwrap().get(&ty) {
             return Some(t);
         }
-        let b = read(mem, ty, 12)?;
+        let b = mem.bytes(ty, 12)?;
         let t = (u64_at(&b, 0), u32_at(&b, 8));
         self.cache.types.lock().unwrap().insert(ty, t);
         Some(t)
@@ -1108,7 +1157,7 @@ impl Il2cpp {
 
     /// A metadata header section: its address and size.
     fn section(&self, mem: &dyn Memory, i: usize) -> Option<(u64, u64)> {
-        let b = read(mem, self.meta.0 + 8 + 12 * i as u64, 12)?;
+        let b = mem.bytes(self.meta.0 + 8 + 12 * i as u64, 12)?;
         Some((self.meta.0 + u32_at(&b, 0) as u64, u32_at(&b, 4) as u64))
     }
 
@@ -1118,7 +1167,7 @@ impl Il2cpp {
             return Some(d);
         }
         let (defaults, size) = self.section(mem, self.layout.defaults_section)?;
-        let table = read(mem, defaults, size as usize)?;
+        let table = mem.bytes(defaults, size as usize)?;
         let lookup = table
             .as_chunks::<12>()
             .0
@@ -1149,8 +1198,7 @@ impl Il2cpp {
         }
         let first = c.fields.iter().find(|f| !f.is_static)?;
         let (kind, _) = self.type_kind(mem, first.ty)?;
-        let d = read(
-            mem,
+        let d = mem.bytes(
             self.typedefs + index as u64 * self.typedef_len + self.layout.typedef_field_start,
             4,
         )?;
@@ -1164,8 +1212,9 @@ impl Il2cpp {
             .filter(|(_, f)| f.literal)
             .filter_map(|(i, f)| {
                 let at = *lookup.get(&((start + i as u64) as u32))?;
-                let blob =
-                    read(mem, data + at as u64, 9).or_else(|| read(mem, data + at as u64, 1))?;
+                let blob = mem
+                    .bytes(data + at as u64, 9)
+                    .or_else(|| mem.bytes(data + at as u64, 1))?;
                 Some((f.name.clone(), constant(kind, &blob)?))
             })
             .collect();
@@ -1201,13 +1250,13 @@ fn constant(kind: u8, b: &[u8]) -> Option<i64> {
         Some(u64::from_le_bytes(w))
     };
     Some(match kind {
-        0x02 | 0x05 => raw(1)? as i64,
-        0x04 => raw(1)? as u8 as i8 as i64,
-        0x03 | 0x07 => raw(2)? as i64,
-        0x06 => raw(2)? as u16 as i16 as i64,
-        0x09 => compressed(b)? as i64,
+        et::BOOLEAN | et::U1 => raw(1)? as i64,
+        et::I1 => raw(1)? as u8 as i8 as i64,
+        et::CHAR | et::U2 => raw(2)? as i64,
+        et::I2 => raw(2)? as u16 as i16 as i64,
+        et::U4 => compressed(b)? as i64,
         // Zig-zag: the low bit is the sign.
-        0x08 => {
+        et::I4 => {
             let u = compressed(b)?;
             if u == u32::MAX {
                 i32::MIN as i64
@@ -1217,7 +1266,7 @@ fn constant(kind: u8, b: &[u8]) -> Option<i64> {
                 (u >> 1) as i64
             }
         }
-        0x0a | 0x0b => raw(8)? as i64,
+        et::I8 | et::U8 => raw(8)? as i64,
         _ => return None,
     })
 }
@@ -1632,6 +1681,11 @@ pub mod fake_dict {
         put32(&mut h, rel(holder) + V39.static_size, 8);
         put32(&mut h, rel(holder) + V39.instance_size, 0x38);
         put32(&mut h, rel(list_k) + V39.instance_size, 0x20);
+        put32(&mut h, rel(dict) + V39.instance_size, 0x38);
+        // An array's header: its class, monitor, bounds and length.
+        for k in [arr, holders, vecs] {
+            put32(&mut h, rel(k) + V39.instance_size, 0x20);
+        }
         // Boss derives from Holder, with no fields of its own.
         put(&mut h, rel(boss) + V39.parent, holder);
         put32(&mut h, rel(boss) + V39.instance_size, 0x38);
@@ -1799,6 +1853,8 @@ pub mod fake_dict {
             put32(&mut h, rel(obj) + 0x2c, 9);
             put(&mut h, rel(entries), arr);
             put(&mut h, rel(entries) + 0x18, 7);
+            // An object's references lead to objects; the fake has no int[], any class does.
+            put(&mut h, rel(buckets), arr);
             put(&mut h, rel(buckets) + 0x18, 7);
             let e = rel(entries) + 0x20;
             for (i, (key, value, next)) in [(0u8, 10u32, -1i32), (7, 3, 0)].into_iter().enumerate()
@@ -1829,12 +1885,74 @@ pub mod fake_dict {
     }
 
     #[test]
+    fn free_entry_shadows_live_key() {
+        use crate::memory::Memory;
+        let (mem, ga) = game();
+        let il = Il2cpp::detect(&mem, &mem.regions().unwrap(), &ga).unwrap();
+        // .NET Core: a removed C stays in slot 0 (its key kept, since Kind holds no
+        // references) on the free list (next <= -2), A sits in slot 1 and C was added
+        // again in slot 2.
+        let e = HEAP + 0x1100 + 0x20;
+        mem.write_at(e, &7u32.to_le_bytes()).unwrap();
+        mem.write_at(e + 4, &(-2i32).to_le_bytes()).unwrap();
+        mem.write_at(e + 8, &[7]).unwrap();
+        mem.write_at(e + 12, &99u32.to_le_bytes()).unwrap();
+        // slot 1: live A = 10
+        mem.write_at(e + 16, &0u32.to_le_bytes()).unwrap();
+        mem.write_at(e + 20, &(-1i32).to_le_bytes()).unwrap();
+        mem.write_at(e + 24, &[0]).unwrap();
+        mem.write_at(e + 28, &10u32.to_le_bytes()).unwrap();
+        // slot 2: live C = 3
+        mem.write_at(e + 32, &7u32.to_le_bytes()).unwrap();
+        mem.write_at(e + 36, &(-1i32).to_le_bytes()).unwrap();
+        mem.write_at(e + 40, &[7]).unwrap();
+        mem.write_at(e + 44, &3u32.to_le_bytes()).unwrap();
+        mem.write_at(DICT + 0x20, &3u32.to_le_bytes()).unwrap();
+        mem.write_at(DICT + 0x28, &1u32.to_le_bytes()).unwrap();
+        let d = il.dict(&mem, DICT).unwrap();
+        let i = d.find_key(&mem, "C").unwrap();
+        assert_eq!(
+            i, 2,
+            "the live entry, not the free slot holding a stale key"
+        );
+        assert_eq!(d.live_count(), 2);
+        assert_eq!(d.key_set(&d.entries(&mem).unwrap()).len(), 2);
+    }
+
+    #[test]
+    fn a_list_counts_no_more_than_its_array_holds() {
+        use crate::memory::Memory;
+        let (mem, ga) = game();
+        let il = Il2cpp::detect(&mem, &mem.regions().unwrap(), &ga).unwrap();
+        let list = HEAP + 0x4000;
+        assert_eq!(il.list_parts(&mem, list).map(|p| p.count), Some(2));
+        mem.write_at(list + 0x18, &5u32.to_le_bytes()).unwrap();
+        assert!(il.list_parts(&mem, list).is_none(), "room for 4");
+    }
+
+    #[test]
+    fn large_tables_are_read_up_to_their_own_limit() {
+        use crate::memory::Memory;
+        let (mem, ga) = game();
+        let il = Il2cpp::detect(&mem, &mem.regions().unwrap(), &ga).unwrap();
+        let n = super::dict::MAX_ENTRIES as u64 + 1;
+        mem.write_at(HEAP + 0x1100 + 0x18, &n.to_le_bytes())
+            .unwrap();
+        let e = il.dict(&mem, DICT).unwrap_err();
+        assert!(e.contains("more than"), "{e}");
+        assert_eq!(
+            il.dict_up_to(&mem, DICT, 1 << 20).unwrap().st.capacity,
+            n as usize
+        );
+    }
+
+    #[test]
     fn reads_a_dictionary_keyed_by_an_enum() {
         let (mem, ga) = game();
         let il = Il2cpp::detect(&mem, &mem.regions().unwrap(), &ga).unwrap();
         let d = il.dict(&mem, DICT).unwrap();
         assert_eq!(d.name, "Dictionary<Kind, uint>");
-        assert_eq!((d.count, d.capacity, d.entry_size), (2, 7, 16));
+        assert_eq!((d.st.count, d.st.capacity, d.entry_size), (2, 7, 16));
         let k = &d.key.parts[0];
         assert_eq!(
             k.choices,
@@ -1894,8 +2012,10 @@ pub mod fake_dict {
         use crate::location::{Base, Location};
         struct R;
         impl Roots for R {
-            fn class_index(&self, name: &str) -> Option<usize> {
-                (name == "Holder").then_some(4)
+            fn class_index(&self, name: &str) -> Result<usize, String> {
+                (name == "Holder")
+                    .then_some(4)
+                    .ok_or_else(|| format!("no class {name}"))
             }
             fn asset(&self, key: &str) -> Result<Slot, String> {
                 Err(format!("no asset {key}"))
@@ -2076,7 +2196,7 @@ mod tests {
         let (mem, regions, ga) = game();
         let il = Il2cpp::detect(&mem, &regions, &ga).unwrap();
         let k = il.class_ptr(&mem, 0).unwrap();
-        let fields = read_u64(&mem, k + V39.fields).unwrap();
+        let fields = read_ptr(&mem, k + V39.fields).unwrap();
         // The class is in the table, its fields not set up yet.
         mem.write_at(k + V39.fields, &0u64.to_le_bytes()).unwrap();
         assert!(il.field_of(&mem, k, "hp").is_none());
@@ -2107,11 +2227,11 @@ mod tests {
         let (mem, regions, _) = game();
         let meta = metadata_region(&regions).unwrap();
         let typedefs = {
-            let b = read(&mem, meta.0 + 8 + 12 * 19, 4).unwrap();
+            let b = mem.bytes(meta.0 + 8 + 12 * 19, 4).unwrap();
             meta.0 + u32_at(&b, 0) as u64
         };
         let strings = {
-            let b = read(&mem, meta.0 + 8 + 12 * 2, 4).unwrap();
+            let b = mem.bytes(meta.0 + 8 + 12 * 2, 4).unwrap();
             meta.0 + u32_at(&b, 0) as u64
         };
         let il = Il2cpp {

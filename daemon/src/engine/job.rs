@@ -225,7 +225,7 @@ impl Engine {
 
     /// Starts `job` on its own thread: `run` gets `data` and the guard that ends the job.
     /// `st` must have checked that no job runs. If the thread cannot start, the job is
-    /// cleared and `restore` gets `data` back under the same lock.
+    /// cleared and `restore` gets `data` back under the same lock. Returns the job's id.
     pub(super) fn spawn_job<D: Send + 'static>(
         self: &Arc<Self>,
         mut st: MutexGuard<'_, State>,
@@ -233,9 +233,14 @@ impl Engine {
         data: D,
         run: impl FnOnce(&Engine, D, JobGuard<'_>) + Send + 'static,
         restore: impl FnOnce(&mut State, D),
-    ) -> Result<()> {
+    ) -> Result<u64> {
+        if let Err(e) = st.open() {
+            restore(&mut st, data);
+            return Err(e);
+        }
         st.job = Some(job);
         st.job_id += 1;
+        let id = st.job_id;
         self.progress.start();
         drop(st);
         // Shared with the thread, so a failed spawn hands the data back.
@@ -263,7 +268,7 @@ impl Engine {
             }
             return Err(Error::Failed(format!("starting the {}: {e}", job.name())));
         }
-        Ok(())
+        Ok(id)
     }
 }
 
@@ -294,15 +299,16 @@ mod tests {
     fn wait_job_returns_when_the_job_ends() {
         let e = engine();
         let st = e.lock();
-        e.spawn_job(
-            st,
-            Job::Scan { tab: 1, file: None },
-            (),
-            |_, (), _guard| std::thread::sleep(std::time::Duration::from_millis(50)),
-            |_, ()| {},
-        )
-        .unwrap();
-        let id = e.running_job().expect("the job runs");
+        let id = e
+            .spawn_job(
+                st,
+                Job::Scan { tab: 1, file: None },
+                (),
+                |_, (), _guard| std::thread::sleep(std::time::Duration::from_millis(50)),
+                |_, ()| {},
+            )
+            .unwrap();
+        assert_eq!(e.running_job(), Some(id));
         assert!(!e.wait_job(id, std::time::Duration::from_millis(1)));
         assert!(e.wait_job(id, std::time::Duration::from_secs(5)));
         assert_eq!(e.running_job(), None);
@@ -322,6 +328,41 @@ mod tests {
         .unwrap();
         wait_idle(&e);
         assert!(e.lock().idle().is_ok());
+    }
+
+    #[test]
+    fn nothing_starts_once_shutting_down() {
+        let e = engine();
+        let st = e.lock();
+        let id = e
+            .spawn_job(
+                st,
+                Job::Scan { tab: 1, file: None },
+                (),
+                |e, (), _guard| {
+                    while !e.progress.cancelled() {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                },
+                |_, ()| {},
+            )
+            .unwrap();
+        e.shutdown();
+        assert!(e.wait_job(id, std::time::Duration::from_secs(5)));
+        let conflict =
+            |r: Result<u64>| matches!(r, Err(Error::Conflict(m)) if m.contains("stopping"));
+        let mut restored = false;
+        let st = e.lock();
+        assert!(conflict(e.spawn_job(
+            st,
+            Job::Preset,
+            (),
+            |_, (), _| {},
+            |_, ()| restored = true
+        )));
+        assert!(restored);
+        assert!(matches!(e.attach(1), Err(Error::Conflict(_))));
+        assert!(matches!(e.set_paused(true), Err(Error::Conflict(_))));
     }
 
     #[test]

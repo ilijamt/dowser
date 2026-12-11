@@ -18,6 +18,8 @@ pub struct ProcInfo {
 pub trait Host: Send + Sync {
     /// Attachable processes, newest PID first.
     fn processes(&self) -> io::Result<Vec<ProcInfo>>;
+    /// A process's memory. `NotFound`: no such process; `InvalidInput`: one that may not
+    /// be attached to (the message says why); anything else is the OS failing.
     fn open(&self, pid: i32) -> io::Result<Arc<dyn Memory>>;
 }
 

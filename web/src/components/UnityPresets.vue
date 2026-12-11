@@ -5,17 +5,19 @@ import InputText from 'openvue/inputtext'
 import Menu from 'openvue/menu'
 import type { MenuItem } from 'openvue/menuitem'
 import Message from 'openvue/message'
-import ProgressBar from 'openvue/progressbar'
 import { api, errorText, type Preset } from '../api'
 import { unityApi, type AssetRef, type GameAsset } from '../api/unity'
 import { ask } from '../composables/ask'
 import { everyCopy } from '../composables/copies'
 import { useGuard } from '../composables/guard'
+import { useRowMenu } from '../composables/rowMenu'
+import { useStoredFlag } from '../composables/storedFlag'
 import { usePending } from '../composables/pending'
 import { useDaemonStore } from '../stores/daemon'
 import { useUnityStore } from '../stores/unity'
 import { useWatchStore } from '../stores/watch'
 import ErrorNote from './ErrorNote.vue'
+import JobBar from './JobBar.vue'
 import UnityAssetPicker from './UnityAssetPicker.vue'
 import { count } from '../format'
 
@@ -26,14 +28,11 @@ const w = useWatchStore()
 const daemon = useDaemonStore()
 const unity = useUnityStore()
 const { busy, run } = usePending()
-const { confirm, undoable } = useGuard()
+const { confirm } = useGuard()
 
 const open = ref<string | null>(null)
 // Folded, the card starts with the browser; remembered.
-const FOLD_KEY = 'dowser.presetsFolded'
-const folded = ref(localStorage.getItem(FOLD_KEY) === '1')
-watch(folded, (f) => localStorage.setItem(FOLD_KEY, f ? '1' : '0'))
-const result = ref<{ name: string; text: string; failed: { path: string; error: string }[] } | null>(null)
+const folded = useStoredFlag('dowser.presetsFolded')
 /** Input values typed before, offered again next time. */
 const lastInputs: Record<string, string> = {}
 const editing = ref<{ name: string; i: number; path: string; value: string } | null>(null)
@@ -108,7 +107,6 @@ watch(pickerOpen, (o) => {
 })
 
 async function apply(p: Preset) {
-  result.value = null
   const copies = everyCopy.value
   // One question per input; Cancel anywhere aborts before anything is written.
   const inputs: Record<string, string> = {}
@@ -132,57 +130,12 @@ async function apply(p: Preset) {
     inputs[name] = v.trim()
   }
   Object.assign(lastInputs, inputs)
-  await run(`apply${p.name}`, async () => {
-    if (!(await unity.applyPreset(p.name, copies, inputs))) return
-    applying.value = { name: p.name, total: p.edits.length, copies }
-    // Short presets can end before status ever shows the job.
-    if (daemon.job !== 'preset') await finish()
-  })
+  await run(`apply${p.name}`, () => unity.applyPreset(p.name, p.edits.length, copies, inputs))
 }
 
-// The preset being applied (a background job): progress while it runs, the outcome after.
-const applying = ref<{ name: string; total: number; copies: boolean } | null>(null)
-const running = computed(() => !!applying.value && daemon.job === 'preset')
-const done = computed(() => (applying.value ? Math.round(daemon.progress * applying.value.total) : 0))
-watch(
-  () => daemon.job,
-  (j, was) => {
-    if (was === 'preset' && j !== 'preset') void finish()
-  },
-)
-
-async function finish() {
-  const a = applying.value
-  if (!a) return
-  applying.value = null
-  const r = await unity.call(() => unityApi.presetRun(a.name), 'presets')
-  if (!r) return
-  const ok = r.items.filter((x) => x.changed !== undefined)
-  const objects = ok.reduce((n, x) => n + (x.changed ?? 0), 0)
-  // Undo writes back what each edit replaced, last first.
-  const back = ok.filter((x) => x.previous !== undefined).reverse()
-  if (back.length) {
-    undoable(`Applied ${a.name}: ${count(back.length, 'value')} written.`, async () => {
-      const failed: { path: string; error: string }[] = []
-      for (const x of back) {
-        try {
-          await unityApi.write(x.path, x.previous!, a.copies)
-        } catch (e) {
-          failed.push({ path: x.path, error: errorText(e) })
-        }
-      }
-      result.value = { name: a.name, text: `${a.name}: put back ${back.length - failed.length} of ${back.length}.`, failed }
-    })
-  }
-  const copiesNote = objects > ok.length ? ` (${objects} objects with copies)` : ''
-  result.value = {
-    name: a.name,
-    text: r.stopped
-      ? `${a.name}: stopped after ${r.items.length} of ${r.total} edits, ${ok.length} written${copiesNote}. The edits already written stay written.`
-      : `${a.name}: ${ok.length} of ${r.total} written${copiesNote}.`,
-    failed: r.items.filter((x) => x.error).map((x) => ({ path: x.path, error: x.error! })),
-  }
-}
+// Progress while a preset applies (status `job`); its outcome after, from the store.
+const running = computed(() => !!unity.applying && daemon.job === 'preset')
+const done = computed(() => (unity.applying ? Math.round(daemon.progress * unity.applying.total) : 0))
 
 function removePreset(ev: Event | HTMLElement, p: Preset) {
   confirm(ev, `Delete the preset ${p.name} (${p.edits.length} edits)?`, 'Delete', async () => {
@@ -192,18 +145,10 @@ function removePreset(ev: Event | HTMLElement, p: Preset) {
 }
 
 // A preset's other actions in one menu, as address list entries have; Apply stays in view.
-const menu = ref<InstanceType<typeof Menu> | null>(null)
-const menuFor = ref<Preset | null>(null)
-const menuOpen = ref(false)
-// The "…" button that opened it: Delete asks next to it (the menu item is gone by then).
-let menuButton: HTMLElement | null = null
-function openMenu(e: Event, p: Preset) {
-  const same = menuOpen.value && menuFor.value?.name === p.name
-  menuFor.value = p
-  menuButton = e.currentTarget as HTMLElement
-  if (same) menu.value?.hide()
-  else menu.value?.show(e)
-}
+// Delete asks next to the "…" button that opened it (the menu item is gone by then).
+const { row: menuFor, shown: menuOpen, isOpen: menuOpenFor, open: openMenu, confirmLater } = useRowMenu<Preset>(
+  (p) => p.name,
+)
 const menuItems = computed<MenuItem[]>(() => {
   const p = menuFor.value
   if (!p) return []
@@ -212,7 +157,7 @@ const menuItems = computed<MenuItem[]>(() => {
     { label: rec ? 'Stop recording' : 'Record', command: () => toggleRecord(p) },
     { label: open.value === p.name ? 'Hide edits' : 'Show edits', command: () => (open.value = open.value === p.name ? null : p.name) },
     { separator: true },
-    { label: 'Delete…', class: 'danger', command: () => menuButton && removePreset(menuButton, p) },
+    { label: 'Delete…', class: 'danger', command: () => confirmLater(p, (at) => removePreset(at, p)) },
   ]
 })
 
@@ -293,7 +238,7 @@ const editCount = (n: number) => count(n, 'edit')
             @click="apply(p)"
           />
           <Button
-            v-if="running && applying?.name === p.name"
+            v-if="running && unity.applying?.name === p.name"
             label="Stop"
             size="small"
             severity="danger"
@@ -309,7 +254,7 @@ const editCount = (n: number) => count(n, 'edit')
             class="more"
             :aria-label="`Actions for ${p.name}`"
             aria-haspopup="menu"
-            :aria-expanded="menuOpen && menuFor?.name === p.name"
+            :aria-expanded="menuOpenFor(p)"
             title="Record, show its edits, delete"
             @click="openMenu($event, p)"
           >
@@ -388,19 +333,17 @@ const editCount = (n: number) => count(n, 'edit')
         </ol>
       </li>
     </ul>
-    <div v-if="running && applying" class="progress">
-      <ProgressBar
-        :value="(done / Math.max(applying.total, 1)) * 100"
-        :show-value="false"
-        class="bar"
-        :aria-label="`Applying ${applying.name}`"
-      />
-      <span role="status" class="small">Applying {{ applying.name }}: {{ done }} of {{ editCount(applying.total) }}</span>
-    </div>
-    <div v-else-if="result" role="status" class="small">
-      <p>{{ result.text }}</p>
-      <ul v-if="result.failed.length" class="failed">
-        <li v-for="f in result.failed" :key="f.path"><span class="mono">{{ f.path }}</span>: {{ f.error }}</li>
+    <JobBar
+      v-if="running && unity.applying"
+      kind="preset"
+      class="small"
+      :label="`Applying ${unity.applying.name}`"
+      :text="`Applying ${unity.applying.name}: ${done} of ${editCount(unity.applying.total)}`"
+    />
+    <div v-else-if="unity.presetResult" role="status" class="small">
+      <p>{{ unity.presetResult.text }}</p>
+      <ul v-if="unity.presetResult.failed.length" class="failed">
+        <li v-for="f in unity.presetResult.failed" :key="f.path"><span class="mono">{{ f.path }}</span>: {{ f.error }}</li>
       </ul>
     </div>
     <ErrorNote at="presets" />
@@ -475,15 +418,6 @@ h3 {
 }
 .name {
   font-weight: 600;
-}
-.progress {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-}
-.bar {
-  flex: 0 0 8rem;
-  height: 0.4rem;
 }
 .fold {
   display: inline-flex;

@@ -155,17 +155,6 @@ async fn unity_dictionary() {
         .call(
             "POST",
             "/api/unity/dict",
-            Some(edit("set", "C", Some("4"), false)),
-        )
-        .await;
-    assert_eq!(
-        (s, v),
-        (StatusCode::OK, json!({"changed": 1, "previous": ["3"]}))
-    );
-    let (s, v) = t
-        .call(
-            "POST",
-            "/api/unity/dict",
             Some(edit("add", "B", Some("1"), true)),
         )
         .await;
@@ -173,6 +162,17 @@ async fn unity_dictionary() {
         (s, v),
         (StatusCode::OK, json!({"changed": 2})),
         "the copy too"
+    );
+    let (s, v) = t
+        .call(
+            "POST",
+            "/api/unity/dict",
+            Some(edit("set", "C", Some("4"), false)),
+        )
+        .await;
+    assert_eq!(
+        (s, v),
+        (StatusCode::OK, json!({"changed": 1, "previous": ["3"]}))
     );
     let (_, v) = t.call("GET", at, None).await;
     assert_eq!(v["count"], 3);
@@ -527,6 +527,36 @@ static FAKE_ASSETS: crate::engines::AssetEngine = crate::engines::AssetEngine {
     detect: fake_assets,
 };
 
+/// An asset engine that finds its assets only once Holder's Pos.x reads 99.
+static LATE_ASSETS: crate::engines::AssetEngine = crate::engines::AssetEngine {
+    feature: Feature::Quantum,
+    classes: &[],
+    detect: |g| {
+        use crate::il2cpp::MemExt;
+        if g.mem.u32_at(crate::il2cpp::fake_dict::HOLDER + 0x20) != Some(99) {
+            return Err("no assets yet".into());
+        }
+        fake_assets(g)
+    },
+};
+
+#[tokio::test]
+async fn asset_detection_is_tried_again() {
+    use crate::il2cpp::fake_dict::{HOLDER, game};
+    let (mem, _) = game();
+    let t = setup_with(mem);
+    t.engine.set_asset_engines(vec![&LATE_ASSETS]);
+    t.attach().await;
+    let kinds = async || t.call("GET", "/api/unity/assets/kinds", None).await;
+    let (s, v) = kinds().await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    t.mem.write_at(HOLDER + 0x20, &99u32.to_le_bytes()).unwrap();
+    assert_eq!(kinds().await.0, StatusCode::BAD_REQUEST, "kept for a while");
+    t.engine.age_asset_detection();
+    let (s, v) = kinds().await;
+    assert_eq!((s, &v["total"]), (StatusCode::OK, &json!(3)), "{v}");
+}
+
 #[tokio::test]
 async fn unity_asset_and_object_roots() {
     use crate::il2cpp::fake_dict::{BOSS, HOLDER, HOLDER_COPY, game};
@@ -773,11 +803,12 @@ async fn unity_engine_fixed_written_as_shown() {
     let t = setup_with(mem);
     t.engine.set_asset_engines(vec![&FIXED_ASSETS]);
     t.attach().await;
+    // The path as typed, with a space after it.
     let write = async |value: &str| {
         t.call(
             "POST",
             "/api/unity/browse",
-            Some(json!({"path": "@0x801900.Pos", "value": value})),
+            Some(json!({"path": "@0x801900.Pos ", "value": value})),
         )
         .await
     };
@@ -794,4 +825,102 @@ async fn unity_engine_fixed_written_as_shown() {
     assert_eq!(v["value"], "40", "2.5 × 16: {v}");
     let (s, v) = write("ten").await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+}
+
+#[tokio::test]
+async fn dict_copies_overwrite_differing_values() {
+    use crate::il2cpp::fake_dict::{COPY, game};
+    let (mem, _) = game();
+    // An unrelated dictionary of the same type and keys (a price table): C = 50.
+    mem.write_at(COPY + 0x100 + 0x20 + 16 + 12, &50u32.to_le_bytes())
+        .unwrap();
+    let t = setup_with(mem);
+    t.attach().await;
+    let edit = json!({"path": "0x801800", "action": "set", "key": ["C"], "value": ["7"],
+                      "copies": true});
+    let (s, v) = t.call("POST", "/api/unity/dict", Some(edit)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let copy = t
+        .call(
+            "GET",
+            &format!(
+                "/api/memory?address=0x{:x}&length=4",
+                COPY + 0x100 + 0x20 + 16 + 12
+            ),
+            None,
+        )
+        .await
+        .1;
+    assert_eq!(
+        copy["data"], "32000000",
+        "a dictionary holding another value is no copy"
+    );
+    // Adding takes every entry alike: C is 7 here, 50 there.
+    let add = json!({"path": "0x801800", "action": "add", "key": ["B"], "value": ["1"],
+                     "copies": true});
+    let (s, v) = t.call("POST", "/api/unity/dict", Some(add)).await;
+    assert_eq!((s, &v["changed"]), (StatusCode::OK, &json!(1)), "{v}");
+}
+
+#[tokio::test]
+async fn copies_count_only_those_holding_the_value() {
+    use crate::il2cpp::fake::HEAP;
+    use crate::il2cpp::fake_dict::{HOLDER, HOLDER_COPY, game};
+    let (mem, _) = game();
+    // Pos reads as a pointer in both objects, so they are copies; its x differs.
+    mem.write_at(HOLDER + 0x20, &(HEAP + 0x100).to_le_bytes())
+        .unwrap();
+    mem.write_at(HOLDER_COPY + 0x20, &(HEAP + 0x200).to_le_bytes())
+        .unwrap();
+    let t = setup_with(mem);
+    t.attach().await;
+    let count = async |p: &str| {
+        let (s, v) = t
+            .call("GET", &format!("/api/unity/copies?path={p}"), None)
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v["count"].as_u64()
+    };
+    assert_eq!(
+        count("Holder::Instance.Pos.x").await,
+        Some(1),
+        "as a write picks"
+    );
+    assert_eq!(count("Holder::Instance.Pos.y").await, Some(2), "the same y");
+}
+
+#[tokio::test]
+async fn copies_are_objects() {
+    use crate::il2cpp::fake_dict::{DECOY, HOLDER, game};
+    let (mem, _) = game();
+    // The holder's bytes again, where the monitor word holds a class: no object.
+    let mut b = crate::il2cpp::MemExt::bytes(&mem, HOLDER, 0x38).unwrap();
+    b.copy_within(..8, 8);
+    mem.write_at(DECOY, &b).unwrap();
+    let t = setup_with(mem);
+    t.attach().await;
+    let (s, v) = t
+        .call("GET", "/api/unity/copies?path=Holder::Instance.Pos.y", None)
+        .await;
+    assert_eq!((s, v["count"].as_u64()), (StatusCode::OK, Some(2)), "{v}");
+}
+
+#[tokio::test]
+async fn a_class_not_loaded_yet_is_a_conflict() {
+    use crate::il2cpp::fake::HEAP;
+    let (mem, _) = crate::il2cpp::fake_dict::game();
+    let t = setup_with(mem);
+    t.attach().await;
+    // Holder's place in the class table, as before the game first uses it.
+    t.mem.write_at(HEAP + 8 * 4, &0u64.to_le_bytes()).unwrap();
+    let (s, v) = t
+        .call("GET", "/api/unity/browse?path=Holder::Instance", None)
+        .await;
+    assert_eq!(
+        (s, &v["code"]),
+        (StatusCode::CONFLICT, &json!("conflict")),
+        "{v}"
+    );
+    let (s, _) = t.call("GET", "/api/unity/classes/Holder", None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
 }

@@ -155,13 +155,6 @@ fn key(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter()
-        .map(|x| format!("{x:02x}"))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 fn matches(hay: &[u8], pat: &[u8], mask: &[u8]) -> bool {
     hay.len() >= pat.len()
         && pat
@@ -527,7 +520,7 @@ pub fn resolve_at(
                 let found = if buf.is_empty() {
                     "unreadable memory".to_string()
                 } else {
-                    hex(&buf)
+                    crate::value::hex_bytes(&buf, " ")
                 };
                 return err(*line, format!("assert failed at {at:#x}: found {found}"));
             }

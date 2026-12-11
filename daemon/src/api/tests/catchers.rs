@@ -80,6 +80,16 @@ async fn catcher_refusals() {
     let (s, v) = t.call("POST", "/api/vars/obj/install", None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(v["error"].as_str().unwrap().contains("system call"), "{v}");
+    // A job holds ptrace, but redefining a catcher that is not installed needs none.
+    let body = json!({"address": "0x1300", "kind": "write", "seconds": 10});
+    let (s, _) = t.call("POST", "/api/trace", Some(body)).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let (s, v) = t
+        .call("PUT", "/api/vars/obj", define("Game.exe+0x201"))
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    t.call("POST", "/api/stop", None).await;
+    t.wait_idle().await;
     // The refusal took no page: the only spare one is still there for the next install.
     t.call("PUT", "/api/vars/obj", define("Game.exe+0x300"))
         .await;
@@ -91,6 +101,9 @@ async fn catcher_refusals() {
         .await;
     let (s, _) = t.call("POST", "/api/vars/obj/uninstall", None).await;
     assert_eq!(s, StatusCode::CONFLICT);
+    // Asking to install what is installed needs no ptrace: answered while paused too.
+    let (s, _) = t.call("POST", "/api/vars/obj/install", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
     let (s, _) = t
         .call("PUT", "/api/vars/obj", define("Game.exe+0x200"))
         .await;
@@ -230,6 +243,26 @@ async fn pointer_catcher_hooks_and_restores_the_code() {
     assert_eq!(v[0]["catch"]["installed"], false);
     assert_eq!(v[0]["catch"]["code"], "Game.exe+0x200");
 
+    // Paused with a hook in, loading is refused before any catcher is dropped.
+    t.call(
+        "PUT",
+        "/api/vars/aaa",
+        Some(json!({"catch": {"code": "Game.exe+0x300", "register": "rax"}})),
+    )
+    .await;
+    t.call("POST", "/api/vars/obj/install", None).await;
+    t.call("POST", "/api/pause", Some(json!({"paused": true})))
+        .await;
+    let (s, v) = t
+        .call("POST", "/api/files/watch/load", Some(json!({"name": "c"})))
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (_, v) = t.call("GET", "/api/vars", None).await;
+    assert_eq!(v.as_array().unwrap().len(), 2, "{v}");
+    t.call("POST", "/api/pause", Some(json!({"paused": false})))
+        .await;
+    t.call("DELETE", "/api/vars/aaa", None).await;
+
     // Detach restores the code too.
     t.call("POST", "/api/vars/obj/install", None).await;
     assert_eq!(read(0x1200, 1), [0xe9]);
@@ -315,5 +348,39 @@ async fn find_what_writes_names_code_a_hook_moved() {
     assert_eq!(
         it["moved"],
         json!({"var": "obj", "address": "0x1200", "static": "Game.exe+0x200"})
+    );
+}
+
+#[cfg(feature = "debugger")]
+#[tokio::test]
+async fn hooks_side_by_side() {
+    const PAGE: u64 = 0x40000;
+    // Two movable runs of 5 bytes, one right after the other.
+    let mut image = pe_image(0x1000, &[]);
+    image[0x300..0x30b].copy_from_slice(&[
+        0x89, 0x68, 0x44, 0x89, 0xd8, 0x89, 0x68, 0x44, 0x89, 0xd8, 0xc3,
+    ]);
+    let t = setup_with(
+        FakeMemory::new()
+            .with_file(0x1000, image, "/games/Game.exe")
+            .with_spare_page(PAGE)
+            .with_spare_page(PAGE + 0x1000),
+    );
+    t.attach().await;
+    let define = |code: &'static str| Some(json!({"catch": {"code": code, "register": "rax"}}));
+    t.call("PUT", "/api/vars/b", define("Game.exe+0x305")).await;
+    let (s, v) = t.call("POST", "/api/vars/b/install", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    // The bytes a hook takes are checked, not the most it could take.
+    t.call("PUT", "/api/vars/a", define("Game.exe+0x300")).await;
+    let (s, v) = t.call("POST", "/api/vars/a/install", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    // Over the other's patch: named as such.
+    t.call("PUT", "/api/vars/c", define("Game.exe+0x303")).await;
+    let (s, v) = t.call("POST", "/api/vars/c/install", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(
+        v["error"].as_str().unwrap().contains("already hooks"),
+        "{v}"
     );
 }

@@ -124,7 +124,7 @@ async function save() {
 
       <div class="field">
         <label for="loc-label">Description</label>
-        <InputText id="loc-label" v-model="label" autocomplete="off" />
+        <InputText id="loc-label" v-model="label" maxlength="256" autocomplete="off" />
       </div>
 
       <div class="field">

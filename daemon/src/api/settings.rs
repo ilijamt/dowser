@@ -12,7 +12,7 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use super::{ApiError, ApiResult, App, Body};
+use super::{ApiError, ApiResult, App, Body, blocking};
 use crate::settings::{self, Changed, Env, Settings, Store};
 
 pub fn routes() -> OpenApiRouter<App> {
@@ -21,22 +21,14 @@ pub fn routes() -> OpenApiRouter<App> {
         .routes(routes!(generate_password))
 }
 
-/// The API's names of the settings file's keys. `enabled` is not here: switching dowserd
-/// on and off is the Decky plugin starting it.
-const KEYS: &[(&str, &str)] = &[
-    ("port", "port"),
-    ("listen", "listen"),
-    ("password", "password"),
-    ("requirePassword", "require_password"),
-    ("allUsers", "all_users"),
-    ("workers", "workers"),
-    ("debugger", "debugger"),
-    ("mcp", "mcp"),
-    ("mcpInject", "mcp_inject"),
-    ("repos", "repos"),
-    ("repoToken", "repo_token"),
-    ("hidden", "hidden"),
-];
+/// The file key a change names in the API (`settings::api_name`). `enabled` is never one:
+/// switching dowserd on and off is the Decky plugin starting it.
+fn file_key(api: &str) -> Option<&'static str> {
+    settings::KEYS
+        .iter()
+        .copied()
+        .find(|&k| k != "enabled" && settings::api_name(k) == api)
+}
 
 /// The settings, without the password and the upload token.
 #[derive(Serialize, ToSchema)]
@@ -171,16 +163,11 @@ fn io_error(e: std::io::Error) -> ApiError {
 /// Runs a change off the async workers and logs it by key, never by value.
 async fn change(
     app: &App,
-    keys: Vec<&'static str>,
+    keys: Vec<String>,
     f: impl FnOnce(&mut Settings, &Env) -> Result<(), String> + Send + 'static,
 ) -> ApiResult<(Changed, Env)> {
     let store = store(app)?;
-    let (r, env) = tokio::task::spawn_blocking(move || {
-        let r = store.change(f);
-        (r, store.env())
-    })
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "failed", e.to_string()))?;
+    let (r, env) = blocking(move || (store.change(f), store.env())).await?;
     let c = r.map_err(|e| match e {
         Ok(msg) => ApiError::bad_request(msg),
         Err(e) => io_error(e),
@@ -214,9 +201,7 @@ fn saved(c: Changed, env: &Env, password: Option<String>) -> Saved {
 #[utoipa::path(get, path = "/settings", responses((status = 200, body = View)))]
 async fn get_settings(State(app): State<App>) -> ApiResult<Json<View>> {
     let store = store(&app)?;
-    let (s, env) = tokio::task::spawn_blocking(move || (store.load(), store.env()))
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "failed", e.to_string()))?;
+    let (s, env) = blocking(move || (store.load(), store.env())).await?;
     Ok(Json(View::new(&s.map_err(io_error)?, &env)))
 }
 
@@ -237,10 +222,10 @@ async fn put_settings(
     let mut keys = Vec::new();
     let mut errors = Vec::new();
     for (k, v) in patch {
-        match KEYS.iter().find(|(api, _)| *api == k) {
-            Some((api, file)) => {
-                keys.push(*api);
-                changes.push((*api, *file, v));
+        match file_key(&k) {
+            Some(file) => {
+                changes.push((file, v));
+                keys.push(k);
             }
             None if k == "enabled" => {
                 errors.push("enabled: switched on and off in the Decky panel".to_string())
@@ -252,19 +237,11 @@ async fn put_settings(
         return Err(ApiError::bad_request(errors.join("; ")));
     }
     let (c, env) = change(&app, keys, move |s, env| {
-        // As `Settings::patch`, naming the keys as the API does.
-        let mut next = s.clone();
-        let errors: Vec<String> = changes
-            .iter()
-            .filter_map(|(api, file, v)| {
-                next.set(file, v, env).err().map(|e| format!("{api}: {e}"))
-            })
-            .collect();
-        if !errors.is_empty() {
-            return Err(errors.join("; "));
-        }
-        *s = next;
-        Ok(())
+        s.patch_as(
+            changes.iter().map(|(k, v)| (*k, v)),
+            env,
+            settings::api_name,
+        )
     })
     .await?;
     Ok(Json(saved(c, &env, None)))
@@ -279,10 +256,36 @@ async fn put_settings(
 async fn generate_password(State(app): State<App>) -> ApiResult<Json<Saved>> {
     let password = settings::new_password().map_err(io_error)?;
     let p = password.clone();
-    let (c, env) = change(&app, vec!["password"], move |s, _| {
+    let (c, env) = change(&app, vec!["password".into()], move |s, _| {
         s.password = p;
         Ok(())
     })
     .await?;
     Ok(Json(saved(c, &env, Some(password))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_documents_every_key_by_its_api_name() {
+        let schema = serde_json::to_value(<Patch as utoipa::PartialSchema>::schema()).unwrap();
+        let mut documented: Vec<&str> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut keys: Vec<String> = settings::KEYS
+            .iter()
+            .filter_map(|k| file_key(&settings::api_name(k)).map(settings::api_name))
+            .collect();
+        documented.sort();
+        keys.sort();
+        assert_eq!(documented, keys);
+        assert_eq!(file_key("requirePassword"), Some("require_password"));
+        assert_eq!(file_key("enabled"), None);
+        assert_eq!(file_key("require_password"), None);
+    }
 }

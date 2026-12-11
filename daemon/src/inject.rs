@@ -113,6 +113,9 @@ pub struct Hook {
     pub patch: Vec<u8>,
     /// The stub, written at `page + STUB`.
     pub stub: Vec<u8>,
+    /// Each stolen instruction's address in the stub and in the game's code (those the
+    /// encoder rewrote, a short branch made long, are left out).
+    pub moved: Vec<(u64, u64)>,
 }
 
 /// The instructions a hook at `at` moves into its stub, checked to be movable.
@@ -175,6 +178,18 @@ pub fn steal(code: &[u8], at: u64) -> Result<Stolen, String> {
                 ins.ip()
             ));
         }
+        // Control flow that leaves before the last instruction: the bytes after it may be
+        // another function's, which the patch would overwrite.
+        if matches!(
+            ins.flow_control(),
+            FlowControl::Return | FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
+        ) && i + 1 < stolen.len()
+        {
+            return Err(format!(
+                "the code leaves at 0x{:x}, within the 5 bytes a hook needs",
+                ins.ip()
+            ));
+        }
     }
     Ok(Stolen {
         at,
@@ -203,15 +218,22 @@ impl Stolen {
         let stub_at = page + STUB;
         let back = Instruction::with_branch(Code::Jmp_rel32_64, end).map_err(|e| e.to_string())?;
         let mut list = store(page, reg, stub_at, cond)?;
-        list.extend(ins);
+        let first = list.len();
+        list.extend(&ins);
         list.push(back);
-        let stub = BlockEncoder::encode(
+        let block = BlockEncoder::encode(
             64,
             InstructionBlock::new(&list, stub_at),
-            BlockEncoderOptions::NONE,
+            BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
         )
-        .map_err(|e| format!("the moved instructions could not be relocated: {e}"))?
-        .code_buffer;
+        .map_err(|e| format!("the moved instructions could not be relocated: {e}"))?;
+        let moved = block.new_instruction_offsets[first..first + ins.len()]
+            .iter()
+            .zip(&ins)
+            .filter(|&(&o, _)| o != u32::MAX)
+            .map(|(&o, i)| (stub_at + o as u64, i.ip()))
+            .collect();
+        let stub = block.code_buffer;
         if stub.len() as u64 > PAGE - STUB {
             return Err("the stub does not fit its page".into());
         }
@@ -220,6 +242,7 @@ impl Stolen {
             patch: jump(at, len, stub_at)?,
             stolen: bytes,
             stub,
+            moved,
         })
     }
 }
@@ -391,6 +414,24 @@ mod tests {
     }
 
     #[test]
+    fn records_where_each_instruction_moved() {
+        // mov [rax+44h],ebp; jrcxz: the encoder makes the short branch three instructions,
+        // so the stub has more instructions than were stolen.
+        let code = [0x89, 0x68, 0x44, 0xe3, 0x10, 0xc3];
+        let h = build(&code, AT, PAGE_AT, Gpr::RAX, None).unwrap();
+        let t = text(&h.stub, PAGE_AT + STUB);
+        assert!(t.len() > 4, "{t:?}");
+        // The rewritten branch is left out; the mov is found where it really is.
+        assert_eq!(h.moved.len(), 1, "{:x?}", h.moved);
+        let (s, o) = h.moved[0];
+        assert_eq!(o, AT);
+        assert_eq!(
+            text(&h.stub[(s - PAGE_AT - STUB) as usize..], s)[0],
+            "mov [rax+44h],ebp"
+        );
+    }
+
+    #[test]
     fn pads_with_nops_and_relocates_rip_relative() {
         // mov rax,[rip+100h] (7 bytes) reads AT+7+0x100; the stub must still read there.
         let code = [0x48, 0x8b, 0x05, 0x00, 0x01, 0x00, 0x00, 0xc3];
@@ -432,6 +473,15 @@ mod tests {
             )
             .is_ok()
         );
+        // A ret or jump before the last stolen instruction: the bytes after it are not
+        // this code's (`ret; push rbp; mov rbp,rsp` starts the next function).
+        for code in [
+            [0x89, 0x68, 0x44, 0xc3, 0x53, 0x90, 0x90],
+            [0x31, 0xc0, 0xc3, 0x55, 0x48, 0x89, 0xe5],
+            [0x31, 0xc0, 0xeb, 0x10, 0x90, 0x90, 0x90],
+        ] {
+            assert!(steal(&code, AT).is_err(), "{code:x?}");
+        }
         // Runs out of bytes.
         assert!(build(&code[..3], AT, PAGE_AT, Gpr::RAX, None).is_err());
         // A system call or an interrupt among the moved bytes, even last: stepping a

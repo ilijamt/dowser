@@ -157,13 +157,17 @@ impl Collections {
 }
 
 impl Components {
-    /// Class `k`'s collection properties, read once per class.
+    /// Class `k`'s collection properties, read once per class once IL2CPP has set up its
+    /// methods (none before, and not kept).
     fn props(&self, il: &Il2cpp, mem: &dyn Memory, k: u64) -> Arc<Vec<Prop>> {
         if let Some(p) = self.coll.props.lock().unwrap().get(&k) {
             return p.clone();
         }
+        let Some(methods) = il.method_types(mem, k) else {
+            return Arc::default();
+        };
         let mut out = Vec::new();
-        for (name, argc, ret) in il.method_types(mem, k) {
+        for (name, argc, ret) in methods {
             let Some(name) = name.strip_prefix("get_").filter(|_| argc == 0) else {
                 continue;
             };
@@ -243,7 +247,7 @@ impl Components {
             let hc = class("Quantum.Collections.QHashCollection")?;
             // The entry struct is nested, so found through a method that returns it.
             let entry = il
-                .method_types(mem, hc)
+                .method_types(mem, hc)?
                 .into_iter()
                 .find(|m| m.0 == "GetEntry")
                 .and_then(|m| il.pointee_class(mem, m.2))?;
@@ -529,6 +533,32 @@ mod tests {
     use crate::location::{Base, Location};
     use crate::memory::Memory;
     use std::sync::Arc;
+
+    #[test]
+    fn props_cached_before_methods_set_up() {
+        let g = fake_quantum::game();
+        let mem = &g.mem;
+        let il = Il2cpp::detect(mem, &mem.regions().unwrap(), &g.ga).unwrap();
+        let names: Vec<ClassName> = (0..NAMES.len()).map(|i| il.name(mem, i).unwrap()).collect();
+        il.set_ext(Arc::new(detect(&names).unwrap()));
+        let walk = |p: &str| {
+            let Base::Named(p) = Location::parse(p, &[]).unwrap().base else {
+                panic!()
+            };
+            il.walk(mem, &p, fake_quantum::class).map(|s| s.addr)
+        };
+        let k = il
+            .class_ptr(mem, fake_quantum::class("Quantum.WeaponUser").unwrap())
+            .unwrap();
+        // IL2CPP sets up `methods` lazily: null at first.
+        let at = k + 0x98;
+        let saved = read_ptr(mem, at).unwrap();
+        mem.write_at(at, &0u64.to_le_bytes()).unwrap();
+        let w = "Runner::Frame.WeaponUser[PlayerInfo].items[0]";
+        assert_eq!(walk(w), None);
+        mem.write_at(at, &saved.to_le_bytes()).unwrap();
+        assert!(walk(w).is_some(), "found once the game set its methods up");
+    }
 
     #[test]
     fn fixed_arrays_and_heap_lists() {

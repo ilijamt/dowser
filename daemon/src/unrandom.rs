@@ -541,7 +541,7 @@ const STEP: u64 = 0x10;
 pub const COUNTER: u64 = 0x18;
 /// Calls since the hook went in (u64, a plain `inc`: approximate across threads).
 pub const CALLS: u64 = 0x20;
-pub const STUB: u64 = 0x40;
+pub const STUB: u64 = crate::inject::STUB;
 
 /// The page's first `STUB` bytes for `s`.
 pub fn header(s: &Setting) -> Vec<u8> {
@@ -718,29 +718,19 @@ pub fn stub(shape: Shape, conv: Conv, instance: bool, page: u64) -> Result<Vec<u
     Ok(code)
 }
 
-/// A hook, ready to go in.
-#[derive(Debug)]
-pub struct Hook {
-    /// The function's first bytes, put back on removal.
-    pub stolen: Vec<u8>,
-    /// `jmp stub` and NOPs over them.
-    pub patch: Vec<u8>,
-    /// Written at `page + STUB`.
-    pub stub: Vec<u8>,
-}
-
 /// The hook of the function at `at`, whose first bytes `stolen` checked, on `page`.
 pub fn encode(
     stolen: &crate::inject::Stolen,
     page: u64,
     target: &Target,
     conv: Conv,
-) -> Result<Hook, String> {
+) -> Result<crate::inject::Hook, String> {
     let at = stolen.instructions()[0].ip();
-    Ok(Hook {
+    Ok(crate::inject::Hook {
         stolen: stolen.bytes().to_vec(),
         patch: crate::inject::jump(at, stolen.bytes().len(), page + STUB)?,
         stub: stub(target.shape, conv, target.instance(), page)?,
+        moved: Vec::new(),
     })
 }
 

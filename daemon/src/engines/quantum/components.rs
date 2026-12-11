@@ -118,12 +118,14 @@ impl Components {
         let d = read_ptr(mem, slot.addr).filter(|&d| d != 0)?;
         let mut ids = Ids::default();
         for e in il.dict(mem, d).ok()?.entries(mem).ok()? {
+            if !e.live() {
+                continue;
+            }
             let (Some(key), Some(id)) = (e.key.get(..8), e.value.get(..4)) else {
                 continue;
             };
             let key = u64::from_le_bytes(key.try_into().unwrap());
             let id = u32::from_le_bytes(id.try_into().unwrap());
-            // A removed entry has no key.
             if let Some(name) = dotnet_string(mem, key) {
                 ids.by_id.insert(id, name.clone());
                 ids.by_name.insert(name, id);
@@ -179,13 +181,15 @@ impl Components {
     }
 
     fn buffer(&self, mem: &dyn Memory, l: &Layout, at: u64) -> Option<Buffer> {
+        // Counts are C# ints: a negative one is no buffer.
+        let n = |at: u64| u64::try_from(mem.i32_at(at)?).ok();
         let b = Buffer {
-            count: mem.i32_at(at + l.count)? as u64,
-            stride: mem.i32_at(at + l.stride)? as u64,
+            count: n(at + l.count)?,
+            stride: n(at + l.stride)?,
             blocks: read_ptr(mem, at + l.blocks)?,
-            block_cap: mem.i32_at(at + l.block_cap)? as u64,
+            block_cap: n(at + l.block_cap)?,
             sparse: read_ptr(mem, at + l.sparse)?,
-            sparse_cap: mem.i32_at(at + l.sparse_cap)? as u64,
+            sparse_cap: n(at + l.sparse_cap)?,
         };
         (b.count <= MAX_COUNT && b.block_cap > 0 && b.stride > 0 && b.blocks != 0).then_some(b)
     }

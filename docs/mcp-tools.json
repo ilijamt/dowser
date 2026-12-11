@@ -59,7 +59,7 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "openWorldHint": false
       },
       "_meta": {
@@ -76,7 +76,7 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "openWorldHint": false
       },
       "_meta": {
@@ -241,7 +241,7 @@
         ]
       },
       "annotations": {
-        "readOnlyHint": true,
+        "readOnlyHint": false,
         "destructiveHint": false,
         "openWorldHint": false
       },
@@ -317,7 +317,7 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "openWorldHint": false
       },
       "_meta": {
@@ -368,7 +368,7 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "openWorldHint": false
       },
       "_meta": {
@@ -460,7 +460,7 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "openWorldHint": false
       },
       "_meta": {
@@ -469,7 +469,7 @@
     },
     {
       "name": "job",
-      "description": "The running job (scan, pointer scan, find_writes, ...): wait for it (up to timeout seconds, default 30) or stop it. A stopped next scan has filtered only part of the results.",
+      "description": "The running job (scan, pointer scan, find_writes, ...): wait for it (up to timeout seconds, default 30) or stop it. With id, only that job (status names it): another one running is refused; without id, whichever job runs now. A stopped next scan has filtered only part of the results.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -480,6 +480,10 @@
               "stop"
             ],
             "description": ""
+          },
+          "id": {
+            "type": "integer",
+            "description": "The job's id, from status or the tool that started it."
           },
           "timeout": {
             "type": "integer",
@@ -652,7 +656,7 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "openWorldHint": false
       },
       "_meta": {
@@ -920,7 +924,7 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "openWorldHint": false
       },
       "_meta": {
@@ -974,7 +978,7 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "openWorldHint": false
       },
       "_meta": {
@@ -1020,7 +1024,7 @@
     },
     {
       "name": "knowledge",
-      "description": "Notes kept per game by dowser, next to its saved lists: what was found where, which paths and catchers work, what failed. They are a short summary (what attach shows, with the section titles) and `## ` sections. read: all of them, or one with section. append: a `## Title` section (the value, its type, the path or variable, how it was found); one with the same title is replaced. Tag a section that holds only on some platforms in its title: `## Shells [proton]` (tags linux, windows, macos, proton, native; untagged applies everywhere). summary: replaces the summary (keep it to a few lines: the engine, the types it uses, what works). write replaces everything. With shared repositories (several may be set; the first is the default): repo compares this game's notes and lists with each, games lists the games one has, download fetches them (a file that differs here is kept unless overwrite), upload opens a pull request with the ones that differ (ask the user first: it is public).",
+      "description": "Notes kept per game by dowser, next to its saved lists: what was found where, which paths and catchers work, what failed. They are a short summary (what attach shows, with the section titles) and `## ` sections. read: all of them, or one with section. append: a `## Title` section (the value, its type, the path or variable, how it was found); one with the same title is replaced. Tag a section that holds only on some platforms in its title: `## Shells [proton]` (tags linux, windows, macos, proton, native; untagged applies everywhere). summary: replaces the summary (keep it to a few lines: the engine, the types it uses, what works). write replaces everything (empty text removes the notes). With shared repositories (several may be set; the first is the default): repo compares this game's notes and lists with each, games lists the games one has, download fetches them (a file that differs here is kept unless overwrite), upload opens a pull request with the ones that differ (ask the user first: it is public).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1069,7 +1073,7 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "openWorldHint": false
       },
       "_meta": {

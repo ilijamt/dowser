@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import Button from 'openvue/button'
 import Checkbox from 'openvue/checkbox'
 import InputText from 'openvue/inputtext'
@@ -11,7 +11,7 @@ import { addToList } from '../actions'
 import { everyCopy } from '../composables/copies'
 import { useGuard } from '../composables/guard'
 import { usePending } from '../composables/pending'
-import { usePoll } from '../poll'
+import { useLatest, usePoll } from '../poll'
 import { pageLinks } from '../composables/pointer'
 import { useToolsStore } from '../stores/tools'
 import { useUnityStore } from '../stores/unity'
@@ -63,16 +63,16 @@ const first = ref(0)
 
 // The daemon pages and filters, so a large dictionary costs one page per poll. A reply for a
 // page or filter already left is dropped.
-let asked = 0
+const asked = useLatest()
 async function load() {
-  const n = ++asked
+  const latest = asked.begin()
   try {
     const v = await unityApi.dict(props.at, first.value, PAGE, q.value.trim())
-    if (n !== asked) return
+    if (!latest()) return
     view.value = v
     error.value = ''
   } catch (e) {
-    if (n !== asked) return
+    if (!latest()) return
     view.value = null
     error.value = errorText(e)
   }
@@ -92,7 +92,6 @@ watch(
   },
   { immediate: true },
 )
-onBeforeUnmount(() => poll.stop())
 
 const keyParts = computed(() => view.value?.key.parts ?? [])
 /** A struct key's column names its parts, in the order the entries show them. */

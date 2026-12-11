@@ -43,7 +43,8 @@ const value = useInlineEdit<'value'>({
   root: () => row.value,
   async commit(_, v) {
     const it = props.item
-    if (v !== '') await w.patch(it.id, { value: wireValue(v, it.type, scan.hex && isInt(it.type)) })
+    // A failed write keeps the field open with what was typed.
+    if (v !== '') return w.patch(it.id, { value: wireValue(v, it.type, scan.hex && isInt(it.type)) })
   },
 })
 // A description is dowser's own: Enter or leaving the field keeps it, Esc drops it.
@@ -51,7 +52,7 @@ const label = useInlineEdit<'label'>({
   root: () => row.value,
   blur: 'commit',
   async commit(_, l) {
-    if (l !== props.item.label) await w.patch(props.item.id, { label: l })
+    if (l !== props.item.label) return w.patch(props.item.id, { label: l })
   },
 })
 

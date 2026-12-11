@@ -2,7 +2,7 @@
 
 use crate::value::ValueType;
 
-use super::{ADDR_WEIGHT, Layout};
+use super::{ADDR_WEIGHT, Layout, Request};
 
 /// A chunk's worth of results.
 #[derive(Clone)]
@@ -21,7 +21,7 @@ pub enum Segment {
 
 impl Segment {
     /// The lowest address it covers; segments are kept in this order.
-    fn start(&self) -> u64 {
+    pub(super) fn start(&self) -> u64 {
         match self {
             Self::Dense { base, .. } => *base,
             Self::Sparse { addrs, .. } => addrs[0],
@@ -181,6 +181,17 @@ pub struct ScanSet {
     pub aligned: bool,
     pub scans: u32,
     pub parts: Vec<Results>,
+    /// Set by a stopped next scan.
+    pub(super) stopped: Option<Box<Stopped>>,
+}
+
+/// What a stopped next scan left to do: the search it was stopped on and, per part, the
+/// start of each segment it did not reach. The same search run again visits only those,
+/// so the finished segments are not filtered twice.
+#[derive(Clone)]
+pub(super) struct Stopped {
+    pub(super) req: Request,
+    pub(super) pending: Vec<Vec<u64>>,
 }
 
 impl ScanSet {

@@ -9,7 +9,10 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
-use super::{ALL_TYPES, CHUNK, Layout, Progress, Results, ScanError, ScanSet, Segment, to_sparse};
+use super::{
+    ALL_TYPES, CHUNK, Layout, Progress, Results, ScanError, ScanSet, Segment, sparse_cheaper,
+    to_sparse,
+};
 use crate::maps::RangeSet;
 use crate::value::{MAX_PATTERN, ValueType};
 
@@ -31,8 +34,9 @@ struct PartHeader {
     segments: u64,
 }
 
+/// A results file's header: where the results came from and what each part holds.
 #[derive(Serialize, Deserialize)]
-struct Header {
+pub struct Header {
     process: String,
     pid: i32,
     /// Seconds since 1970.
@@ -147,38 +151,48 @@ pub struct Loaded {
     pub dropped: u64,
 }
 
+fn io_msg(e: io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::UnexpectedEof => "the file ends early".to_string(),
+        _ => e.to_string(),
+    }
+}
+
+/// Reads and checks a results file's magic, version and header, leaving `r` at the
+/// first segment.
+pub fn read_header(r: &mut dyn Read) -> Result<Header, String> {
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic).map_err(io_msg)?;
+    if &magic != MAGIC {
+        return Err("not a dowser results file".into());
+    }
+    let version = get_u32(r).map_err(io_msg)?;
+    if version != VERSION {
+        return Err(format!("results file version {version} is not supported"));
+    }
+    let len = get_u32(r).map_err(io_msg)? as usize;
+    if len > MAX_HEADER {
+        return Err("the header is too large".into());
+    }
+    let mut json = vec![0u8; len];
+    r.read_exact(&mut json).map_err(io_msg)?;
+    let h: Header = serde_json::from_slice(&json).map_err(|e| format!("bad header: {e}"))?;
+    check_header(&h)?;
+    Ok(h)
+}
+
 /// Reads a results file. `readable`: the attached process's readable memory, which each
 /// result must still lie in; None only checks the file and keeps nothing. `budget`: bytes
-/// the results may hold.
+/// the results may hold; no segment is allocated past it.
 pub fn read_set(
     r: &mut dyn Read,
     readable: Option<&RangeSet>,
     budget: u64,
     progress: &Progress,
 ) -> Result<Loaded, ScanError> {
-    let io = |e: io::Error| match e.kind() {
-        io::ErrorKind::UnexpectedEof => "the file ends early".to_string(),
-        _ => e.to_string(),
-    };
-    let mut magic = [0u8; 8];
-    r.read_exact(&mut magic).map_err(io)?;
-    if &magic != MAGIC {
-        return Err("not a dowser results file".into());
-    }
-    let version = get_u32(r).map_err(io)?;
-    if version != VERSION {
-        return Err(format!("results file version {version} is not supported").into());
-    }
-    let len = get_u32(r).map_err(io)? as usize;
-    if len > MAX_HEADER {
-        return Err("the header is too large".into());
-    }
-    let mut json = vec![0u8; len];
-    r.read_exact(&mut json).map_err(io)?;
-    let h: Header = serde_json::from_slice(&json).map_err(|e| format!("bad header: {e}"))?;
-    check_header(&h)?;
+    let h = read_header(r)?;
     let need: u64 = h.parts.iter().map(|p| p.cost).sum();
-    if readable.is_some() && need > budget {
+    if need > budget {
         return Err(format!(
             "not enough free memory to load the results: they need {} MB, {} MB are free",
             need >> 20,
@@ -201,9 +215,10 @@ pub fn read_set(
             if progress.cancelled() {
                 return Err(ScanError::Cancelled);
             }
-            let seg = read_segment(r, lay).map_err(|e| match e.kind() {
+            let room = budget.saturating_sub(used);
+            let seg = read_segment(r, lay, p.count - count, room).map_err(|e| match e.kind() {
                 io::ErrorKind::InvalidData => e.to_string(),
-                _ => io(e),
+                _ => io_msg(e),
             })?;
             let (start, end) = span(&seg, lay);
             if last.is_some_and(|l| start <= l) {
@@ -213,6 +228,8 @@ pub fn read_set(
             count += seg.count();
             progress.add(seg.cost());
             let Some(readable) = readable else {
+                // Checking only: what loading it all would hold.
+                used += seg.cost();
                 continue;
             };
             seen += seg.count();
@@ -236,7 +253,7 @@ pub fn read_set(
         parts.push(Results::new(p.ty, lay, segs));
     }
     // Anything after the last segment means the file is not what its header says.
-    if r.read(&mut [0u8; 1]).map_err(io)? != 0 {
+    if r.read(&mut [0u8; 1]).map_err(io_msg)? != 0 {
         return Err("unexpected data after the results".into());
     }
     Ok(Loaded {
@@ -245,6 +262,7 @@ pub fn read_set(
             aligned: h.aligned,
             scans: h.scans,
             parts,
+            stopped: None,
         },
         kept,
         dropped: seen - kept,
@@ -306,20 +324,27 @@ fn bad(m: &str) -> io::Error {
 }
 
 /// Reads and checks one segment: whatever page() and the rescans index stays in bounds.
-fn read_segment(r: &mut dyn Read, lay: Layout) -> io::Result<Segment> {
+/// `left`: results the part may still hold; `room`: bytes the segment may take. Sizes are
+/// checked against both, and against a chunk, before anything is allocated.
+fn read_segment(r: &mut dyn Read, lay: Layout, left: u64, room: u64) -> io::Result<Segment> {
     let Layout { size, step } = lay;
+    let words = |owned: u64| (owned as usize).div_ceil(step).div_ceil(64) as u64;
+    // A dense chunk's cost: a sparse segment is only kept when it costs less.
+    let chunk_cost = CHUNK as u64 + size as u64 - 1 + words(CHUNK as u64) * 8;
     let mut tag = [0u8; 1];
     r.read_exact(&mut tag)?;
     match tag[0] {
         DENSE => {
             let h = get_u64s(r, 5)?;
             let (base, owned, count, nbytes, nwords) = (h[0], h[1], h[2], h[3], h[4]);
-            let max_words = (owned as usize).div_ceil(step).div_ceil(64) as u64;
+            let max_words = words(owned);
             if owned == 0
                 || owned > CHUNK as u64
                 || nbytes > owned + size as u64 - 1
                 || nwords > max_words
                 || count == 0
+                || count > left
+                || nbytes + nwords * 8 > room
                 || base.checked_add(nbytes).is_none()
             {
                 return Err(bad("a dense segment has bad sizes"));
@@ -345,7 +370,8 @@ fn read_segment(r: &mut dyn Read, lay: Layout) -> io::Result<Segment> {
         }
         SPARSE => {
             let n = get_u64s(r, 1)?[0];
-            if n == 0 || n > CHUNK as u64 {
+            let cost = n.saturating_mul(8 + size as u64);
+            if n == 0 || n > left || cost > chunk_cost || cost > room {
                 return Err(bad("a sparse segment has a bad count"));
             }
             let addrs = get_u64s(r, n as usize)?;
@@ -376,37 +402,98 @@ fn inside(set: &RangeSet, a: u64, len: u64) -> bool {
     k < r.len() && r[k].0 <= a && a.saturating_add(len) <= r[k].1
 }
 
-/// `seg` with only the results still in readable memory; None when none are.
+/// `seg` with only the results still in readable memory; None when none are. A dense
+/// segment partly outside it keeps its unreadable positions cleared, or goes sparse when
+/// that is cheaper.
 fn keep_readable(seg: Segment, lay: Layout, readable: &RangeSet) -> Option<Segment> {
-    let seg = match seg {
+    let size = lay.size;
+    match seg {
         Segment::Dense {
             base,
             owned,
-            ref bytes,
-            ref bits,
+            bytes,
+            mut bits,
             count,
         } => {
             if inside(readable, base, owned as u64) {
-                return Some(seg);
+                return Some(Segment::Dense {
+                    base,
+                    owned,
+                    bytes,
+                    bits,
+                    count,
+                });
             }
-            to_sparse(base, lay, bytes, bits, count)
+            let mut c = 0;
+            for (w, word) in bits.iter_mut().enumerate() {
+                let mut m = *word;
+                while m != 0 {
+                    let b = m.trailing_zeros();
+                    m &= m - 1;
+                    let a = base + ((w * 64 + b as usize) * lay.step) as u64;
+                    if inside(readable, a, size as u64) {
+                        c += 1;
+                    } else {
+                        *word &= !(1 << b);
+                    }
+                }
+            }
+            if c == 0 {
+                None
+            } else if sparse_cheaper(c, size, bytes.len() + bits.len() * 8) {
+                Some(to_sparse(base, lay, &bytes, &bits, c))
+            } else {
+                Some(Segment::Dense {
+                    base,
+                    owned,
+                    bytes,
+                    bits,
+                    count: c,
+                })
+            }
         }
-        s => s,
-    };
-    let Segment::Sparse { addrs, vals } = seg else {
-        unreachable!()
-    };
-    let size = lay.size;
-    let mut out_a = Vec::new();
-    let mut out_v = Vec::new();
-    for (k, &a) in addrs.iter().enumerate() {
-        if inside(readable, a, size as u64) {
-            out_a.push(a);
-            out_v.extend_from_slice(&vals[k * size..(k + 1) * size]);
+        Segment::Sparse { addrs, vals } => {
+            let mut out_a = Vec::new();
+            let mut out_v = Vec::new();
+            for (k, &a) in addrs.iter().enumerate() {
+                if inside(readable, a, size as u64) {
+                    out_a.push(a);
+                    out_v.extend_from_slice(&vals[k * size..(k + 1) * size]);
+                }
+            }
+            (!out_a.is_empty()).then_some(Segment::Sparse {
+                addrs: out_a,
+                vals: out_v,
+            })
         }
     }
-    (!out_a.is_empty()).then_some(Segment::Sparse {
-        addrs: out_a,
-        vals: out_v,
-    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sparse segment's sizes are checked before its value bytes are allocated.
+    #[test]
+    fn sparse_segment_allocation_is_bounded() {
+        let n: u64 = 1 << 20;
+        let h = serde_json::json!({"process": "g", "pid": 1, "saved": 0, "type": "bytes",
+            "aligned": false, "scans": 1, "parts": [{"type": "bytes", "size": 4096, "step": 1,
+            "count": n, "cost": 0, "segments": 1}]});
+        let json = serde_json::to_vec(&h).unwrap();
+        let mut f = Vec::new();
+        f.extend_from_slice(MAGIC);
+        f.extend_from_slice(&VERSION.to_le_bytes());
+        f.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        f.extend_from_slice(&json);
+        f.push(SPARSE);
+        f.extend_from_slice(&n.to_le_bytes());
+        for a in 0..n {
+            f.extend_from_slice(&(0x1000 + a * 4096).to_le_bytes());
+        }
+        let err = read_set(&mut &f[..], None, u64::MAX, &Progress::default())
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("bad count"), "{err}");
+    }
 }

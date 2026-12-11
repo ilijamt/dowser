@@ -5,6 +5,7 @@ import InputNumber from 'openvue/inputnumber'
 import ErrorNote from './ErrorNote.vue'
 import HelpNote from './HelpNote.vue'
 import { closeTool, patchBlocked } from '../actions'
+import { count } from '../format'
 import { usePending } from '../composables/pending'
 import { useDaemonStore } from '../stores/daemon'
 import { useSessionStore } from '../stores/session'
@@ -52,7 +53,7 @@ const fmt = (v: number) => `${+v.toFixed(2)}×`
     <header class="toolbar">
       <h2 id="speedhack-heading">Speedhack</h2>
       <span v-if="view?.installed" class="muted" role="status">
-        {{ fmt(view.speed) }}, {{ hooked }} {{ hooked === 1 ? 'function' : 'functions' }} hooked
+        {{ fmt(view.speed) }}, {{ count(hooked, 'function') }} hooked
       </span>
       <span class="push"></span>
       <Button

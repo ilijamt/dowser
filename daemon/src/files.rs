@@ -5,6 +5,7 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
@@ -102,8 +103,12 @@ pub fn write_checked(
 ) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     platform::fs::private_dir(dir)?;
-    let tmp: PathBuf = path.with_extension("tmp");
-    let f = platform::fs::private_file(&tmp)?;
+    // A name of its own per write, so two writes of the same file never share one.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tmp: PathBuf = dir.join(format!(".{file}.{}.{n}.tmp", std::process::id()));
+    let f = platform::fs::new_private_file(&tmp)?;
     let mut w = io::BufWriter::with_capacity(1 << 20, f);
     let res = write(&mut w)
         .and_then(|()| w.flush())
@@ -148,6 +153,38 @@ mod tests {
         assert_eq!(l.len(), 1);
         assert_eq!((l[0].name.as_str(), l[0].size), ("a b", 5));
         assert!(list(&dir.join("none"), ".txt").unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn writes_of_the_same_file_do_not_mix() {
+        let dir = std::env::temp_dir().join(format!("dowser-race-{}", std::process::id()));
+        let path = dir.join("a.json");
+        std::thread::scope(|s| {
+            for b in *b"abcd" {
+                let path = &path;
+                s.spawn(move || {
+                    for _ in 0..20 {
+                        write_private(path, |w: &mut dyn Write| {
+                            for _ in 0..64 {
+                                w.write_all(&[b; 1024])?;
+                                w.flush()?;
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let got = std::fs::read(&path).unwrap();
+        assert_eq!(got.len(), 64 << 10);
+        assert!(got.iter().all(|&c| c == got[0]));
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temporary left"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

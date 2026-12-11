@@ -39,8 +39,8 @@ export const useTraceStore = defineStore('trace', () => {
     }
   }
 
-  // Hits show up while it runs and the card is open; one last load when it ends.
-  const poll = usePoll(load, 500, { visibleOnly: true, active: () => running.value && tools.open.trace })
+  // Hits show up while it runs and the card is open on the scan screen; one last load when it ends.
+  const poll = usePoll(load, 500, { visibleOnly: true, active: () => running.value && tools.screen && tools.open.trace })
   void poll.start()
   watch(
     running,

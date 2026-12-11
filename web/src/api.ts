@@ -18,6 +18,8 @@ export interface ProcessInfo {
 /** Optional daemon features, as `GET /api/status` lists the enabled ones. */
 export type Feature =
   | 'memory' | 'pointers' | 'files' | 'repo' | 'trace' | 'catchers' | 'scripts' | 'speedhack' | 'unrandomizer' | 'unity' | 'quantum'
+  | 'mcp' | 'mcp-inject'
+// What an older daemon without `features` offers; the MCP ones are opt-in, so not among them.
 export const FEATURES: Feature[] = [
   'memory', 'pointers', 'files', 'repo', 'trace', 'catchers', 'scripts', 'speedhack', 'unrandomizer', 'unity', 'quantum',
 ]

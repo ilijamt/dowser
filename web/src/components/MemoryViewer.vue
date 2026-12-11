@@ -73,9 +73,10 @@ const cellAt = (r: number, c: number) => (r - 1) * row.value + (c - 1) * width.v
 const numEdit = useInlineEdit<number>({
   root: () => grid.value,
   back: () => grid.value?.focus(),
+  // A failed write keeps the field open with what was typed.
   commit(i, text) {
     const t = text.trim()
-    if (t && num.value) void v.writeValue(i, num.value, t)
+    if (t && num.value) return v.writeValue(i, num.value, t)
   },
 })
 const editing = numEdit.editing
@@ -205,6 +206,7 @@ function pageBy(dir: 1 | -1) {
         @update:model-value="v.setMode"
       />
     </form>
+    <Message v-if="v.writeError" severity="error" size="small">{{ v.writeError }}</Message>
     <Message v-if="v.error" severity="error" size="small">{{ v.error }}</Message>
     <p v-if="!v.loaded && !v.error" class="muted">
       Type an address, or use <em>View memory</em> on an address list entry.

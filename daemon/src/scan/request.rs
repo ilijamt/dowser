@@ -121,6 +121,19 @@ impl Default for Request {
 }
 
 impl Request {
+    /// Whether a next scan with `other` filters as this one does (pausing aside).
+    pub(super) fn same_search(&self, other: &Request) -> bool {
+        self.ty == other.ty
+            && self.op == other.op
+            && self.value == other.value
+            && self.value2 == other.value2
+            && self.rounding == other.rounding
+            && self.case_sensitive == other.case_sensitive
+            && self.not == other.not
+            && self.compare_first == other.compare_first
+            && self.compare_to == other.compare_to
+    }
+
     pub(super) fn pattern(&self) -> Result<Pattern, String> {
         let p = parse_pattern(self.ty, &self.value)?;
         Ok(if self.case_sensitive {

@@ -14,6 +14,8 @@ import { useSessionStore } from '../stores/session'
 import { useToolsStore } from '../stores/tools'
 import { useWatchStore } from '../stores/watch'
 import { useGuard } from '../composables/guard'
+import { useRowMenu } from '../composables/rowMenu'
+import { useStoredFlag } from '../composables/storedFlag'
 import { overlayOpen } from '../composables/shortcuts'
 import { refocus } from '../composables/refocus'
 import HelpNote from './HelpNote.vue'
@@ -28,13 +30,7 @@ const offsets = ref('')
 const editing = ref<string | null>(null)
 const open = ref(false)
 // Folded, the list shows only the heading and its count, so entries start higher; remembered.
-const FOLDED_KEY = 'dowser.varsFolded'
-const kept = ref(localStorage.getItem(FOLDED_KEY) === '1')
-const folded = kept
-function toggleFolded() {
-  kept.value = !kept.value
-  localStorage.setItem(FOLDED_KEY, kept.value ? '1' : '0')
-}
+const folded = useStoredFlag('dowser.varsFolded')
 // Installed catchers whose hook code is shown, asked for when shown (the polled list leaves it out).
 const shown = ref(new Map<string, HookCode>())
 async function toggleCode(n: string) {
@@ -188,27 +184,18 @@ watch(
 )
 
 // One menu for every variable's actions; confirmations open next to its "…" button.
-const menu = ref<InstanceType<typeof Menu> | null>(null)
-const menuFor = ref<VarItem | null>(null)
-const menuAt = ref<HTMLElement | null>(null)
-const menuOpen = ref(false)
-function openMenu(e: Event, v: VarItem) {
-  const m = menu.value
-  if (!m) return
-  if (menuOpen.value && menuFor.value?.name === v.name) return m.hide()
-  menuFor.value = v
-  menuAt.value = e.currentTarget as HTMLElement
-  m.show(e, menuAt.value)
-}
-// A confirmation opened by the menu item's own click would take that click as one outside
-// it and close at once, so it opens after the click is done.
-const later = (f: (at: HTMLElement) => void, v: VarItem) =>
-  setTimeout(() => {
-    // The row's "…" button as it is when the confirmation opens.
-    const sel = `.more[aria-label="Actions for $${CSS.escape(v.name)}"]`
-    const at = table.value?.querySelector<HTMLElement>(sel)
-    if (at) f(at)
-  })
+const {
+  row: menuFor,
+  at: menuAt,
+  shown: menuOpen,
+  isOpen: menuOpenFor,
+  open: openMenu,
+  confirmLater,
+} = useRowMenu<VarItem>(
+  (v) => v.name,
+  'menu',
+  (v) => table.value?.querySelector<HTMLElement>(`.more[aria-label="Actions for $${CSS.escape(v.name)}"]`),
+)
 const menuItems = computed<MenuItem[]>(() => {
   const v = menuFor.value
   const at = menuAt.value
@@ -218,7 +205,7 @@ const menuItems = computed<MenuItem[]>(() => {
     items.push(
       v.catch.installed
         ? { label: 'Uninstall', command: () => void w.uninstallCatch(v.name) }
-        : { label: 'Install…', command: () => later((b) => install(b, v), v) },
+        : { label: 'Install…', command: () => confirmLater(v, (b) => install(b, v)) },
     )
   if (v.catch?.installed)
     items.push({ label: shown.value.has(v.name) ? 'Hide code' : 'Show code', command: () => void toggleCode(v.name) })
@@ -236,7 +223,7 @@ const menuItems = computed<MenuItem[]>(() => {
       label: n ? `Remove (used by ${count(n, 'entry', 'entries')})` : 'Remove',
       class: 'danger',
       disabled: n > 0,
-      command: () => later((b) => remove(b, v), v),
+      command: () => confirmLater(v, (b) => remove(b, v)),
     },
   )
   return items
@@ -259,7 +246,7 @@ function used(v: VarItem) {
           class="fold"
           :aria-expanded="!folded"
           aria-controls="var-table"
-          @click="toggleFolded()"
+          @click="folded = !folded"
         >
           <span aria-hidden="true">{{ folded ? '▸' : '▾' }}</span> Variables
           <span class="muted count">{{ w.vars.length }}</span>
@@ -297,7 +284,7 @@ function used(v: VarItem) {
                 class="more"
                 :aria-label="`Actions for $${v.name}`"
                 aria-haspopup="menu"
-                :aria-expanded="menuOpen && menuFor?.name === v.name"
+                :aria-expanded="menuOpenFor(v)"
                 :title="v.catch ? 'Install, code, edit, remove' : 'Edit, remove'"
                 @click="openMenu($event, v)"
               >

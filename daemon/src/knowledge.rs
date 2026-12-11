@@ -11,6 +11,7 @@ pub mod repo;
 
 use serde::{Deserialize, Serialize};
 
+use crate::engine::saved::Kind;
 use crate::files;
 use crate::memory::Memory;
 use crate::modules::{self, Modules};
@@ -105,12 +106,12 @@ pub fn applies(title: &str, platform: &[&str]) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum File {
     Notes,
-    /// A saved list: its folder (`watch`, `pointers`) and name.
-    List(&'static str, String),
+    /// A saved list: its kind and name.
+    List(Kind, String),
 }
 
-/// The list folders a pack shares, with their file extensions.
-pub const LISTS: [(&str, &str); 2] = [("watch", ".json"), ("pointers", ".txt")];
+/// The kinds of saved lists a pack shares.
+pub const LISTS: [Kind; 2] = [Kind::Watch, Kind::Pointers];
 
 impl File {
     /// `notes.md`, `watch/<name>.json`, `pointers/<name>.txt`; anything else (other
@@ -120,18 +121,15 @@ impl File {
             return Some(File::Notes);
         }
         let (dir, file) = rel.split_once('/')?;
-        let (folder, ext) = LISTS.into_iter().find(|(f, _)| *f == dir)?;
-        let name = file.strip_suffix(ext)?;
-        (files::check_name(name).ok()? == name).then(|| File::List(folder, name.into()))
+        let kind = LISTS.into_iter().find(|k| k.folder() == dir)?;
+        let name = file.strip_suffix(kind.ext())?;
+        (files::check_name(name).ok()? == name).then(|| File::List(kind, name.into()))
     }
 
     pub fn rel(&self) -> String {
         match self {
             File::Notes => NOTES.into(),
-            File::List(folder, name) => {
-                let ext = LISTS.iter().find(|(f, _)| f == folder).map_or("", |l| l.1);
-                format!("{folder}/{name}{ext}")
-            }
+            File::List(kind, name) => format!("{}/{name}{}", kind.folder(), kind.ext()),
         }
     }
 }
@@ -218,14 +216,25 @@ pub fn section<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-/// `add` put into `text`: a section whose `## ` heading is already there replaces it,
-/// anything else goes at the end.
+/// `add` put into `text`: a section with the same `## ` heading (case ignored, tags
+/// included, so `## Shells` never replaces `## Shells [proton]`) replaces it, anything
+/// else goes at the end.
 pub fn put_section(text: &str, add: &str) -> String {
     let add = add.trim();
-    let name = add.lines().next().and_then(heading);
-    if let Some(old) = name.and_then(|n| section(text, n)) {
-        let at = old.as_ptr() as usize - text.as_ptr() as usize;
-        return format!("{}{add}{}", &text[..at], &text[at + old.len()..]);
+    if let Some(name) = add.lines().next().and_then(heading) {
+        let starts = section_starts(text);
+        for (k, &i) in starts.iter().enumerate() {
+            if text[i..]
+                .lines()
+                .next()
+                .and_then(heading)
+                .is_some_and(|h| h.eq_ignore_ascii_case(name))
+            {
+                let end = starts.get(k + 1).copied().unwrap_or(text.len());
+                let old = text[i..end].trim_end();
+                return format!("{}{add}{}", &text[..i], &text[i + old.len()..]);
+            }
+        }
     }
     if text.trim().is_empty() {
         add.to_string()
@@ -268,9 +277,12 @@ mod tests {
         assert_eq!(File::parse("notes.md"), Some(File::Notes));
         assert_eq!(
             File::parse("watch/run 1.json"),
-            Some(File::List("watch", "run 1".into()))
+            Some(File::List(Kind::Watch, "run 1".into()))
         );
-        assert_eq!(File::List("pointers", "hp".into()).rel(), "pointers/hp.txt");
+        assert_eq!(
+            File::List(Kind::Pointers, "hp".into()).rel(),
+            "pointers/hp.txt"
+        );
         for bad in [
             "pack.json",
             "scans/a.scan",
@@ -365,6 +377,16 @@ mod tests {
             "# Game\n\nQuantum game.\n\n## HP\nat +0x50\n\n## Gold\nnot found"
         );
         assert_eq!(put_summary("## A\nb", "S"), "S\n\n## A\nb");
+    }
+
+    #[test]
+    fn untagged_append_keeps_a_tagged_section() {
+        let t = "## Shells [proton]\nproton way\n";
+        let out = put_section(t, "## Shells\nanywhere");
+        assert!(out.contains("proton way"), "tagged section lost: {out}");
+        assert!(out.ends_with("## Shells\nanywhere"), "{out}");
+        let out = put_section(t, "## shells [PROTON]\nnew");
+        assert_eq!(out, "## shells [PROTON]\nnew\n");
     }
 
     #[cfg(feature = "repo")]

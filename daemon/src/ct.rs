@@ -467,7 +467,19 @@ fn parse_address(a: &str) -> Result<(Base, bool), String> {
     {
         return Err(expr());
     }
+    // A module name ends in its extension and a symbol has no `-` or space: `Game.exe-10`
+    // or `sym 10` is arithmetic.
+    let plain = |t: &str| !t.contains(|c: char| c == '-' || c.is_whitespace());
     let symbol = !name.contains('.');
+    let unquoted = !a.starts_with('"');
+    if unquoted
+        && match name.rsplit_once('.') {
+            Some((_, ext)) => !ext.chars().all(|c| c.is_ascii_alphanumeric()),
+            None => !plain(name),
+        }
+    {
+        return Err(expr());
+    }
     Ok((
         Base::Module {
             name: name.into(),
@@ -856,9 +868,16 @@ mod tests {
             "a.exe+x",
             "\"a.exe",
             "a.exe*2",
+            "Game.exe - 10",
+            "sym-10",
         ] {
             assert!(parse_address(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn minus_offset_is_an_expression() {
+        assert!(parse_address("Game.exe-10").is_err());
     }
 
     #[test]

@@ -109,7 +109,7 @@ struct SettingsFile {
 }
 
 /// A change `dowserd settings` makes to the loaded file.
-type Change = Box<dyn FnOnce(&mut Settings) -> Result<(), String>>;
+type Change = Box<dyn FnOnce(&mut Settings, &Env) -> Result<(), String>>;
 
 /// `dowserd settings ...`: the output, and the exit code.
 fn settings_command(op: SettingsOp, stdin: impl std::io::Read) -> (serde_json::Value, u8) {
@@ -123,18 +123,17 @@ fn settings_command(op: SettingsOp, stdin: impl std::io::Read) -> (serde_json::V
                     Ok(p) => p,
                     Err(e) => return fail(1, format!("not a JSON object: {e}")),
                 };
-            let env = env.clone();
             (
                 f.settings,
-                Some(Box::new(move |s: &mut Settings| {
-                    s.patch(patch.iter().map(|(k, v)| (k.as_str(), v)), &env)
+                Some(Box::new(move |s: &mut Settings, env: &Env| {
+                    s.patch(patch.iter().map(|(k, v)| (k.as_str(), v)), env)
                 })),
             )
         }
         SettingsOp::GeneratePassword(f) => match settings::new_password() {
             Ok(p) => (
                 f.settings,
-                Some(Box::new(move |s: &mut Settings| {
+                Some(Box::new(move |s: &mut Settings, _: &Env| {
                     s.password = p;
                     Ok(())
                 })),
@@ -142,21 +141,23 @@ fn settings_command(op: SettingsOp, stdin: impl std::io::Read) -> (serde_json::V
             Err(e) => return fail(2, e.to_string()),
         },
     };
-    let mut s = match Settings::load(&path, &env) {
+    let s = match Settings::load(&path, &env) {
         Ok(s) => s,
         Err(e) => return fail(2, format!("{}: {e}", path.display())),
     };
-    let before = s.launch();
-    if let Some(change) = change {
-        if let Err(e) = change(&mut s) {
-            return fail(1, e);
+    let (s, restart) = match change {
+        None => (s, false),
+        Some(change) => {
+            let store = Store::new(path.clone(), s.launch()).with_env(env.clone());
+            match store.change(change) {
+                Ok(c) => (c.settings, c.restart),
+                Err(Ok(e)) => return fail(1, e),
+                Err(Err(e)) => return fail(2, format!("{}: {e}", path.display())),
+            }
         }
-        if let Err(e) = s.save(&path) {
-            return fail(2, format!("{}: {e}", path.display()));
-        }
-    }
+    };
     let mut out = s.panel(&env);
-    out.insert("restart".into(), (s.launch() != before).into());
+    out.insert("restart".into(), restart.into());
     (out.into(), 0)
 }
 
@@ -292,11 +293,14 @@ async fn main() -> ExitCode {
         features.names().join(","),
         if no_auth { ", NO PASSWORD" } else { "" },
     );
+    let closing = engine.clone();
     let restart = async {
         match &store {
             Some(s) => s.restart_requested().await,
             None => std::future::pending().await,
         }
+        // Nothing new starts in the wait below; shutdown stops what runs.
+        closing.close();
         // Lets the answer that asked for it reach the client first.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     };

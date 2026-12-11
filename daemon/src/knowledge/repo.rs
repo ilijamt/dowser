@@ -2,8 +2,9 @@
 //! (`games/<game>/`), read through GitHub's API and raw file host and written as a pull
 //! request, which the repository's maintainers review before anything is shared.
 //!
-//! Uploading needs a token (`DOWSER_REPO_TOKEN`). Without push access to the repository,
-//! the branch goes to the token owner's fork.
+//! Uploading needs a token: `repo_token` in the settings file (`--settings`), else
+//! `DOWSER_REPO_TOKEN`. Without push access to the repository, the branch goes to the
+//! token owner's fork.
 
 use std::sync::Arc;
 use std::time::Duration;

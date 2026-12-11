@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::address_list::AddressList;
-use super::presets::{Preset, import_presets};
-use super::saved::{Kind, file_error};
+use super::presets::{Preset, PresetView, import_presets};
+use super::saved::{Kind, file_error, open_saved};
 use super::structs::{StructDef, import_structs};
 use super::vars::{SavedVar, import_vars};
 use super::watch::MAX_ENTRIES;
@@ -169,6 +169,23 @@ impl AddressList {
     }
 }
 
+/// An address list entry as a saved list holds it.
+pub struct SavedEntry {
+    pub label: String,
+    pub group: String,
+    pub ty: ValueType,
+    pub loc: Location,
+}
+
+/// A saved address list read without loading it.
+pub struct SavedWatch {
+    pub entries: Vec<SavedEntry>,
+    /// Variable names, without `$`.
+    pub vars: Vec<String>,
+    pub presets: Vec<PresetView>,
+    pub scripts: Vec<String>,
+}
+
 /// Checks an uploaded address list.
 pub(super) fn check_list(bytes: &[u8], name: &str) -> Result<()> {
     parse_list(bytes, name).map(|_| ())
@@ -193,6 +210,41 @@ impl Engine {
         Ok(())
     }
 
+    /// Saved address list `name` of the attached game, read and checked, with its checked
+    /// name and the session it was read for.
+    fn read_watch(&self, name: &str) -> Result<(Vec<Entry>, AddressList, String, u64)> {
+        let (path, name, session) = {
+            let st = self.lock();
+            let (path, name) = self.saved_path(&st, Kind::Watch, name)?;
+            (path, name.to_string(), st.target()?.session)
+        };
+        let mut text = Vec::new();
+        std::io::Read::read_to_end(&mut open_saved(&path, &name)?, &mut text)
+            .map_err(|e| file_error(&name, "reading", e))?;
+        let (entries, list) = parse_list(&text, &name)?;
+        Ok((entries, list, name, session))
+    }
+
+    /// Saved address list `name` of the attached game, read and checked as a load would,
+    /// without changing the address list.
+    pub fn view_watch(&self, name: &str) -> Result<SavedWatch> {
+        let (entries, list, ..) = self.read_watch(name)?;
+        Ok(SavedWatch {
+            entries: entries
+                .into_iter()
+                .map(|e| SavedEntry {
+                    label: e.label,
+                    group: e.group,
+                    ty: e.ty,
+                    loc: e.loc,
+                })
+                .collect(),
+            vars: list.vars.keys().cloned().collect(),
+            presets: list.presets.iter().map(Preset::view).collect(),
+            scripts: list.scripts.iter().map(|s| s.name.clone()).collect(),
+        })
+    }
+
     /// The saved list the address list was last loaded from or saved as.
     pub fn watch_source(&self) -> Option<String> {
         self.lock().list.source.clone()
@@ -201,18 +253,22 @@ impl Engine {
     /// Replaces the watch list with the saved list `name`. Freezes are not restored:
     /// writing on load could change a game that is not where it was when saved.
     pub fn load_watch(&self, name: &str) -> Result<usize> {
-        let (path, name, session) = {
-            let st = self.lock();
-            let (path, name) = self.saved_path(&st, Kind::Watch, name)?;
-            (path, name, st.target()?.session)
-        };
-        let text = std::fs::read(&path).map_err(|e| file_error(name, "opening", e))?;
-        let (entries, mut list) = parse_list(&text, name)?;
+        let (entries, mut list, name, session) = self.read_watch(name)?;
         let mut st = self.lock();
         // Read outside the lock: the game may have been switched meanwhile.
         st.same_session(session)?;
         st.no_enabled_scripts("loading a list")?;
-        // The list replaces the variables, so take every hook out of the game first.
+        // The list replaces the variables, so every catcher goes: check that all can before
+        // dropping any, so a refusal changes nothing.
+        if !st.list.catches.is_empty() {
+            st.idle()?;
+        }
+        #[cfg(feature = "debugger")]
+        if let Some(t) = &st.target
+            && st.list.catches.keys().any(|c| st.catchers.installed(c))
+        {
+            t.require_running()?;
+        }
         let hooked: Vec<String> = st.list.catches.keys().cloned().collect();
         for c in hooked {
             st.drop_catch(&c)?;

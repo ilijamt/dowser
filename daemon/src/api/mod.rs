@@ -41,7 +41,7 @@ mod unity;
 #[cfg(feature = "debugger")]
 mod unrandom;
 
-const BODY_LIMIT: usize = 64 << 10;
+pub(crate) const BODY_LIMIT: usize = 64 << 10;
 const MAX_FAILURES: u32 = 10;
 const LOCKOUT: Duration = Duration::from_secs(5 * 60);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -51,8 +51,7 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct ApiError(StatusCode, &'static str, String);
 
 /// What a route that creates something answers (`201`).
-#[derive(ToSchema)]
-#[allow(dead_code)]
+#[derive(serde::Serialize, ToSchema)]
 struct Created {
     id: u64,
 }
@@ -122,23 +121,27 @@ impl App {
         f: impl FnOnce(&Arc<Engine>) -> Result<T, engine::Error> + Send + 'static,
     ) -> ApiResult<T> {
         let e = self.engine.clone();
-        tokio::task::spawn_blocking(move || f(&e))
-            .await
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "failed", e.to_string()))?
-            .map_err(ApiError::from)
+        blocking(move || f(&e)).await?.map_err(ApiError::from)
     }
+}
+
+/// Runs `f` on a blocking thread; a panic there is a `500`.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> ApiResult<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "failed", e.to_string()))
 }
 
 fn no_content(_: ()) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-fn accepted(_: ()) -> StatusCode {
+fn accepted<T>(_: T) -> StatusCode {
     StatusCode::ACCEPTED
 }
 
-fn created<T: serde::Serialize>(id: T) -> (StatusCode, Json<serde_json::Value>) {
-    (StatusCode::CREATED, Json(serde_json::json!({ "id": id })))
+fn created(id: impl Into<u64>) -> (StatusCode, Json<Created>) {
+    (StatusCode::CREATED, Json(Created { id: id.into() }))
 }
 
 async fn auth(
@@ -165,12 +168,14 @@ async fn auth(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
-    if bool::from(given.as_bytes().ct_eq(password.as_bytes())) {
+    if same_password(given.as_bytes(), password.as_bytes()) {
         return next.run(req).await;
     }
     if !given.is_empty() {
-        let n = app.failures.get(&ip).unwrap_or(0) + 1;
-        app.failures.insert(ip, n);
+        // One atomic step, so wrong passwords sent at once all count.
+        app.failures
+            .entry(ip)
+            .and_upsert_with(|e| e.map_or(1, |e| e.into_value() + 1));
     }
     ApiError(
         StatusCode::UNAUTHORIZED,
@@ -178,6 +183,16 @@ async fn auth(
         "wrong or missing password".into(),
     )
     .into_response()
+}
+
+/// Compares in time that depends only on the password's length, never on where or by how
+/// much `given` differs, nor on its length.
+fn same_password(given: &[u8], password: &[u8]) -> bool {
+    let mut padded = vec![0u8; password.len()];
+    let n = given.len().min(padded.len());
+    padded[..n].copy_from_slice(&given[..n]);
+    let lengths = (given.len() as u64).ct_eq(&(password.len() as u64));
+    bool::from(padded.ct_eq(password) & lengths)
 }
 
 /// `?tab=<id>`: the search tab a route works on; the first tab when left out.
@@ -435,7 +450,16 @@ pub async fn serve(listener: tokio::net::TcpListener, router: Router) -> std::io
     use tower::ServiceExt;
 
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(c) => c,
+            Err(e) => {
+                // Out of file descriptors or a connection reset before it was taken: the
+                // listener itself is fine, so wait a moment and go on.
+                eprintln!("accepting a connection: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let router = router.clone();
         tokio::spawn(async move {
             let svc = hyper::service::service_fn(

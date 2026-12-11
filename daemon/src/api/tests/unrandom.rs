@@ -162,6 +162,17 @@ async fn targets_hooks_and_the_value() {
         )
         .await;
     assert_eq!(s, StatusCode::CONFLICT);
+    // Asking for what already is needs no ptrace: answered while paused too.
+    let (s, _) = t.call("POST", &url(RANGE, "install"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = t
+        .call(
+            "POST",
+            &url("UnityEngine.Random::get_value()", "uninstall"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
     // The value changes all the same.
     let (s, _) = t
         .call(

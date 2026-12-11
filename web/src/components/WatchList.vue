@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import Button from 'openvue/button'
 import Menu from 'openvue/menu'
 import type { MenuItem } from 'openvue/menuitem'
@@ -8,6 +8,7 @@ import { addressActions, asMenu, can } from '../actions'
 import { count, pointerExpr } from '../format'
 import { useGroupedDrag } from '../composables/groups'
 import { useGuard } from '../composables/guard'
+import { useRowMenu } from '../composables/rowMenu'
 import { ask } from '../composables/ask'
 import { coarse } from '../composables/pointer'
 import { refocus } from '../composables/refocus'
@@ -41,22 +42,11 @@ const listLost = computed(() => {
 })
 
 // One menu for every entry's other actions (the row's button, or a right-click on the row).
-const menu = ref<InstanceType<typeof Menu> | null>(null)
-const menuFor = ref<WatchItem | null>(null)
-const menuOpen = ref(false)
+const { row: menuFor, shown: menuOpen, isOpen: menuOpenFor, open: openMenu } = useRowMenu<WatchItem>((it) => it.id)
 const card = ref<HTMLElement | null>(null)
 const heading = ref<HTMLElement | null>(null)
 // Every entry's actions button, in the order they show.
 const moreButtons = () => [...(card.value?.querySelectorAll<HTMLElement>('tr.entry .more') ?? [])]
-
-function openMenu(e: Event, it: WatchItem, at: HTMLElement) {
-  const m = menu.value
-  if (!m) return
-  // The same button again closes it; another row's moves it there.
-  if (menuOpen.value && menuFor.value?.id === it.id && e.type === 'click') return m.hide()
-  menuFor.value = it
-  m.show(e, at)
-}
 
 const { undoable } = useGuard()
 
@@ -118,15 +108,12 @@ const menuItems = computed<MenuItem[]>(() => {
 })
 
 // A group's actions in a menu of their own, so its header reads as a heading.
-const groupMenu = ref<InstanceType<typeof Menu> | null>(null)
-const groupFor = ref<{ name: string; items: WatchItem[] } | null>(null)
-const groupOpen = ref(false)
-function openGroupMenu(e: Event, sec: { name: string; items: WatchItem[] }) {
-  const same = groupOpen.value && groupFor.value?.name === sec.name
-  groupFor.value = sec
-  if (same) groupMenu.value?.hide()
-  else groupMenu.value?.show(e)
-}
+const {
+  row: groupFor,
+  shown: groupOpen,
+  isOpen: groupOpenFor,
+  open: openGroupMenu,
+} = useRowMenu<{ name: string; items: WatchItem[] }>((g) => g.name, 'groupMenu')
 const groupItems = computed<MenuItem[]>(() => {
   const g = groupFor.value
   if (!g) return []
@@ -139,9 +126,6 @@ const groupItems = computed<MenuItem[]>(() => {
 // Entries whose location does not lead anywhere now (a restarted game, a menu not yet open).
 const lost = (items: WatchItem[]) => items.filter((it) => it.address === null).length
 const LOST_TITLE = 'Their pointers or named steps lead nowhere now; they resolve by themselves once the game has them again.'
-
-onMounted(() => w.start())
-onUnmounted(() => w.stop())
 
 const {
   sections, grouped, collapsed, shown, toggle, newGroup, setGroup, renameGroup,
@@ -226,7 +210,7 @@ const {
                   class="more gmore"
                   :aria-label="`Actions for group ${sec.name}`"
                   aria-haspopup="menu"
-                  :aria-expanded="groupOpen && groupFor?.name === sec.name"
+                  :aria-expanded="groupOpenFor(sec)"
                   title="Set all, rename, ungroup"
                   @click="openGroupMenu($event, sec)"
                 >
@@ -244,7 +228,7 @@ const {
               v-for="data in sec.items"
               :key="data.id"
               :item="data"
-              :menu-open="menuOpen && menuFor?.id === data.id"
+              :menu-open="menuOpenFor(data)"
               :class="marker('r:' + data.id)"
               draggable="true"
               @edit="openDialog"

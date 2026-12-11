@@ -6,6 +6,7 @@ use super::{Args, Out, ToolDef, b, bad, one_of, s, schema};
 #[cfg(feature = "repo")]
 use super::{json, text};
 use crate::engine::Engine;
+use crate::engine::saved::Kind;
 use crate::features::Feature;
 use crate::knowledge::{self, SUMMARY_MAX};
 
@@ -19,7 +20,7 @@ pub(super) const TOOLS: &[ToolDef] = &[ToolDef {
         holds only on some platforms in its title: `## Shells [proton]` (tags linux, windows, \
         macos, proton, native; untagged applies everywhere). summary: replaces \
         the summary (keep it to a few lines: the engine, the types it uses, what works). \
-        write replaces everything. With shared repositories (several may be set; \
+        write replaces everything (empty text removes the notes). With shared repositories (several may be set; \
         the first is the default): repo compares this game's notes and lists with each, \
         games lists the games one has, download fetches them \
         (a file that differs here is kept unless overwrite), upload opens a pull request \
@@ -59,7 +60,7 @@ pub(super) const TOOLS: &[ToolDef] = &[ToolDef {
     },
     needs: &[Feature::Mcp, Feature::Files],
     read_only: false,
-    destructive: false,
+    destructive: true,
     run: knowledge,
 }];
 
@@ -140,13 +141,13 @@ pub(super) fn on_attach(e: &Engine) -> String {
     if !k.notes.text.trim().is_empty() {
         out.push(summary(e).unwrap_or_default());
     }
-    for (folder, names) in &k.lists {
+    for (kind, names) in &k.lists {
+        let what = match kind {
+            Kind::Watch => "address lists",
+            Kind::Pointers if e.features().has(Feature::Pointers) => "pointer lists",
+            _ => continue,
+        };
         if !names.is_empty() {
-            let what = if *folder == "watch" {
-                "address lists"
-            } else {
-                "pointer lists"
-            };
             out.push(format!(
                 "Saved {what}: {} (saved_lists load).",
                 names.join(", ")
@@ -168,15 +169,20 @@ fn knowledge(e: &Arc<Engine>, a: &Args) -> Out {
     match action.as_str() {
         "read" => read(e, a.opt_str("section").as_deref()),
         "append" | "summary" | "write" => {
-            let add = a.str("text")?;
-            let old = e.notes()?.text;
-            let text = match action.as_str() {
-                "append" => knowledge::put_section(&old, &add),
-                "summary" => knowledge::put_summary(&old, &add),
-                _ => add,
+            let add = match action.as_str() {
+                "write" => a.opt_str("text").unwrap_or_default(),
+                _ => a.str("text")?,
             };
-            let n = e.set_notes(&text)?;
-            Ok(format!("Notes saved ({} bytes).", n.text.len()))
+            let n = e.edit_notes(|old| match action.as_str() {
+                "append" => knowledge::put_section(old, &add),
+                "summary" => knowledge::put_summary(old, &add),
+                _ => add.clone(),
+            })?;
+            Ok(if n.text.is_empty() {
+                "Notes removed.".into()
+            } else {
+                format!("Notes saved ({} bytes).", n.text.len())
+            })
         }
         #[cfg(feature = "repo")]
         "repo" | "games" | "download" | "upload" => repo(e, a, &action),

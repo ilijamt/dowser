@@ -23,6 +23,8 @@ export const useViewerStore = defineStore('viewer', () => {
   /** The disassembly, in code mode (instead of `view`). */
   const code = ref<Disassembly | null>(null)
   const error = ref('')
+  /** Why the last write failed. */
+  const writeError = ref('')
   /** Byte indexes that changed in the last refresh. */
   const changed = ref(new Set<number>())
   const selected = ref(0)
@@ -146,26 +148,23 @@ export const useViewerStore = defineStore('viewer', () => {
     }
   }
 
-  async function writeByte(index: number, value: number) {
-    if (start.value === null) return
-    try {
-      await api.write(toHex(start.value + BigInt(index)), 'bytes', value.toString(16).padStart(2, '0'))
-    } catch (e) {
-      error.value = errorText(e)
-    }
-    await load()
-  }
-
-  async function writeValue(index: number, type: ValueType, value: string) {
-    if (start.value === null) return
+  /** Writes at the byte `index` of the view; true when it went through. A failure stays in
+   * `writeError` until the next write (a refresh clears only `error`). */
+  async function write(index: number, type: ValueType, value: string) {
+    if (start.value === null) return false
+    writeError.value = ''
+    let ok = true
     try {
       await api.write(toHex(start.value + BigInt(index)), type, value)
-      error.value = ''
     } catch (e) {
-      error.value = errorText(e)
+      writeError.value = errorText(e)
+      ok = false
     }
     await load()
+    return ok
   }
+  const writeByte = (index: number, value: number) => write(index, 'bytes', value.toString(16).padStart(2, '0'))
+  const writeValue = write
 
   // Code rarely changes (a catcher's patch), so the disassembly is refreshed every 5 s.
   const poll = usePoll(load, () => (mode.value === 'code' ? 5000 : 500), {
@@ -178,7 +177,7 @@ export const useViewerStore = defineStore('viewer', () => {
   const stopPolling = () => poll.stop()
 
   return {
-    expr, view, code, error, changed, selected, line, history, mode, start, loaded, bytes,
+    expr, view, code, error, writeError, changed, selected, line, history, mode, start, loaded, bytes,
     load, go, show, setMode, back, scroll, scrollCode, writeByte, writeValue, startPolling, stopPolling,
   }
 })

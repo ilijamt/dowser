@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
 import { api, errorText, type ResultItem, type ScanRequest, type TabInfo, type ValueType } from '../api'
-import { reconcile, steady } from '../poll'
+import { reconcile, steady, useLatest } from '../poll'
 import { IDLE_MS, useDaemonStore } from './daemon'
 import { useSessionStore } from './session'
 import { useSavedFiles } from '../composables/savedFiles'
@@ -41,9 +41,9 @@ export const useScanStore = defineStore('scan', () => {
   const type = computed<ValueType | null>(() => info.value?.type ?? null)
 
   // Numbers each fetch, so a slow reply for a page or tab left meanwhile is dropped.
-  let asked = 0
+  const asked = useLatest()
   async function loadResults() {
-    const n = ++asked
+    const latest = asked.begin()
     const t = info.value
     if (!t || t.count === 0) {
       items.value = []
@@ -52,7 +52,7 @@ export const useScanStore = defineStore('scan', () => {
     }
     try {
       const r = await api.results(t.id, offset.value, PAGE)
-      if (n !== asked) return
+      if (!latest()) return
       fetched = Date.now()
       total.value = r.total
       items.value = reconcile(items.value, r.items, (it) => `${it.type}:${it.address}`)
@@ -62,7 +62,7 @@ export const useScanStore = defineStore('scan', () => {
         await loadResults()
       }
     } catch (e) {
-      if (n === asked) session.report(e)
+      if (latest()) session.report(e)
     }
   }
 

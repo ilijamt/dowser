@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { api, ApiError, FEATURES, type Feature, type JobKind, type Status } from '../api'
-import { steady, usePoll } from '../poll'
+import { steady, useLatest, usePoll } from '../poll'
 import { useSessionStore, type ErrorPlace } from './session'
 
 /** Status poll interval while no job runs. */
@@ -16,7 +16,7 @@ export const useDaemonStore = defineStore('daemon', () => {
   const listeners: StatusListener[] = []
   let failures = 0
   /** Numbers each refresh, so a slow reply cannot overwrite a newer one. */
-  let latest = 0
+  const refreshes = useLatest()
   /** The listeners of the last refresh, which an action waits for. */
   let settled: Promise<unknown> = Promise.resolve()
 
@@ -41,15 +41,15 @@ export const useDaemonStore = defineStore('daemon', () => {
 
   async function refresh() {
     if (!session.connected) return
-    const seq = ++latest
+    const latest = refreshes.begin()
     try {
       const s = await api.status()
-      if (seq !== latest) return
+      if (!latest()) return
       status.value = s
       failures = 0
       settled = Promise.allSettled(listeners.map((fn) => fn(s)))
     } catch (e) {
-      if (seq !== latest) return
+      if (!latest()) return
       // The daemon stopped answering (Deck asleep, daemon off): back to the connect form.
       if (e instanceof ApiError && e.status === 0 && ++failures >= 3) {
         session.disconnect('Disconnected, check the Deck: dowserd is not answering.')
@@ -61,7 +61,7 @@ export const useDaemonStore = defineStore('daemon', () => {
 
   function stop() {
     poll.stop()
-    latest++
+    refreshes.bump()
     status.value = null
     failures = 0
     for (const fn of listeners) void fn(null)

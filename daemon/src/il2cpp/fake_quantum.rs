@@ -118,6 +118,7 @@ pub fn game() -> Built {
         h.put(k + V39.parent, value_k);
     }
     for (k, size) in [
+        (frame_k, 0x70),
         (cdb_k, 0x58),
         (block_k, 0x20),
         (entity_k, 0x18),

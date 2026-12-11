@@ -5,7 +5,8 @@ use std::sync::Arc;
 use serde_json::json as js;
 
 use super::{
-    Args, Out, ToolDef, b, bad, count, json, n, one_of, s, schema, value_type, wait, wait_job,
+    Args, Out, ToolDef, b, bad, count, json, n, one_of, pointer_tab, s, schema, value_type, wait,
+    wait_job,
 };
 use crate::engine::{self, Engine, RescanBy};
 use crate::features::Feature;
@@ -61,7 +62,7 @@ pub(super) const TOOLS: &[ToolDef] = &[ToolDef {
     },
     needs: &[Feature::Mcp, Feature::Pointers],
     read_only: false,
-    destructive: false,
+    destructive: true,
     run: pointers,
 }];
 
@@ -78,8 +79,8 @@ fn pointers(e: &Arc<Engine>, a: &Args) -> Out {
                 ],
                 &[],
             )?;
-            e.start_pointer_scan(tab, &a.str("address")?, o)?;
-            finished(e, a, tab)
+            let id = e.start_pointer_scan(tab, &a.str("address")?, o)?;
+            finished(e, id, a, tab)
         }
         "rescan" => {
             let by = match a.opt_str("address") {
@@ -87,8 +88,8 @@ fn pointers(e: &Arc<Engine>, a: &Args) -> Out {
                 None => js!({ "type": a.str("type")?, "value": a.str("value")? }),
             };
             let by: RescanBy = serde_json::from_value(by).map_err(|e| bad(e.to_string()))?;
-            e.start_pointer_rescan(tab, by)?;
-            finished(e, a, tab)
+            let id = e.start_pointer_rescan(tab, by)?;
+            finished(e, id, a, tab)
         }
         "paths" => paths(e, tab, offset, limit, a.get("type")?),
         "targets" => {
@@ -124,16 +125,12 @@ fn pointers(e: &Arc<Engine>, a: &Args) -> Out {
 }
 
 /// After a scan or rescan: how it ended and the first paths, or that it still runs.
-fn finished(e: &Engine, a: &Args, tab: Option<u32>) -> Out {
-    if let Some(running) = wait_job(e, a, 120, 300)? {
+fn finished(e: &Engine, id: u64, a: &Args, tab: Option<u32>) -> Out {
+    if let Some(running) = wait_job(e, id, a, 120, 300)? {
         return Ok(running);
     }
     let st = e.status();
-    let p = st
-        .pointers
-        .iter()
-        .flatten()
-        .find(|p| tab.is_none_or(|t| p.id == t))
+    let p = pointer_tab(&st, tab)
         .ok_or_else(|| engine::Error::NotFound("no such pointer tab".into()))?;
     let v = json(p);
     let mut out = format!(

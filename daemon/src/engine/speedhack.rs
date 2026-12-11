@@ -7,8 +7,9 @@
 
 use serde::Serialize;
 
+use super::hooks::{self, Owner, Patched};
 use super::*;
-use crate::inject::{self, PAGE, READ};
+use crate::inject::{self, PAGE};
 use crate::modules::exports::{self, through_thunks};
 use crate::speedhack::{
     self as sh, Built, Desc, GEN, Kind, LINES, MAX_HOOKS, P_COUNT, SPEED, TABLE, fake,
@@ -16,7 +17,7 @@ use crate::speedhack::{
 use crate::trace::{Patch, tracee};
 
 /// Hooks dowser put in the game, and the speed it wants.
-struct On {
+pub(super) struct On {
     /// The state page: header, speed, generation and one line per hook.
     state: u64,
     generation: u64,
@@ -30,6 +31,17 @@ struct Hooked {
     patch: Vec<u8>,
     /// Its line on the state page.
     line: usize,
+}
+
+impl Hooked {
+    /// The patch that puts the original bytes back.
+    fn undo(&self) -> Patch<'_> {
+        Patch {
+            at: self.desc.at,
+            expect: &self.patch,
+            new: &self.desc.stolen,
+        }
+    }
 }
 
 /// The `speedhack` feature's state.
@@ -115,20 +127,9 @@ fn name_of(t: &Target, mods: &Modules) -> (String, String) {
 fn plan(
     mem: &dyn Memory,
     t: &Target,
-    occupied: &[(u64, usize)],
+    occupied: &[Patched],
 ) -> std::result::Result<inject::Stolen, String> {
-    if occupied
-        .iter()
-        .any(|&(a, l)| t.at < a + l as u64 && a < t.at + READ as u64)
-    {
-        return Err(
-            "a catcher, an enabled script or the unrandomizer patched the code there".into(),
-        );
-    }
-    let mut code = [0u8; READ];
-    let n = mem.read_at(t.at, &mut code);
-    let stolen = inject::steal(&code[..n], t.at)?;
-    sh::check_stolen(&stolen)?;
+    let stolen = hooks::steal(mem, t.at, occupied)?;
     let end = t.at + stolen.bytes().len() as u64;
     // A jump back to the start (a retry loop) would run the stub again inside the call and
     // scale the time twice; one into the moved bytes would land in the patch.
@@ -230,37 +231,30 @@ impl On {
             .map_err(fail)
     }
 
-    /// Puts every function's original bytes back, threads stepped off the patches past
-    /// their first byte. The pages stay: a thread inside a stub returns through it.
+    /// Every hook's undo.
+    pub(super) fn undo(&self) -> Vec<Patch<'_>> {
+        self.hooks.iter().map(Hooked::undo).collect()
+    }
+
+    /// Puts every function's original bytes back (`hooks::unpatch`). The pages stay: a
+    /// thread inside a stub returns through it.
     fn remove(&self, mem: &dyn Memory) -> std::io::Result<()> {
-        let mut patches = Vec::new();
-        let mut avoid = Vec::new();
-        for h in &self.hooks {
-            let mut now = vec![0u8; h.patch.len()];
-            // Not our patch any more (the module was unloaded): nothing to put back.
-            if mem.read_at(h.desc.at, &mut now) != now.len() || now != h.patch {
-                continue;
-            }
-            patches.push(Patch {
-                at: h.desc.at,
-                expect: &h.patch,
-                new: &h.desc.stolen,
-            });
-            avoid.push((h.desc.at + 1, h.desc.at + h.patch.len() as u64));
-        }
-        if patches.is_empty() {
-            return Ok(());
-        }
-        tracee(mem)?.patch_code(&patches, &avoid)
+        hooks::unpatch(mem, &self.undo(), &[]).map(drop)
     }
 }
 
 impl Speedhack {
     /// The code ranges the hooks patched.
-    pub(super) fn occupied(&self) -> Vec<(u64, usize)> {
+    pub(super) fn occupied(&self) -> Vec<Patched> {
         self.on
             .iter()
-            .flat_map(|o| o.hooks.iter().map(|h| (h.desc.at, h.patch.len())))
+            .flat_map(|o| {
+                o.hooks.iter().map(|h| Patched {
+                    at: h.desc.at,
+                    len: h.patch.len(),
+                    owner: Owner::Speedhack,
+                })
+            })
             .collect()
     }
 
@@ -270,12 +264,11 @@ impl Speedhack {
         })
     }
 
-    /// Lets go of `mem`, the process being released: back to speed 1, and the hooks out
-    /// unless a clock is ahead of real time (then they stay until the game exits, logged).
-    pub(super) fn release(&mut self, mem: &dyn Memory) {
-        let Some(mut on) = self.on.take() else {
-            return;
-        };
+    /// Lets go of `mem`, the process being released: back to speed 1, and the hooks to
+    /// take out, unless a clock is ahead of real time (then they stay until the game
+    /// exits, logged).
+    pub(super) fn release(&mut self, mem: &dyn Memory) -> Option<On> {
+        let mut on = self.on.take()?;
         if let Err(e) = on.write_speed(mem, sh::ONE) {
             eprintln!("dowserd: speedhack: {}", e.message());
         }
@@ -283,11 +276,9 @@ impl Speedhack {
             eprintln!(
                 "dowserd: speedhack: the game's clock is ahead of real time; its hooks stay in the game at normal speed until it exits"
             );
-            return;
+            return None;
         }
-        if let Err(e) = on.remove(mem) {
-            eprintln!("dowserd: speedhack: putting the time functions back failed: {e}");
-        }
+        Some(on)
     }
 }
 
@@ -302,12 +293,16 @@ impl State {
 
     /// Takes over hooks a previous dowserd left in this game (found by the page behind a
     /// hook's jump), once per attach.
-    fn adopt_speedhack(&mut self, mem: &dyn Memory, mods: &Modules) {
+    pub(super) fn adopt_speedhack(&mut self) {
         if self.speedhack.on.is_some() || self.speedhack.looked {
             return;
         }
+        let Ok((mem, mods)) = self.speed_target() else {
+            return;
+        };
+        let mem = &*mem;
         self.speedhack.looked = true;
-        let (targets, _) = targets(mem, mods);
+        let (targets, _) = targets(mem, &mods);
         let Some(state) = targets.iter().find_map(|t| t.hooked) else {
             return;
         };
@@ -345,12 +340,10 @@ impl State {
     }
 
     fn speed_view(&mut self) -> Result<SpeedView> {
+        self.adopt_speedhack();
         let (mem, mods) = self.speed_target()?;
-        self.adopt_speedhack(&*mem, &mods);
         let (targets, missing) = targets(&*mem, &mods);
-        let mut occupied = self.catchers.occupied();
-        occupied.extend(self.scripts.occupied(""));
-        occupied.extend(self.unrandom.occupied());
+        let occupied = self.patched(Some(&Owner::Speedhack));
         let on = self.speedhack.on.as_ref();
         let by_at: std::collections::HashMap<u64, &Target> =
             targets.iter().map(|t| (t.at, t)).collect();
@@ -405,9 +398,7 @@ impl State {
         if let Some(why) = unsupported(&mods) {
             return Err(Error::BadRequest(why));
         }
-        let mut occupied = self.catchers.occupied();
-        occupied.extend(self.scripts.occupied(""));
-        occupied.extend(self.unrandom.occupied());
+        let occupied = self.patched(Some(&Owner::Speedhack));
         let (targets, _) = targets(&*mem, &mods);
         let mut planned = Vec::new();
         let mut refused = Vec::new();
@@ -556,8 +547,8 @@ impl Engine {
         }
         let q = sh::to_q32(speed);
         let mut st = self.lock();
-        let (mem, mods) = st.speed_target()?;
-        st.adopt_speedhack(&*mem, &mods);
+        st.adopt_speedhack();
+        let (mem, _) = st.speed_target()?;
         match st.speedhack.on.as_mut() {
             Some(on) => on.write_speed(&*mem, q)?,
             None => st.install_speedhack(q)?,
@@ -569,8 +560,8 @@ impl Engine {
     /// (taking them out would turn it back): `409` with the reason.
     pub fn remove_speedhack(&self) -> Result<()> {
         let mut st = self.lock();
-        let (mem, mods) = st.speed_target()?;
-        st.adopt_speedhack(&*mem, &mods);
+        st.adopt_speedhack();
+        let (mem, _) = st.speed_target()?;
         if st.speedhack.on.is_none() {
             return Ok(());
         }

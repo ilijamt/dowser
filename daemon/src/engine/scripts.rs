@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::Serialize;
 
+use super::hooks::{self, Owner, Patched};
 use super::*;
 use crate::auto_assembler::{self, Node};
 use crate::cave;
@@ -98,7 +99,7 @@ struct Enabled {
 }
 
 /// The `scripts` feature's state: the enabled scripts. Letting the process go restores
-/// them (`release`).
+/// them (`State::release_patches`).
 #[derive(Default)]
 pub(super) struct Scripts {
     enabled: BTreeMap<String, Enabled>,
@@ -109,25 +110,30 @@ impl Scripts {
         self.enabled.keys().next().map(String::as_str)
     }
 
-    /// The code ranges the enabled scripts (other than `except`) wrote.
-    pub(super) fn occupied(&self, except: &str) -> Vec<(u64, usize)> {
+    /// The code ranges the enabled scripts wrote.
+    pub(super) fn occupied(&self) -> Vec<Patched> {
         self.enabled
             .iter()
-            .filter(|(n, _)| *n != except)
-            .flat_map(|(_, e)| e.writes.iter().map(|w| (w.address, w.new.len())))
+            .flat_map(|(n, e)| {
+                e.writes.iter().map(|w| Patched {
+                    at: w.address,
+                    len: w.new.len(),
+                    owner: Owner::Script(n.clone()),
+                })
+            })
             .collect()
     }
 
-    /// Puts back what every enabled script replaced in `mem`, the process being let go;
-    /// a failure (a game that exited, bytes it changed since) is logged and the rest
-    /// still go back. Code ranges never overlap a catcher's or each other's, so the order
-    /// does not matter.
-    pub(super) fn release(&mut self, mem: &dyn Memory) {
-        for (name, en) in std::mem::take(&mut self.enabled) {
-            if let Err(e) = restore(mem, &en) {
-                eprintln!("dowserd: script {name:?}: {e}");
-            }
-        }
+    /// Every enabled script's undo, for releasing the process.
+    pub(super) fn undo(&self) -> Vec<(Owner, Patch<'_>)> {
+        self.enabled
+            .iter()
+            .flat_map(|(n, e)| e.undo().map(move |p| (Owner::Script(n.clone()), p)))
+            .collect()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.enabled.clear();
     }
 
     /// The symbols the enabled scripts (other than `except`) registered.
@@ -144,13 +150,6 @@ type Outcome<T> = std::result::Result<T, String>;
 
 fn fail<E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> String + '_ {
     move |e| format!("{what}: {e}")
-}
-
-fn hex_bytes(b: &[u8]) -> String {
-    b.iter()
-        .map(|x| format!("{x:02x}"))
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// Writes `writes` (`new` over `original`) in one `patch_code`, with every thread stepped
@@ -171,17 +170,32 @@ fn patch(t: &dyn Tracee, writes: &[(u64, &[u8], &[u8])]) -> Outcome<()> {
         .map_err(fail("patching the game's code"))
 }
 
-/// Puts back what the enable replaced, where the game still holds what it wrote. Its
-/// own pages need nothing.
-fn restore(mem: &dyn Memory, en: &Enabled) -> Outcome<()> {
-    let t = tracee(mem).map_err(fail("writing the game's code"))?;
-    let back: Vec<_> = en
-        .writes
-        .iter()
-        .filter(|w| !w.original.is_empty())
-        .map(|w| (w.address, &w.new[..], &w.original[..]))
-        .collect();
-    patch(t, &back).map_err(|e| format!("putting the original bytes back: {e}"))
+impl Enabled {
+    /// What puts the enable's writes back. Its own pages need nothing.
+    fn undo(&self) -> impl Iterator<Item = Patch<'_>> {
+        self.writes
+            .iter()
+            .filter(|w| !w.original.is_empty())
+            .map(|w| Patch {
+                at: w.address,
+                expect: &w.new,
+                new: &w.original,
+            })
+    }
+}
+
+/// Puts back what the enable replaced, where the game still holds what it wrote; a write
+/// the game changed since is left as it is, and named in the answer.
+fn restore(mem: &dyn Memory, en: &Enabled) -> Outcome<Option<String>> {
+    let undo: Vec<Patch> = en.undo().collect();
+    let gone = hooks::unpatch(mem, &undo, &[]).map_err(fail("putting the original bytes back"))?;
+    Ok((!gone.is_empty()).then(|| {
+        let at: Vec<String> = gone.iter().map(|a| format!("0x{a:x}")).collect();
+        format!(
+            "the game changed the code at {} since it was written, so it was left as it is",
+            at.join(", ")
+        )
+    }))
 }
 
 /// The assembler writes 64-bit code; over 32-bit code it would crash the game.
@@ -333,7 +347,7 @@ impl Run<'_> {
         Ok(true)
     }
 
-    fn restore(&self, en: &Enabled) -> Outcome<()> {
+    fn restore(&self, en: &Enabled) -> Outcome<Option<String>> {
         restore(&*self.r.mem, en)
     }
 }
@@ -366,10 +380,7 @@ impl State {
         self.target()?.require_running()?;
         let r = self.resolver_for([])?;
         check_64(&r)?;
-        let mut occupied = self.catchers.occupied();
-        occupied.extend(self.scripts.occupied(name));
-        occupied.extend(self.speedhack.occupied());
-        occupied.extend(self.unrandom.occupied());
+        let occupied = hooks::ranges(&self.patched(Some(&Owner::Script(name.into()))));
         Ok(Run {
             r,
             symbols: self.scripts.symbols(name),
@@ -480,10 +491,7 @@ impl Engine {
             let mut st = self.lock();
             st.target()?;
             let text = st.script_text(name)?;
-            let mut occupied = st.catchers.occupied();
-            occupied.extend(st.scripts.occupied(name));
-            occupied.extend(st.speedhack.occupied());
-            occupied.extend(st.unrandom.occupied());
+            let occupied = hooks::ranges(&st.patched(Some(&Owner::Script(name.into()))));
             let symbols = st.scripts.symbols(name);
             (text, st.resolver_for([])?, occupied, symbols)
         };
@@ -536,8 +544,8 @@ impl Engine {
                         .map(|w| CheckWrite {
                             address: format!("0x{:x}", w.address),
                             static_name: r.mods.static_name(w.address),
-                            original: hex_bytes(&w.original),
-                            new: hex_bytes(&w.new),
+                            original: value::hex_bytes(&w.original, " "),
+                            new: value::hex_bytes(&w.new, " "),
                             before: rows(&w.original, w.address),
                             after: rows(&w.new, w.address),
                         })
@@ -556,20 +564,9 @@ impl Engine {
         let (r, at) = self.address(address)?;
         check_64(&r)?;
         let taken: Vec<String> = {
-            let st = self.lock();
-            let mut occupied = st.catchers.occupied();
-            occupied.extend(st.scripts.occupied(""));
-            occupied.extend(st.speedhack.occupied());
-            occupied.extend(st.unrandom.occupied());
-            if occupied
-                .iter()
-                .any(|&(a, l)| at < a + l as u64 && a < at + READ as u64)
-            {
-                return Err(Error::BadRequest(
-                    "a catcher, an enabled script, the speedhack or the unrandomizer already patched the code there"
-                        .into(),
-                ));
-            }
+            let mut st = self.lock();
+            let occupied = st.patched(None);
+            hooks::steal(&*r.mem, at, &occupied).map_err(Error::BadRequest)?;
             st.list.scripts.iter().map(|s| s.name.clone()).collect()
         };
         let mut code = [0u8; READ];
@@ -662,9 +659,12 @@ impl Engine {
                     ));
                     false
                 });
-                let restored = if done { Ok(()) } else { run.restore(&en) };
+                let restored = if done { Ok(None) } else { run.restore(&en) };
                 match restored {
-                    Ok(()) => Ok(error),
+                    Ok(left) => Ok(match (error, left) {
+                        (Some(d), Some(l)) => Some(format!("{d}; {l}")),
+                        (d, l) => d.or(l),
+                    }),
                     Err(e) => Err(match error {
                         Some(d) => format!("{d}; {e}"),
                         None => e,

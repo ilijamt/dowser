@@ -17,6 +17,8 @@ use job::{Job, JobGuard};
 mod address_list;
 mod catchers;
 #[cfg(feature = "debugger")]
+mod hooks;
+#[cfg(feature = "debugger")]
 pub use catchers::HookCode;
 mod job;
 pub mod knowledge;
@@ -59,6 +61,7 @@ use pointer_tabs::Pointers;
 use tabs::{TabItem, TabKind, Tabs};
 use watch::Watch;
 pub use watch::{MAX_ENTRIES as MAX_WATCH_ENTRIES, WatchItem, WatchPatch};
+pub use watch_files::{SavedEntry, SavedWatch};
 
 pub use pointer_tabs::{ByAddress, ByValue, PathItem, PointerStatus, RescanBy, Targets};
 pub use scan_files::FileOutcome;
@@ -333,6 +336,8 @@ struct State {
     /// The unrandomizer's hooks and value.
     #[cfg(feature = "debugger")]
     unrandom: unrandom::Unrandom,
+    /// dowserd is stopping or restarting (`Engine::shutdown`): nothing new may start.
+    closing: bool,
 }
 
 impl Default for State {
@@ -354,6 +359,7 @@ impl Default for State {
             speedhack: speedhack::Speedhack::default(),
             #[cfg(feature = "debugger")]
             unrandom: unrandom::Unrandom::default(),
+            closing: false,
         }
     }
 }
@@ -443,9 +449,19 @@ impl State {
         Ok((r.mem.clone(), addr, r.ptr_size()))
     }
 
-    /// Refuses while a job runs.
+    /// Refuses while a job runs, and once dowserd is stopping: attaching, jobs and code
+    /// injection all start from here.
     fn idle(&self) -> Result<()> {
+        self.open()?;
         self.job.map_or(Ok(()), |j| Err(j.busy()))
+    }
+
+    /// Refuses once dowserd is stopping.
+    fn open(&self) -> Result<()> {
+        if self.closing {
+            return Err(Error::Conflict("dowser is stopping".into()));
+        }
+        Ok(())
     }
 
     /// Refuses while a script is enabled: `what` would replace or drop it.
@@ -477,15 +493,13 @@ impl State {
     /// variables. The old process is let go first. Only the pointer tabs are kept.
     fn released(&mut self, target: Option<Target>) -> Self {
         if let Some(old) = self.target.as_mut() {
-            // Never left stopped; then its code is put back (scripts, catchers).
+            // Never left stopped; then its code is put back.
             old.unpause();
             #[cfg(feature = "debugger")]
-            self.scripts.release(&*old.mem);
-            #[cfg(feature = "debugger")]
-            self.unrandom.release(&*old.mem);
-            self.catchers.release(&*old.mem);
-            #[cfg(feature = "debugger")]
-            self.speedhack.release(&*old.mem);
+            {
+                let mem = old.mem.clone();
+                self.release_patches(&*mem);
+            }
         }
         Self {
             target,
@@ -494,6 +508,7 @@ impl State {
             // The unrandomizer's value (its hooks went with the old process).
             #[cfg(feature = "debugger")]
             unrandom: std::mem::take(&mut self.unrandom),
+            closing: self.closing,
             ..Self::default()
         }
     }
@@ -517,6 +532,15 @@ impl TabItem for Tab {
 }
 
 impl Tab {
+    /// Empties the tab as a new one, keeping its id and name.
+    fn fresh(&mut self) {
+        *self = Self {
+            id: self.id,
+            name: std::mem::take(&mut self.name),
+            ..Self::default()
+        };
+    }
+
     /// The first scan or the saved scan a relative next scan compares with, if any.
     fn compare_base(&self, req: &Request) -> Result<Option<Arc<ScanSet>>> {
         if self.results.is_none() || !req.op.relative() {
@@ -793,7 +817,8 @@ impl Engine {
         st.idle()?;
         let mem = self.host.open(pid).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => Error::NotFound(format!("no process {pid}")),
-            _ => Error::BadRequest(format!("attaching to {pid}: {e}")),
+            std::io::ErrorKind::InvalidInput => Error::BadRequest(e.to_string()),
+            _ => Error::Failed(format!("attaching to {pid}: {e}")),
         })?;
         let name = self
             .host
@@ -871,11 +896,14 @@ impl Engine {
         if let Some(j) = st.job.filter(|j| *j == Job::Trace) {
             return Err(j.busy());
         }
+        if on {
+            st.open()?;
+        }
         let t = st.target_mut()?;
         if on {
             t.mem
                 .pause()
-                .map_err(|e| Error::BadRequest(format!("pausing {}: {e}", t.name)))?;
+                .map_err(|e| Error::Failed(format!("pausing {}: {e}", t.name)))?;
         } else {
             t.mem.resume();
         }
@@ -891,10 +919,11 @@ impl Engine {
         let t = st.target_mut()?;
         t.mem
             .kill()
-            .map_err(|e| Error::BadRequest(format!("killing {}: {e}", t.name)))
+            .map_err(|e| Error::Failed(format!("killing {}: {e}", t.name)))
     }
 
-    pub fn start_scan(self: &Arc<Self>, tab: Option<u32>, mut req: Request) -> Result<()> {
+    /// Starts a scan in tab `tab`, in the background; returns the job's id.
+    pub fn start_scan(self: &Arc<Self>, tab: Option<u32>, mut req: Request) -> Result<u64> {
         let mut st = self.lock();
         let t = st.target()?;
         let mem = t.mem.clone();
@@ -1039,12 +1068,7 @@ impl Engine {
     /// Drops tab `tab`'s results, history and saved scans; its label stays.
     pub fn reset(&self, tab: Option<u32>) -> Result<()> {
         let mut st = self.lock();
-        let t = st.idle_tab(tab)?;
-        *t = Tab {
-            id: t.id,
-            name: std::mem::take(&mut t.name),
-            ..Tab::default()
-        };
+        st.idle_tab(tab)?.fresh();
         Ok(())
     }
 
@@ -1095,17 +1119,26 @@ impl Engine {
         Ok(())
     }
 
+    /// From now on refuses attaching, pausing, jobs and code injection (`409 conflict`,
+    /// "dowser is stopping"), ahead of `shutdown`.
+    pub fn close(&self) {
+        self.lock().closing = true;
+    }
+
     /// Releases the process: closes its memory, drops results and the watch list.
     /// Lets the process go before dowserd exits: stops the running job, resumes a paused
     /// game and puts back the code catchers patched (a hook left behind keeps running
     /// stubs in the game, and a later install would hook the hook).
     pub fn shutdown(&self) {
+        // First, so no job, attach, pause or hook starts from here on.
+        self.close();
         self.stop(None);
         // Longer than find what writes may take to let go of the game's threads (2 s), so
         // the catchers' removal below can attach; well inside main's 3.5 s limit, which
         // leaves the removal the rest.
         let until = std::time::Instant::now() + std::time::Duration::from_millis(2500);
         while self.lock().job.is_some() && std::time::Instant::now() < until {
+            self.progress.cancel();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let mut st = self.lock();

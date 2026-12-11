@@ -2,13 +2,12 @@
 //! and jobs.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use super::{
-    Args, Out, ToolDef, b, bad, count, json, n, one_of, plural, s, schema, tab, text, type_name,
-    value_type, wait, wait_job,
+    Args, Out, ToolDef, b, bad, count, json, n, one_of, plural, plurals, s, schema, search_tab,
+    tab, text, type_name, value_type, wait, wait_for, wait_job,
 };
 use crate::engine::{self, Engine, Status, WatchPatch};
 use crate::features::Feature;
@@ -52,7 +51,7 @@ pub(super) const TOOLS: &[ToolDef] = &[
         },
         needs: MCP,
         read_only: false,
-        destructive: false,
+        destructive: true,
         run: attach,
     },
     ToolDef {
@@ -62,7 +61,7 @@ pub(super) const TOOLS: &[ToolDef] = &[
         schema: || schema(&[], &[]),
         needs: MCP,
         read_only: false,
-        destructive: false,
+        destructive: true,
         run: |e, _| e.detach().map(|()| "Detached.".into()),
     },
     ToolDef {
@@ -112,7 +111,7 @@ pub(super) const TOOLS: &[ToolDef] = &[
             fixed after the first scan (scan_tab reset to change them).",
         schema: scan_schema,
         needs: MCP,
-        read_only: true,
+        read_only: false,
         destructive: false,
         run: scan,
     },
@@ -171,7 +170,7 @@ pub(super) const TOOLS: &[ToolDef] = &[
         },
         needs: MCP,
         read_only: false,
-        destructive: false,
+        destructive: true,
         run: scan_tab,
     },
     ToolDef {
@@ -189,7 +188,7 @@ pub(super) const TOOLS: &[ToolDef] = &[
         },
         needs: MCP,
         read_only: false,
-        destructive: false,
+        destructive: true,
         run: |e, a| {
             let ty: ValueType = a.get("type")?.ok_or_else(|| bad("type is required"))?;
             e.write(&a.str("address")?, ty, &a.str("value")?)
@@ -233,18 +232,23 @@ pub(super) const TOOLS: &[ToolDef] = &[
         },
         needs: MCP,
         read_only: false,
-        destructive: false,
+        destructive: true,
         run: address_list,
     },
     ToolDef {
         name: "job",
         description: "The running job (scan, pointer scan, find_writes, ...): wait for it \
-            (up to timeout seconds, default 30) or stop it. A stopped next scan has filtered \
-            only part of the results.",
+            (up to timeout seconds, default 30) or stop it. With id, only that job (status \
+            names it): another one running is refused; without id, whichever job runs now. A \
+            stopped next scan has filtered only part of the results.",
         schema: || {
             schema(
                 &[
                     ("action", one_of(&["wait", "stop"], "")),
+                    (
+                        "id",
+                        n("The job's id, from status or the tool that started it."),
+                    ),
                     ("timeout", n("wait: seconds, at most 300.")),
                 ],
                 &["action"],
@@ -379,10 +383,7 @@ fn attach(e: &Arc<Engine>, a: &Args) -> Out {
             "Already attached to {} (pid {}); results and the address list ({}{}) are kept.",
             p.name,
             p.pid,
-            match e.watch_list().len() {
-                1 => "1 entry".to_string(),
-                n => format!("{n} entries"),
-            },
+            plurals(e.watch_list().len() as u64, "entry", "entries"),
             e.watch_source()
                 .map(|s| format!(", from saved list {s:?}"))
                 .unwrap_or_default()
@@ -464,16 +465,13 @@ fn scan(e: &Arc<Engine>, a: &Args) -> Out {
     let req: scan::Request =
         Args(with_type).take(&["tab", "wait", "preview"], &["value", "value2"])?;
     let tab = a.tab()?;
-    e.start_scan(tab, req)?;
-    if let Some(running) = wait_job(e, a, 60, 300)? {
+    let id = e.start_scan(tab, req)?;
+    if let Some(running) = wait_job(e, id, a, 60, 300)? {
         return Ok(running);
     }
     let st = e.status();
-    let t = match tab {
-        Some(id) => st.tabs.iter().find(|t| t.id == id),
-        None => st.tabs.first(),
-    }
-    .ok_or_else(|| engine::Error::NotFound("the tab is gone".into()))?;
+    let t =
+        search_tab(&st, tab).ok_or_else(|| engine::Error::NotFound("the tab is gone".into()))?;
     let mut out = format!(
         "Tab {}: {} ({} ms).",
         t.id,
@@ -543,18 +541,27 @@ fn address_list(e: &Arc<Engine>, a: &Args) -> Out {
     for (i, op) in ops.into_iter().enumerate() {
         let o = Args(op);
         let r = run_op(e, &o).map_err(|err| {
-            let code = err.code();
-            engine::Error::BadRequest(format!(
-                "op {} ({}) failed, {code}: {}{}",
-                i + 1,
-                o.opt_str("op").unwrap_or_default(),
-                err.message(),
-                if done.is_empty() {
-                    String::new()
-                } else {
-                    format!("; done before it: {}", done.join(", "))
-                }
-            ))
+            let what = |m: String| {
+                format!(
+                    "op {} ({}) failed: {m}{}",
+                    i + 1,
+                    o.opt_str("op").unwrap_or_default(),
+                    if done.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; done before it: {}", done.join(", "))
+                    }
+                )
+            };
+            // The engine's code stays, so the agent can tell busy from a bad op.
+            match err {
+                engine::Error::BadRequest(m) => engine::Error::BadRequest(what(m)),
+                engine::Error::Conflict(m) => engine::Error::Conflict(what(m)),
+                engine::Error::NotFound(m) => engine::Error::NotFound(what(m)),
+                engine::Error::Busy(m) => engine::Error::Busy(what(m)),
+                engine::Error::Failed(m) => engine::Error::Failed(what(m)),
+                other => other,
+            }
         })?;
         done.push(r);
     }
@@ -668,22 +675,26 @@ fn list_text(e: &Engine) -> String {
 }
 
 fn job(e: &Arc<Engine>, a: &Args) -> Out {
+    let asked = a.opt_u64("id")?;
+    let running = e.running_job();
+    let id = match (asked, running) {
+        (_, None) => return Ok(format!("No job runs.\n{}", status_text(&e.status()))),
+        (Some(id), Some(r)) if id != r => {
+            return Err(engine::Error::Conflict(format!(
+                "job {id} is not running; job {r} is"
+            )));
+        }
+        (_, Some(r)) => r,
+    };
     match a.str("action")?.as_str() {
         "stop" => {
-            e.stop(None);
-            Ok("Stop asked.".into())
+            e.stop(Some(id));
+            Ok(format!("Stop asked for job {id}."))
         }
         "wait" => {
-            let Some(id) = e.running_job() else {
-                return Ok(format!("No job runs.\n{}", status_text(&e.status())));
-            };
             let secs = a.opt_u64("timeout")?.unwrap_or(30).min(300);
-            if e.wait_job(id, Duration::from_secs(secs)) {
-                Ok(format!("Job {id} ended.\n{}", status_text(&e.status())))
-            } else {
-                let p = e.status().job.map_or(0.0, |j| j.progress);
-                Ok(format!("Job {id} still runs ({:.0}%).", p * 100.0))
-            }
+            Ok(wait_for(e, id, secs)
+                .unwrap_or_else(|| format!("Job {id} ended.\n{}", status_text(&e.status()))))
         }
         other => Err(bad(format!("no action {other:?}"))),
     }

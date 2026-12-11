@@ -5,7 +5,7 @@ import { api, ApiError, clearCredentials, errorText, configure, setUnauthorizedH
 const LAST_SERVER = 'dowser:last-server'
 
 /** Where an action's error is shown: next to its card's controls, or '' for the banner under the top bar. */
-export type ErrorPlace = '' | 'connect' | 'processes' | 'scan' | 'watch' | 'pointers' | 'trace' | 'unity' | 'browse' | 'dict' | 'presets' | 'instances' | 'assets' | 'struct' | 'scripts' | 'speedhack' | 'memory' | 'unrandom' | 'knowledge' | 'settings'
+export type ErrorPlace = '' | 'connect' | 'processes' | 'scan' | 'watch' | 'pointers' | 'trace' | 'unity' | 'browse' | 'dict' | 'presets' | 'instances' | 'struct' | 'scripts' | 'speedhack' | 'memory' | 'unrandom' | 'knowledge' | 'settings'
 
 export const useSessionStore = defineStore('session', () => {
   const saved = JSON.parse(localStorage.getItem(LAST_SERVER) ?? '{}')
@@ -48,16 +48,19 @@ export const useSessionStore = defineStore('session', () => {
     errorAt.value = at
   }
 
-  /** Wraps an action: report its failure, then `reload` either way. */
+  /** Wraps an action: report its failure, then `reload` either way; true when it went through. */
   const withReload =
     (reload: () => Promise<unknown>) =>
-    async (fn: () => Promise<unknown>, at: ErrorPlace = '') => {
+    async (fn: () => Promise<unknown>, at: ErrorPlace = ''): Promise<boolean> => {
+      let ok = true
       try {
         await fn()
       } catch (e) {
+        ok = false
         report(e, at)
       }
       await reload()
+      return ok
     }
 
   async function connect(quiet = false) {

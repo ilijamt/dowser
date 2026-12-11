@@ -254,7 +254,7 @@ impl Engine {
         tab: Option<u32>,
         address: &str,
         o: pointers::Options,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         o.check().map_err(Error::BadRequest)?;
         let (r, target) = self.address(address)?;
         let mut st = self.lock();
@@ -374,7 +374,7 @@ impl Engine {
     /// attached process: run after the game restarts. With `seconds`, keeps checking the
     /// address about once a second for that long and drops every path that misses once.
     /// In the background; poll status.
-    pub fn start_pointer_rescan(self: &Arc<Self>, tab: Option<u32>, by: RescanBy) -> Result<()> {
+    pub fn start_pointer_rescan(self: &Arc<Self>, tab: Option<u32>, by: RescanBy) -> Result<u64> {
         let mut session = None;
         let (want, new_address, run) = match by {
             RescanBy::Address(ByAddress { address, seconds }) => {

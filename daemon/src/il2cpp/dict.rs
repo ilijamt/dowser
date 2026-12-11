@@ -1,14 +1,14 @@
 //! .NET `Dictionary<TKey, TValue>` objects: read
 //! through the runtime's own field and class data, and changed by key.
 
-use super::{ARRAY_DATA, ARRAY_LEN, Il2cpp, OBJECT_HEADER, et, read, read_u64, u32_at, u64_at};
+use super::{ARRAY_DATA, ARRAY_LEN, Il2cpp, MemExt, OBJECT_HEADER, et, read_ptr, u32_at, u64_at};
 use crate::memory::Memory;
 use crate::value::{ValueType, format_bytes, parse_bytes};
 
 /// IL2CPP counts a boxed value type's object header in its field offsets.
 const BOXED_HEADER: i32 = OBJECT_HEADER as i32;
 /// More entries than a dictionary worth editing by hand has.
-const MAX_ENTRIES: usize = 1 << 16;
+pub const MAX_ENTRIES: usize = 1 << 16;
 
 /// One number in a key or value: the whole of a number or enum, a field of a struct.
 #[derive(Clone, Debug)]
@@ -39,6 +39,14 @@ pub struct Entry {
     pub value: Vec<u8>,
 }
 
+impl Entry {
+    /// Not a removed entry: .NET Core keeps those in the array, on its free list, with
+    /// `next` at -2 or below (and the key left in place when it holds no references).
+    pub fn live(&self) -> bool {
+        self.next >= -1
+    }
+}
+
 /// Offsets in the dictionary object.
 #[derive(Clone, Debug)]
 struct Fields {
@@ -50,21 +58,82 @@ struct Fields {
     comparer: u64,
 }
 
+/// What the dictionary object's own fields hold now.
+#[derive(Clone, Debug)]
+pub struct Storage {
+    buckets: u64,
+    /// The entries array object.
+    pub array: u64,
+    n_buckets: usize,
+    pub capacity: usize,
+    /// Entries in use in the array, removed ones included.
+    pub count: usize,
+    pub free_count: i32,
+    version: i32,
+    comparer: u64,
+}
+
+impl Fields {
+    /// The storage, refused past `max` entries.
+    fn storage(&self, mem: &dyn Memory, obj: u64, max: usize) -> Result<Storage, String> {
+        let top = [
+            self.buckets,
+            self.entries,
+            self.count,
+            self.free_count,
+            self.version,
+            self.comparer,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        let o = mem
+            .bytes(obj, top as usize + 8)
+            .ok_or("the Dictionary is not readable")?;
+        let (buckets, array) = (u64_at(&o, self.buckets), u64_at(&o, self.entries));
+        if array == 0 || buckets == 0 {
+            return Err("this Dictionary has no storage yet (the game has not added to it)".into());
+        }
+        let len = |a: u64, what: &str| {
+            let n = read_ptr(mem, a + ARRAY_LEN)
+                .ok_or_else(|| format!("the {what}' length is not readable"))?;
+            usize::try_from(n)
+                .ok()
+                .filter(|&n| n <= max)
+                .ok_or_else(|| format!("the {what} hold {n}, more than the {max} dowser reads"))
+        };
+        let capacity = len(array, "entries")?;
+        let n_buckets = len(buckets, "buckets")?;
+        if n_buckets == 0 {
+            return Err("the dictionary has no buckets".into());
+        }
+        let count = u32_at(&o, self.count) as i32;
+        if count < 0 || count as usize > capacity {
+            return Err(format!("the count {count} does not fit the array"));
+        }
+        Ok(Storage {
+            buckets,
+            array,
+            n_buckets,
+            capacity,
+            count: count as usize,
+            free_count: u32_at(&o, self.free_count) as i32,
+            version: u32_at(&o, self.version) as i32,
+            comparer: u64_at(&o, self.comparer),
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Dict {
     pub address: u64,
     pub klass: u64,
     pub name: String,
     f: Fields,
-    buckets: u64,
-    /// The entries array object; 0 before the first add.
-    pub array: u64,
-    n_buckets: usize,
-    pub capacity: usize,
-    pub count: usize,
-    pub free_count: i32,
-    version: i32,
-    comparer: u64,
+    /// What the object's fields held when it was read.
+    pub st: Storage,
+    /// The most entries read (`MAX_ENTRIES` unless asked otherwise).
+    max: usize,
     pub entry_size: usize,
     hash_off: usize,
     next_off: usize,
@@ -81,16 +150,16 @@ pub type Writes = Vec<(u64, Vec<u8>)>;
 
 fn element(kind: u8) -> Option<ValueType> {
     Some(match kind {
-        0x02 | 0x05 => ValueType::Uint8,
-        0x04 => ValueType::Int8,
-        0x03 | 0x07 => ValueType::Uint16,
-        0x06 => ValueType::Int16,
-        0x08 => ValueType::Int32,
-        0x09 => ValueType::Uint32,
-        0x0a => ValueType::Int64,
-        0x0b => ValueType::Uint64,
-        0x0c => ValueType::Float32,
-        0x0d => ValueType::Float64,
+        et::BOOLEAN | et::U1 => ValueType::Uint8,
+        et::I1 => ValueType::Int8,
+        et::CHAR | et::U2 => ValueType::Uint16,
+        et::I2 => ValueType::Int16,
+        et::I4 => ValueType::Int32,
+        et::U4 => ValueType::Uint32,
+        et::I8 => ValueType::Int64,
+        et::U8 => ValueType::Uint64,
+        et::R4 => ValueType::Float32,
+        et::R8 => ValueType::Float64,
         _ => return None,
     })
 }
@@ -105,7 +174,7 @@ fn plain_choices(kind: u8) -> Vec<(String, i64)> {
 }
 
 fn is_int(kind: u8) -> bool {
-    matches!(kind, 0x02..=0x0b)
+    matches!(kind, et::BOOLEAN..=et::U8)
 }
 
 impl Part {
@@ -481,22 +550,28 @@ impl Il2cpp {
 
     /// The dictionary object at `obj`; its layout is worked out once per class.
     pub fn dict(&self, mem: &dyn Memory, obj: u64) -> Result<Dict, String> {
+        self.dict_up_to(mem, obj, MAX_ENTRIES)
+    }
+
+    /// `dict` for a table larger than one worth editing by hand: at most `max` entries.
+    pub fn dict_up_to(&self, mem: &dyn Memory, obj: u64, max: usize) -> Result<Dict, String> {
         let k =
-            read_u64(mem, obj).ok_or_else(|| format!("0x{obj:x} is not a Dictionary object"))?;
+            read_ptr(mem, obj).ok_or_else(|| format!("0x{obj:x} is not a Dictionary object"))?;
         let cached = self.cache.dicts.lock().unwrap().get(&k).cloned();
         if let Some(mut d) = cached {
             d.address = obj;
+            d.max = max;
             d.load(mem)?;
             return Ok(d);
         }
-        let d = self.dict_layout(mem, obj)?;
+        let d = self.dict_layout(mem, obj, max)?;
         self.cache.dicts.lock().unwrap().insert(k, d.clone());
         Ok(d)
     }
 
-    fn dict_layout(&self, mem: &dyn Memory, obj: u64) -> Result<Dict, String> {
+    fn dict_layout(&self, mem: &dyn Memory, obj: u64, max: usize) -> Result<Dict, String> {
         let not = || format!("0x{obj:x} is not a Dictionary object");
-        let k = read_u64(mem, obj).ok_or_else(not)?;
+        let k = read_ptr(mem, obj).ok_or_else(not)?;
         let c = self.info(mem, k).ok_or_else(not)?;
         if !c.is_generic("Dictionary`2") {
             return Err(format!(
@@ -519,31 +594,9 @@ impl Il2cpp {
             version: field(["_version", "version"])?,
             comparer: field(["_comparer", "comparer"])?,
         };
-        let top = [
-            f.buckets,
-            f.entries,
-            f.count,
-            f.free_count,
-            f.version,
-            f.comparer,
-        ]
-        .into_iter()
-        .max()
-        .unwrap_or(0);
-        let o = read(mem, obj, top as usize + 8).ok_or_else(not)?;
-        let buckets = u64_at(&o, f.buckets);
-        let array = u64_at(&o, f.entries);
-        let count = u32_at(&o, f.count) as i32;
-        let free_count = u32_at(&o, f.free_count) as i32;
-        let version = u32_at(&o, f.version) as i32;
-        let comparer = u64_at(&o, f.comparer);
-
-        // The entry type: from the array's element class when there is an array, else
-        // from the dictionary's generic arguments is not needed (nothing to show or add).
-        if array == 0 || buckets == 0 {
-            return Err("this Dictionary has no storage yet (the game has not added to it)".into());
-        }
-        let ak = read_u64(mem, array).ok_or("the entries array could not be read")?;
+        let st = f.storage(mem, obj, max)?;
+        let array = st.array;
+        let ak = read_ptr(mem, array).ok_or("the entries array could not be read")?;
         let (ek, esize) = self
             .info(mem, ak)
             .ok_or("the entries array has no class")?
@@ -574,31 +627,13 @@ impl Il2cpp {
         };
         let key = self.shape(mem, key_ty, room(key_off));
         let value = self.shape(mem, value_ty, room(value_off));
-        let len = |a: u64| {
-            read_u64(mem, a + ARRAY_LEN)
-                .map(|n| n as usize)
-                .filter(|&n| n <= MAX_ENTRIES)
-        };
-        let capacity = len(array).ok_or("the entries array's length is not readable")?;
-        let n_buckets = len(buckets)
-            .filter(|&n| n > 0)
-            .ok_or("the buckets' length is not readable")?;
-        if count < 0 || count as usize > capacity {
-            return Err(format!("the count {count} does not fit the array"));
-        }
         Ok(Dict {
             address: obj,
             klass: k,
             name: format!("Dictionary<{}, {}>", key.name, value.name),
             f,
-            buckets,
-            array,
-            n_buckets,
-            capacity,
-            count: count as usize,
-            free_count,
-            version,
-            comparer,
+            st,
+            max,
             entry_size: esize,
             hash_off: hash_off as usize,
             next_off: next_off as usize,
@@ -627,6 +662,13 @@ pub enum Change<'a> {
 }
 
 impl Dict {
+    /// Entries in the dictionary: those in use less the removed ones.
+    pub fn live_count(&self) -> usize {
+        self.st
+            .count
+            .saturating_sub(usize::try_from(self.st.free_count).unwrap_or(0))
+    }
+
     /// Offset of `_entries` in the object.
     pub fn entries_field(&self) -> u64 {
         self.f.entries
@@ -634,42 +676,7 @@ impl Dict {
 
     /// Reads the object's own fields again: storage, count, version.
     fn load(&mut self, mem: &dyn Memory) -> Result<(), String> {
-        let f = &self.f;
-        let top = [
-            f.buckets,
-            f.entries,
-            f.count,
-            f.free_count,
-            f.version,
-            f.comparer,
-        ]
-        .into_iter()
-        .max()
-        .unwrap_or(0);
-        let o =
-            read(mem, self.address, top as usize + 8).ok_or("the Dictionary is not readable")?;
-        self.buckets = u64_at(&o, f.buckets);
-        self.array = u64_at(&o, f.entries);
-        let count = u32_at(&o, f.count) as i32;
-        self.free_count = u32_at(&o, f.free_count) as i32;
-        self.version = u32_at(&o, f.version) as i32;
-        self.comparer = u64_at(&o, f.comparer);
-        if self.array == 0 || self.buckets == 0 {
-            return Err("this Dictionary has no storage yet (the game has not added to it)".into());
-        }
-        let len = |a: u64| {
-            read_u64(mem, a + ARRAY_LEN)
-                .map(|n| n as usize)
-                .filter(|&n| n <= MAX_ENTRIES)
-        };
-        self.capacity = len(self.array).ok_or("the entries array's length is not readable")?;
-        self.n_buckets = len(self.buckets)
-            .filter(|&n| n > 0)
-            .ok_or("the buckets' length is not readable")?;
-        if count < 0 || count as usize > self.capacity {
-            return Err(format!("the count {count} does not fit the array"));
-        }
-        self.count = count as usize;
+        self.st = self.f.storage(mem, self.address, self.max)?;
         Ok(())
     }
 
@@ -686,7 +693,7 @@ impl Dict {
     }
 
     fn entry_at(&self, i: usize) -> u64 {
-        self.array + ARRAY_DATA + (i * self.entry_size) as u64
+        self.st.array + ARRAY_DATA + (i * self.entry_size) as u64
     }
 
     /// The address of entry `i`'s value.
@@ -694,9 +701,11 @@ impl Dict {
         self.entry_at(i) + self.value_off as u64
     }
 
-    /// The live entries, in order (removed ones, when `free` is not 0, included).
+    /// The array's entries in use, in order, removed ones included (see `Entry::live`):
+    /// an entry's place is its index here.
     pub fn entries(&self, mem: &dyn Memory) -> Result<Vec<Entry>, String> {
-        let b = read(mem, self.entry_at(0), self.count * self.entry_size)
+        let b = mem
+            .bytes(self.entry_at(0), self.st.count * self.entry_size)
             .ok_or("the entries could not be read")?;
         Ok(b.chunks_exact(self.entry_size)
             .map(|e| Entry {
@@ -710,9 +719,30 @@ impl Dict {
 
     /// The keys, to tell two copies of one dictionary apart.
     pub fn key_set(&self, entries: &[Entry]) -> Vec<Vec<u8>> {
-        let mut k: Vec<Vec<u8>> = entries.iter().map(|e| self.key.identity(&e.key)).collect();
+        let mut k: Vec<Vec<u8>> = entries
+            .iter()
+            .filter(|e| e.live())
+            .map(|e| self.key.identity(&e.key))
+            .collect();
         k.sort();
         k
+    }
+
+    /// The entries' keys and values, sorted: alike for two dictionaries holding the same.
+    pub fn contents(&self, entries: &[Entry]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut c: Vec<_> = entries
+            .iter()
+            .filter(|e| e.live())
+            .map(|e| (self.key.identity(&e.key), self.value.identity(&e.value)))
+            .collect();
+        c.sort();
+        c
+    }
+
+    /// The value bytes of the entry with `key`, when there is one.
+    pub fn value_of(&self, entries: &[Entry], key: &[String]) -> Option<Vec<u8>> {
+        let i = self.find(entries, &self.key.encode_key(key).ok()?)?;
+        Some(self.value.identity(&entries[i].value))
     }
 
     /// The value of the entry with `key` (parts as numbers), when there is one.
@@ -723,7 +753,9 @@ impl Dict {
 
     fn find(&self, entries: &[Entry], key: &[u8]) -> Option<usize> {
         let id = self.key.identity(key);
-        entries.iter().position(|e| self.key.identity(&e.key) == id)
+        entries
+            .iter()
+            .position(|e| e.live() && self.key.identity(&e.key) == id)
     }
 
     /// The hash code for a new key: every rule that fits all entries must agree on it.
@@ -736,7 +768,7 @@ impl Dict {
             ));
         }
         let fitting: Vec<_> = if entries.is_empty() {
-            if self.comparer != 0 || !rules.iter().any(|r| r.0 == Rule::Net) {
+            if self.st.comparer != 0 || !rules.iter().any(|r| r.0 == Rule::Net) {
                 return Err(
                     "the dictionary is empty, so the rule for its hash codes cannot be checked"
                         .into(),
@@ -770,10 +802,10 @@ impl Dict {
 
     /// Entries, buckets, count and version for `entries`, in this order.
     fn rebuild(&self, entries: &[Entry]) -> Writes {
-        let mut buckets = vec![0i32; self.n_buckets];
+        let mut buckets = vec![0i32; self.st.n_buckets];
         let mut w = Writes::new();
         for (i, e) in entries.iter().enumerate() {
-            let b = (e.hash as u32 as usize) % self.n_buckets;
+            let b = (e.hash as u32 as usize) % self.st.n_buckets;
             let mut x = vec![0u8; self.entry_size];
             x[self.hash_off..self.hash_off + 4].copy_from_slice(&e.hash.to_le_bytes());
             x[self.next_off..self.next_off + 4].copy_from_slice(&(buckets[b] - 1).to_le_bytes());
@@ -782,11 +814,11 @@ impl Dict {
             buckets[b] = i as i32 + 1;
             w.push((self.entry_at(i), x));
         }
-        for i in entries.len()..self.count {
+        for i in entries.len()..self.st.count {
             w.push((self.entry_at(i), vec![0u8; self.entry_size]));
         }
         w.push((
-            self.buckets + ARRAY_DATA,
+            self.st.buckets + ARRAY_DATA,
             buckets.iter().flat_map(|b| b.to_le_bytes()).collect(),
         ));
         w.push((
@@ -795,7 +827,7 @@ impl Dict {
         ));
         w.push((
             self.address + self.f.version,
-            self.version.wrapping_add(1).to_le_bytes().to_vec(),
+            self.st.version.wrapping_add(1).to_le_bytes().to_vec(),
         ));
         w
     }
@@ -814,7 +846,7 @@ impl Dict {
     /// The writes `change` makes to this dictionary, holding `entries`.
     pub fn plan(&self, entries: &[Entry], change: &Change) -> Result<Writes, String> {
         let structural = !matches!(change, Change::Set { .. });
-        if structural && self.free_count != 0 {
+        if structural && self.st.free_count != 0 {
             return Err(
                 "this dictionary has removed entries in it; adding or removing is not supported"
                     .into(),
@@ -834,7 +866,7 @@ impl Dict {
                 if self.find(entries, &k).is_some() {
                     return Err("that key is already in the dictionary".into());
                 }
-                if entries.len() >= self.capacity {
+                if entries.len() >= self.st.capacity {
                     return Err(
                         "the dictionary is full; the game would have to make it larger".into(),
                     );
@@ -947,14 +979,17 @@ mod tests {
                 version: 0x2c,
                 comparer: 0x30,
             },
-            buckets: 0x2000,
-            array: 0x3000,
-            n_buckets: 7,
-            capacity: 7,
-            count: entries,
-            free_count: 0,
-            version: 5,
-            comparer: 0,
+            st: Storage {
+                buckets: 0x2000,
+                array: 0x3000,
+                n_buckets: 7,
+                capacity: 7,
+                count: entries,
+                free_count: 0,
+                version: 5,
+                comparer: 0,
+            },
+            max: MAX_ENTRIES,
             entry_size: 16,
             hash_off: 0,
             next_off: 4,
@@ -1037,7 +1072,7 @@ mod tests {
 
         // A full dictionary, or one with removed entries, is not rebuilt.
         let mut full = d(3);
-        full.capacity = 3;
+        full.st.capacity = 3;
         assert!(
             full.plan(
                 &entries,
@@ -1049,7 +1084,7 @@ mod tests {
             .is_err()
         );
         let mut freed = d(3);
-        freed.free_count = 1;
+        freed.st.free_count = 1;
         assert!(
             freed
                 .plan(&entries, &Change::Remove { key: &k("0", "0") })
@@ -1081,14 +1116,17 @@ mod tests {
                 version: 0x2c,
                 comparer: 0x30,
             },
-            buckets: 0x2000,
-            array: 0x3000,
-            n_buckets: 7,
-            capacity: 7,
-            count: 1,
-            free_count: 0,
-            version: 5,
-            comparer: 0,
+            st: Storage {
+                buckets: 0x2000,
+                array: 0x3000,
+                n_buckets: 7,
+                capacity: 7,
+                count: 1,
+                free_count: 0,
+                version: 5,
+                comparer: 0,
+            },
+            max: MAX_ENTRIES,
             entry_size: 24,
             hash_off: 0,
             next_off: 4,

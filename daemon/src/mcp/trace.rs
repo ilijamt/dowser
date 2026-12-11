@@ -1,11 +1,10 @@
 //! `find_writes`: Cheat Engine's "find out what writes to this address".
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::Value;
 
-use super::{Args, Out, ToolDef, b, bad, json, n, one_of, s, schema};
+use super::{Args, Out, ToolDef, b, bad, json, n, one_of, s, schema, wait_for};
 use crate::engine::Engine;
 use crate::features::Feature;
 use crate::trace::Kind;
@@ -53,12 +52,11 @@ fn find_writes(e: &Arc<Engine>, a: &Args) -> Out {
     if let Some(address) = a.opt_str("address") {
         let kind: Kind = a.get("kind")?.unwrap_or(Kind::Write);
         let seconds = a.opt_u64("seconds")?;
-        e.start_trace(&address, a.opt_u64("size")?.unwrap_or(4), kind, seconds)?;
-        if let Some(id) = e.running_job() {
-            let limit = seconds.unwrap_or(10) + 5;
-            if !e.wait_job(id, Duration::from_secs(limit)) {
-                return Ok("The watch still runs: call job with action wait.".into());
-            }
+        let id = e.start_trace(&address, a.opt_u64("size")?.unwrap_or(4), kind, seconds)?;
+        // A watch ends on its own after `seconds`; a little longer covers detaching.
+        let limit = seconds.unwrap_or(10) + 5;
+        if let Some(running) = wait_for(e, id, limit) {
+            return Ok(running);
         }
     }
     let Some(view) = e.trace()? else {

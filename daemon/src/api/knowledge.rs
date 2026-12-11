@@ -9,7 +9,7 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use super::{ApiResult, App};
+use super::{ApiResult, App, Body};
 use crate::engine::knowledge::Notes;
 
 pub fn routes() -> OpenApiRouter<App> {
@@ -36,7 +36,7 @@ struct Text {
 ///
 /// Answers the notes as `GET /api/notes` does.
 #[utoipa::path(put, path = "/notes", request_body = Text, responses((status = 200, body = Notes)))]
-async fn set_notes(State(app): State<App>, Json(b): Json<Text>) -> ApiResult<impl IntoResponse> {
+async fn set_notes(State(app): State<App>, Body(b): Body<Text>) -> ApiResult<impl IntoResponse> {
     Ok(Json(app.run(move |e| e.set_notes(&b.text)).await?))
 }
 
@@ -116,7 +116,7 @@ struct Download {
 async fn download(
     State(app): State<App>,
     Query(q): Query<Which>,
-    Json(b): Json<Download>,
+    Body(b): Body<Download>,
 ) -> ApiResult<impl IntoResponse> {
     Ok(Json(
         app.run(move |e| e.repo_download(q.repo.as_deref(), b.files.as_deref(), b.overwrite))
@@ -134,7 +134,9 @@ struct Upload {
     message: Option<String>,
 }
 
-/// Opens a pull request with this game's files and a `pack.json` for this version.
+/// Opens a pull request with this game's files.
+///
+/// With the notes goes this game's `pack.json`: the version they were written for.
 ///
 /// `400` without a repository token or with nothing to upload.
 #[cfg(feature = "repo")]
@@ -143,7 +145,7 @@ struct Upload {
 async fn upload(
     State(app): State<App>,
     Query(q): Query<Which>,
-    Json(b): Json<Upload>,
+    Body(b): Body<Upload>,
 ) -> ApiResult<impl IntoResponse> {
     Ok(Json(
         app.run(move |e| {

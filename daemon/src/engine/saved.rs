@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use super::{Engine, Error, Result, State};
 use crate::files::{self, FileInfo};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Watch,
@@ -17,7 +17,8 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn ext(self) -> &'static str {
+    /// Its files' extension, with the dot.
+    pub fn ext(self) -> &'static str {
         match self {
             Kind::Watch => ".json",
             Kind::Pointers => ".txt",
@@ -57,7 +58,7 @@ impl Kind {
     }
 
     /// Checks an uploaded file as a load of this kind would, without the process.
-    fn check(self, r: &mut dyn Read, name: &str) -> Result<()> {
+    pub(super) fn check(self, r: &mut dyn Read, name: &str) -> Result<()> {
         if self == Kind::Scans {
             return super::scan_files::check_file(r, name);
         }
@@ -84,13 +85,20 @@ pub(super) fn open_saved(path: &std::path::Path, name: &str) -> Result<std::fs::
 }
 
 impl Engine {
+    /// `<data>/<game>` for the attached game, and the game's folder name.
+    pub(super) fn game_root(&self, st: &State) -> Result<(PathBuf, String)> {
+        let data = self.data.as_ref().ok_or_else(|| {
+            Error::BadRequest(
+                "saved lists and notes need a data folder (--data) and the files feature".into(),
+            )
+        })?;
+        let folder = files::game_folder(&st.target()?.name);
+        Ok((data.join(&folder), folder))
+    }
+
     /// `<data>/<game>/<kind>` for the attached game.
     fn game_dir(&self, st: &State, kind: Kind) -> Result<PathBuf> {
-        let data = self.data.as_ref().ok_or_else(|| {
-            Error::BadRequest("saving needs a data folder (--data) and the files feature".into())
-        })?;
-        let t = st.target()?;
-        Ok(data.join(files::game_folder(&t.name)).join(kind.folder()))
+        Ok(self.game_root(st)?.0.join(kind.folder()))
     }
 
     /// The file of saved list `name` (checked, and returned trimmed) of the attached game.
@@ -128,6 +136,18 @@ impl Engine {
         drop(st);
         std::fs::metadata(&path).map_err(|e| file_error(name, "opening", e))?;
         Ok((path, game))
+    }
+
+    /// Saved results `name` of the attached game: their header, without loading them.
+    pub fn view_scan(&self, name: &str) -> Result<crate::scan::file::Header> {
+        let (path, name) = {
+            let st = self.lock();
+            let (path, name) = self.saved_path(&st, Kind::Scans, name)?;
+            (path, name.to_string())
+        };
+        let f = open_saved(&path, &name)?;
+        crate::scan::file::read_header(&mut std::io::BufReader::new(f))
+            .map_err(|e| Error::BadRequest(format!("{name:?} is not a results file: {e}")))
     }
 
     /// Stores saved file `name` from `chunks` (an upload, received as it arrives),

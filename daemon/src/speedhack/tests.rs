@@ -78,7 +78,6 @@ fn the_model_wraps_32_bit_counts() {
 #[test]
 fn trampoline_runs_the_stolen_instructions_then_jumps_back() {
     let stolen = steal(&TICKS_CODE, AT).unwrap();
-    check_stolen(&stolen).unwrap();
     let tramp = trampoline(&stolen, AT, STATE + 0x500).unwrap();
     assert_eq!(
         text(&tramp, STATE + 0x500),
@@ -88,8 +87,7 @@ fn trampoline_runs_the_stolen_instructions_then_jumps_back() {
         ]
     );
     // A function that returns within the 5 bytes: the next bytes are not its own.
-    let short = steal(&[0x31, 0xc0, 0xc3, 0x90, 0x90, 0x90], AT).unwrap();
-    assert!(check_stolen(&short).is_err());
+    assert!(steal(&[0x31, 0xc0, 0xc3, 0x90, 0x90, 0x90], AT).is_err());
 }
 
 #[test]

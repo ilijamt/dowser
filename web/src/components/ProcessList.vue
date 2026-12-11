@@ -7,13 +7,11 @@ import InputText from 'openvue/inputtext'
 import type { Proc } from '../api'
 import { useDaemonStore } from '../stores/daemon'
 import { useSessionStore } from '../stores/session'
-import { useWatchStore } from '../stores/watch'
 import ErrorNote from './ErrorNote.vue'
 import { usePending } from '../composables/pending'
 
 const s = useSessionStore()
 const daemon = useDaemonStore()
-const watch = useWatchStore()
 const filter = ref('')
 const filterInput = ref<{ $el: HTMLInputElement } | null>(null)
 
@@ -31,7 +29,6 @@ const { busy, run } = usePending()
 const attach = (pid: number) =>
   run('attach', async () => {
     await daemon.attach(pid)
-    await watch.load()
     if (daemon.proc?.pid === pid) s.picking = false
   })
 

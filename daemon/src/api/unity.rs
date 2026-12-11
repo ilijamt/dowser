@@ -247,7 +247,7 @@ struct BrowseQuery {
 
 /// Shows what a named path leads to.
 ///
-/// The path is `Class::field.field[0]`, `@asset.field`, `@0x....field` or `$var...`. Gives its address, type, value, fields or elements.
+/// The path is `Class::field.field[0]`, `@asset.field`, `@0x....field` or `$var...`. Gives its address, type, value, fields or elements. `409` while the class it starts at is not loaded yet (the game has not used it).
 #[utoipa::path(
     get,
     path = "/unity/browse",

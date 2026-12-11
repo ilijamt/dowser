@@ -7,6 +7,7 @@ import ErrorNote from './ErrorNote.vue'
 import HelpNote from './HelpNote.vue'
 import { can, closeTool } from '../actions'
 import type { RepoFile } from '../api'
+import { count } from '../format'
 import { ask } from '../composables/ask'
 import { useGuard } from '../composables/guard'
 import { usePending } from '../composables/pending'
@@ -220,7 +221,7 @@ const working = computed(() => busy('download') || busy('upload') || busy('check
         </span>
       </div>
       <p v-if="k.uploaded" class="small" role="status">
-        Pull request opened with {{ k.uploaded.files.length }} {{ k.uploaded.files.length === 1 ? 'file' : 'files' }}:
+        Pull request opened with {{ count(k.uploaded.files.length, 'file') }}:
         <a :href="k.uploaded.url" target="_blank" rel="noopener noreferrer">{{ k.uploaded.url }}</a>
         <template v-for="s in k.uploaded.skipped" :key="s.path"><br />Skipped {{ s.path }}: {{ s.reason }}</template>
       </p>
@@ -230,7 +231,7 @@ const working = computed(() => busy('download') || busy('upload') || busy('check
         <p v-if="!k.games" class="muted small">Loading…</p>
         <ul v-else class="game-list">
           <li v-for="g in k.games" :key="g.game">
-            {{ g.game }} <span class="muted">{{ g.files }} {{ g.files === 1 ? 'file' : 'files' }}</span>
+            {{ g.game }} <span class="muted">{{ count(g.files, 'file') }}</span>
           </li>
         </ul>
       </details>

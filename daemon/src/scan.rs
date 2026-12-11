@@ -398,6 +398,8 @@ fn first_values<'a>(
 struct Again<'a> {
     ctx: &'a Ctx<'a>,
     segs: &'a mut [Segment],
+    /// Which segments to filter; each is cleared once filtered.
+    todo: &'a mut [bool],
     lay: Layout,
     block: Option<bool>,
     /// Compare with these (first-scan) values instead of each segment's own.
@@ -411,6 +413,7 @@ impl<'a> Visit<'a> for Again<'_> {
         let Self {
             ctx,
             segs,
+            todo,
             lay,
             block,
             first,
@@ -418,12 +421,13 @@ impl<'a> Visit<'a> for Again<'_> {
         let size = lay.size;
 
         ctx.pool.install(|| {
-            segs.par_iter_mut().for_each_init(
+            segs.par_iter_mut().zip(todo.par_iter_mut()).for_each_init(
                 || (vec![0u8; CHUNK + size.max(8)], Vec::new()),
-                |(buf, scratch), seg| {
-                    if ctx.progress.cancelled() {
+                |(buf, scratch), (seg, todo)| {
+                    if !*todo || ctx.progress.cancelled() {
                         return;
                     }
+                    *todo = false;
                     let work = seg.work();
                     match seg {
                         Segment::Dense {
@@ -547,11 +551,13 @@ pub fn first_scan_set(ctx: &Ctx, req: &Request) -> Result<ScanSet, ScanError> {
         aligned: req.aligned,
         scans: 1,
         parts,
+        stopped: None,
     })
 }
 
 /// Filters every part of `set` in place. When cancelled, the segments done so far are
-/// filtered and the rest are unchanged; the results stay consistent either way.
+/// filtered and the rest are unchanged; the results stay consistent either way, and the
+/// same search run again filters only the rest.
 /// `base`: the scan to compare relative searches with (the first scan or a saved one)
 /// instead of each part's previous values.
 pub fn rescan_set(
@@ -561,48 +567,85 @@ pub fn rescan_set(
     base: Option<&ScanSet>,
 ) -> Result<(), ScanError> {
     let base = base.filter(|_| req.op.relative());
+    let resume = set.stopped.take().filter(|s| s.req.same_search(req));
+    // Per part, whether each segment is still to be filtered.
+    let mut todo: Vec<Vec<bool>> = set
+        .parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            p.segments
+                .iter()
+                .map(|s| match &resume {
+                    Some(r) => r
+                        .pending
+                        .get(i)
+                        .is_some_and(|p| p.binary_search(&s.start()).is_ok()),
+                    None => true,
+                })
+                .collect()
+        })
+        .collect();
     ctx.progress.set_total(
         set.parts
             .iter()
-            .flat_map(|p| &p.segments)
-            .map(Segment::work)
+            .zip(&todo)
+            .flat_map(|(p, t)| p.segments.iter().zip(t))
+            .filter(|(_, t)| **t)
+            .map(|(s, _)| s.work())
             .sum(),
     );
     let mut err = None;
-    for part in &mut set.parts {
+    let mut pending = Vec::with_capacity(set.parts.len());
+    for (part, todo) in set.parts.iter_mut().zip(&mut todo) {
         if ctx.progress.cancelled() {
-            break;
+            pending.push(part.segments.iter().map(Segment::start).collect());
+            continue;
         }
         let r = Request {
             ty: part.ty,
             ..req.clone()
         };
         let b = base.and_then(|b| b.parts.iter().find(|p| p.ty == part.ty));
-        if let Err(e) = rescan_part(ctx, &r, part, b) {
-            if set.ty == ValueType::All {
-                // The value does not fit this type (e.g. 1.5 for integers): drop it.
-                part.clear();
-            } else {
-                err = Some(e);
+        match rescan_part(ctx, &r, part, b, todo) {
+            Ok(left) => pending.push(left),
+            Err(e) => {
+                pending.push(Vec::new());
+                if set.ty == ValueType::All {
+                    // The value does not fit this type (e.g. 1.5 for integers): drop it.
+                    part.clear();
+                } else {
+                    err = Some(e);
+                }
             }
         }
     }
-    set.scans += 1;
+    // A resumed search finishes the scan it was stopped in.
+    if resume.is_none() {
+        set.scans += 1;
+    }
     if let Some(e) = err {
         return Err(ScanError::Failed(e));
     }
     if ctx.progress.cancelled() {
+        set.stopped = Some(Box::new(Stopped {
+            req: req.clone(),
+            pending,
+        }));
         return Err(ScanError::Cancelled);
     }
     Ok(())
 }
 
+/// Filters the segments of `results` marked in `todo`; returns the starts of those it did
+/// not reach (when cancelled).
 fn rescan_part(
     ctx: &Ctx,
     req: &Request,
     results: &mut Results,
     first: Option<&Results>,
-) -> Result<(), String> {
+    todo: &mut [bool],
+) -> Result<Vec<u64>, String> {
     let mut segs = std::mem::take(&mut results.segments);
     let block = match req.op {
         Op::Unchanged => Some(!req.not),
@@ -612,6 +655,7 @@ fn rescan_part(
     let again = Again {
         ctx,
         segs: &mut segs,
+        todo,
         lay: results.layout(),
         block,
         first,
@@ -627,8 +671,15 @@ fn rescan_part(
     } else {
         with_type!(req.ty, T => prepare::<T>(req).map(|q| with_pred(&q, again)))
     };
+    // Segments not reached are unchanged, so their starts still name them.
+    let left = segs
+        .iter()
+        .zip(todo.iter())
+        .filter(|(_, t)| **t)
+        .map(|(s, _)| s.start())
+        .collect();
     *results = Results::new(results.ty, results.layout(), segs);
-    prepared
+    prepared.map(|()| left)
 }
 
 #[cfg(test)]
