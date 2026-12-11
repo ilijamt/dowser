@@ -217,6 +217,12 @@ async fn hooks_stay_while_a_clock_is_ahead_and_attach_takes_them_over() {
     assert_eq!(s, StatusCode::NO_CONTENT);
     assert_eq!(first_byte(&t, NTDLL + 0x2000), 0xe9);
     t.attach().await;
+    // Taken over before anything else may patch there, without asking the speedhack first.
+    let catch = json!({"catch": {"code": "ntdll.dll+0x2000", "register": "rbx"}});
+    t.call("PUT", "/api/vars/obj", Some(catch)).await;
+    let (s, v) = t.call("POST", "/api/vars/obj/install", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("speedhack"), "{v}");
     let (_, v) = t.call("GET", "/api/speedhack", None).await;
     assert_eq!(v["installed"], json!(true), "{v}");
     assert_eq!(v["hooks"].as_array().unwrap().len(), 3);

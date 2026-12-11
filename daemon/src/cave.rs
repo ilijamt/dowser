@@ -153,10 +153,7 @@ fn same(f: &mut IntelFormatter, line: &str, ins: &Instruction, mods: &Modules) -
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter()
-        .map(|x| format!("{x:02X}"))
-        .collect::<Vec<_>>()
-        .join(" ")
+    crate::value::hex_bytes(b, " ").to_uppercase()
 }
 
 /// One stolen instruction as a script line.

@@ -8,7 +8,7 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use super::{ApiResult, App, no_content};
+use super::{ApiResult, App, Body, no_content};
 
 pub fn routes() -> OpenApiRouter<App> {
     OpenApiRouter::new().routes(routes!(view, set_speed, remove))
@@ -44,7 +44,7 @@ struct Speed {
     request_body = Speed,
     responses((status = 200, body = crate::engine::SpeedView))
 )]
-async fn set_speed(State(app): State<App>, Json(b): Json<Speed>) -> ApiResult<impl IntoResponse> {
+async fn set_speed(State(app): State<App>, Body(b): Body<Speed>) -> ApiResult<impl IntoResponse> {
     Ok(Json(app.run(move |e| e.set_speed(b.speed)).await?))
 }
 

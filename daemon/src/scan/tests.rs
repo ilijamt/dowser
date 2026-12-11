@@ -221,6 +221,7 @@ fn set_of(r: Results) -> ScanSet {
         aligned: true,
         scans: 1,
         parts: vec![r],
+        stopped: None,
     }
 }
 
@@ -396,6 +397,7 @@ fn budget_and_cancel() {
         Again {
             ctx: &ctx,
             segs: &mut segs,
+            todo: &mut vec![true; r.segments.len()],
             lay: Layout { size: 4, step: 4 },
             block: Some(false),
             first: None,
@@ -857,7 +859,13 @@ mod files {
             assert_eq!((l.kept, l.dropped), (set.count(), 0));
         }
         // Without a process the file is only checked.
-        let l = read_set(&mut &saved(&dense)[..], None, 0, &Progress::default()).unwrap();
+        let l = read_set(
+            &mut &saved(&dense)[..],
+            None,
+            u64::MAX,
+            &Progress::default(),
+        )
+        .unwrap();
         assert_eq!(l.set.count(), 0);
     }
 
@@ -875,15 +883,33 @@ mod files {
         assert_eq!((l.kept, l.dropped), (1000, 1000));
         assert!(l.set.page(0, usize::MAX).iter().all(|p| p.2 < BASE2));
 
-        // The first region shrank: the dense chunk keeps its readable half, as sparse.
+        // The first region shrank: the dense chunk keeps its readable half, dense since
+        // that is cheaper here.
         let half = FakeMemory::new()
             .with_region(BASE, vec![0; 2000])
             .with_region(BASE2, vec![0; 4000]);
         let l = load(&file, &half).unwrap();
         assert_eq!((l.kept, l.dropped), (1500, 500));
-        assert!(matches!(l.set.parts[0].segments[0], Segment::Sparse { .. }));
+        assert!(matches!(
+            l.set.parts[0].segments[0],
+            Segment::Dense { count: 500, .. }
+        ));
         // Previous values come from the file.
         assert_eq!(l.set.page(1, 1)[0].3, 1i32.to_le_bytes());
+        assert!(
+            l.set
+                .page(0, usize::MAX)
+                .iter()
+                .all(|p| p.2 < BASE + 2000 || p.2 >= BASE2)
+        );
+
+        // Only a few positions left readable: sparse is cheaper.
+        let few = FakeMemory::new()
+            .with_region(BASE, vec![0; 40])
+            .with_region(BASE2, vec![0; 4000]);
+        let l = load(&file, &few).unwrap();
+        assert_eq!((l.kept, l.dropped), (1010, 990));
+        assert!(matches!(l.set.parts[0].segments[0], Segment::Sparse { .. }));
     }
 
     #[test]
@@ -938,4 +964,72 @@ mod files {
                 .contains("not enough free memory")
         );
     }
+}
+
+/// A stopped relative rescan, run again, filters only the segments it did not reach.
+#[test]
+fn stopped_relative_rescan_run_again() {
+    struct CancelAfterRead<'a> {
+        inner: &'a FakeMemory,
+        progress: &'a Progress,
+    }
+    impl Memory for CancelAfterRead<'_> {
+        fn regions(&self) -> std::io::Result<Vec<crate::maps::Region>> {
+            self.inner.regions()
+        }
+        fn read_at(&self, addr: u64, buf: &mut [u8]) -> usize {
+            let n = self.inner.read_at(addr, buf);
+            self.progress.cancel();
+            n
+        }
+        fn write_at(&self, addr: u64, buf: &[u8]) -> std::io::Result<()> {
+            self.inner.write_at(addr, buf)
+        }
+        fn alive(&self) -> bool {
+            true
+        }
+    }
+    let n = 2 * CHUNK / 4;
+    let mem = mem_of::<i32>(&vec![0; n]);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let progress = Progress::default();
+    let ctx = Ctx {
+        mem: &mem,
+        pool: &pool,
+        progress: &progress,
+        budget: u64::MAX,
+    };
+    let mut set = first_scan_set(&ctx, &req(ValueType::Int32, Op::Any, "", "", true)).unwrap();
+    assert_eq!(set.count(), n as u64);
+    mem.write_at(BASE, &bytes_of::<i32>(&vec![1; n])).unwrap();
+    let stopper = CancelAfterRead {
+        inner: &mem,
+        progress: &progress,
+    };
+    let ctx2 = Ctx {
+        mem: &stopper,
+        pool: &pool,
+        progress: &progress,
+        budget: u64::MAX,
+    };
+    let inc = req(ValueType::Int32, Op::Increased, "", "", true);
+    assert_eq!(
+        rescan_set(&ctx2, &inc, &mut set, None),
+        Err(ScanError::Cancelled)
+    );
+    progress.start();
+    // Every value did increase since the first scan.
+    rescan_set(&ctx, &inc, &mut set, None).unwrap();
+    assert_eq!(
+        set.count(),
+        n as u64,
+        "finished segments were filtered twice"
+    );
+    assert_eq!(set.scans, 2);
+    // Another search after it filters everything.
+    rescan_set(&ctx, &inc, &mut set, None).unwrap();
+    assert_eq!(set.count(), 0);
 }

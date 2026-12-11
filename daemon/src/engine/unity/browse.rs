@@ -3,11 +3,12 @@
 //! engine (`engines`).
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use super::copies::MAX_COPY_SIZE;
-use super::{Choice, Unity};
+use super::copies::{MAX_COPY_SIZE, still_holding};
+use super::{AssetState, Choice, RETRY, Unity};
 use crate::engine::job::Job;
 use crate::engine::{Engine, Error, Result, fmt_addr};
 use crate::engines::{Asset, Assets, Fixed, Game, fixed_text};
@@ -183,7 +184,7 @@ pub(super) struct Walked {
     pub(super) u: Arc<Unity>,
     path: String,
     pub(super) slot: Slot,
-    holder: Option<u64>,
+    pub(super) holder: Option<u64>,
     /// When the path went through an engine member (a Quantum frame's components), which
     /// live outside any object: the object it was taken on and the steps from there.
     /// Copies are then that member in every object of the same class.
@@ -197,13 +198,9 @@ fn value_of(mem: &dyn Memory, at: u64, t: ValueType) -> Option<String> {
     (mem.read_at(at, &mut b) == b.len()).then(|| crate::value::format_bytes(t, &b))
 }
 
-pub(super) fn read(mem: &dyn Memory, at: u64, n: u64) -> Option<Vec<u8>> {
-    mem.bytes(at, usize::try_from(n).ok()?)
-}
-
 impl Engine {
     /// The asset engine of the game, detected the first time (a scan of writable memory);
-    /// a failure is kept until the next attach. The detection waits while a job other
+    /// a failure is tried again after a few seconds. The detection waits while a job other
     /// than `own` runs (409), since it reads all of writable memory.
     pub(super) fn assets(
         &self,
@@ -211,11 +208,33 @@ impl Engine {
         u: &Unity,
         own: Option<Job>,
     ) -> Result<Arc<Assets>> {
+        self.assets_labeled(mem, u, own, false)
+    }
+
+    /// `assets`; with `relabel`, the game's text is looked for again (a few seconds after
+    /// the last try) while the assets have none: a game may load its string tables later.
+    fn assets_labeled(
+        &self,
+        mem: &dyn Memory,
+        u: &Unity,
+        own: Option<Job>,
+        relabel: bool,
+    ) -> Result<Arc<Assets>> {
         let mut cell = u.assets.lock().unwrap();
-        if let Some(r) = &*cell {
-            return r.clone().map_err(Error::BadRequest);
+        let found = match &*cell {
+            AssetState::Found(a, None) => return Ok(a.clone()),
+            AssetState::Found(a, Some(at)) if !relabel || at.elapsed() < RETRY => {
+                return Ok(a.clone());
+            }
+            AssetState::Failed(e, at) if at.elapsed() < RETRY => {
+                return Err(Error::BadRequest(e.clone()));
+            }
+            AssetState::Found(a, _) => Some(a.clone()),
+            _ => None,
+        };
+        if let Err(e) = self.lock().idle_but(own) {
+            return found.ok_or(e);
         }
-        self.lock().idle_but(own)?;
         let engines = self.asset_engines.lock().unwrap().clone();
         let class = |c: &str| u.class_index(c);
         // Every class detection looks for, in one pass; `find` then reads the hits.
@@ -234,25 +253,42 @@ impl Engine {
             find: &find,
         };
         // Names from the game's own text, when it uses Unity's Localization package.
-        let r = crate::engines::detect(&engines, &game).map(|a| {
-            Arc::new(match crate::engines::localization::read(&game) {
-                Ok(s) if !s.is_empty() => a.labeled(s),
-                _ => a,
-            })
-        });
-        *cell = Some(r.clone());
-        r.map_err(Error::BadRequest)
+        let strings = || {
+            crate::engines::localization::read(&game)
+                .ok()
+                .filter(|s| !s.is_empty())
+        };
+        let (a, labeled) = match found {
+            Some(a) => match strings() {
+                Some(s) => (Arc::new(a.relabeled(s)), true),
+                None => (a, false),
+            },
+            None => match crate::engines::detect(&engines, &game) {
+                Ok(a) => match strings() {
+                    Some(s) => (Arc::new(a.labeled(s)), true),
+                    None => (Arc::new(a), false),
+                },
+                Err(e) => {
+                    *cell = AssetState::Failed(e.clone(), Instant::now());
+                    return Err(Error::BadRequest(e));
+                }
+            },
+        };
+        *cell = AssetState::Found(a.clone(), (!labeled).then(Instant::now));
+        Ok(a)
     }
 
     /// The assets for a catalog: with the classes of those the game loaded since the last
     /// look (only loaded assets have a kind).
     fn catalog(&self, mem: &dyn Memory, u: &Unity) -> Result<Arc<Assets>> {
-        let a = self.assets(mem, u, None)?;
+        let a = self.assets_labeled(mem, u, None, true)?;
         let Some(fresh) = a.refreshed(&u.il, mem) else {
             return Ok(a);
         };
         let fresh = Arc::new(fresh);
-        *u.assets.lock().unwrap() = Some(Ok(fresh.clone()));
+        if let AssetState::Found(a, _) = &mut *u.assets.lock().unwrap() {
+            *a = fresh.clone();
+        }
         Ok(fresh)
     }
 
@@ -356,6 +392,7 @@ impl Engine {
             u.il.resolve_path(&*mem, &joined, &roots)
                 .map_err(|e| match e {
                     WalkError::Root(m) => Error::BadRequest(m),
+                    WalkError::NotLoaded(m) => Error::Conflict(m),
                     WalkError::Step(i) => {
                         let upto = |n: usize| {
                             NamePath {
@@ -467,26 +504,18 @@ impl Engine {
         let n = bytes.len() as u64;
         self.lock().idle_but(own)?;
         let slot = w.slot.addr;
-        let targets = if !e.copies {
-            vec![slot]
-        } else if w.member.is_some() {
-            self.member_copies(&w, n)?
-        } else if let Some(h) = w.holder {
-            let off = slot.wrapping_sub(h);
-            self.object_copies(mem, &w.u, h, None)?
-                .into_iter()
-                .map(|o| o.wrapping_add(off))
-                .collect()
+        let targets = if e.copies {
+            self.value_copies(&w, n)?
         } else {
             vec![slot]
         };
         let mut previous = None;
         let changed = self.paused_writes(&w.mem, &w.u, own, |mem| {
-            let old = read(mem, slot, n).ok_or_else(|| Error::BadRequest("unreadable".into()))?;
-            let plans = targets
-                .iter()
-                .copied()
-                .filter(|&a| a == slot || read(mem, a, n).as_ref() == Some(&old))
+            let unreadable = || Error::BadRequest("unreadable".into());
+            let old = mem.bytes(slot, n as usize).ok_or_else(unreadable)?;
+            let plans = still_holding(&targets, slot, |a| mem.bytes(a, n as usize))
+                .ok_or_else(unreadable)?
+                .into_iter()
                 .map(|a| vec![(a, bytes.clone())])
                 .collect();
             previous = Some(shape.text(&old));
@@ -507,7 +536,7 @@ impl Engine {
         let assets = self.assets(&*w.mem, &w.u, own).ok()?;
         let type_name = w.u.il.type_of(&*w.mem, w.slot.ty).0;
         let at = |steps: &str, value: String| BrowseEdit {
-            path: format!("{}{steps}", e.path),
+            path: format!("{}{steps}", e.path.trim()),
             value,
             copies: e.copies,
         };
@@ -555,35 +584,27 @@ impl Engine {
         let w = self.walk_path(path, None)?;
         self.lock().idle()?;
         let (mem, il) = (&*w.mem, &w.u.il);
-        let held = (il.held_at(mem, w.slot) == Held::Object)
-            .then(|| il.target(mem, w.slot))
-            .flatten()
-            .filter(|&o| o != 0);
-        let count = match held {
-            Some(o) => match il.list_parts(mem, o) {
-                Some(p) => self.list_copies(mem, &w.u, o, &p)?.len(),
-                None => self.object_copies(mem, &w.u, o, None)?.len(),
-            },
-            None if let Some((ListAt::Engine(_), p)) = list_at(mem, il, w.slot) => {
-                self.engine_list_copies(&w, &p)?.len()
-            }
-            None if w.member.is_some() => {
-                let n = match il.held_at(mem, w.slot) {
-                    Held::Struct(k) => il.value_size(mem, k),
-                    _ => il
-                        .shape(mem, w.slot.ty, 8)
-                        .parts
-                        .first()
-                        .map(|p| p.ty.size() as u64),
-                }
+        let held = il.held_object(mem, w.slot);
+        let count = if let Some((at, p)) = list_at(mem, il, w.slot) {
+            self.list_copies_at(&w, at, &p)?.len()
+        } else if let Some(o) = held {
+            self.object_copies(mem, &w.u, o, None)?.len()
+        } else if let Held::Struct(k) = il.held_at(mem, w.slot) {
+            // Its fields are written one by one, each where the copy holds the same.
+            let n = il
+                .value_size(mem, k)
                 .filter(|&n| n > 0 && n <= MAX_COPY_SIZE)
                 .unwrap_or(8);
-                self.member_copies(&w, n)?.len()
-            }
-            None => match w.holder {
-                Some(h) => self.object_copies(mem, &w.u, h, None)?.len(),
-                None => 1,
-            },
+            self.value_copies(&w, n)?.len()
+        } else {
+            let n = il
+                .shape(mem, w.slot.ty, 8)
+                .parts
+                .first()
+                .map_or(8, |p| p.ty.size());
+            // As a write picks them: those still holding the value.
+            let targets = self.value_copies(&w, n as u64)?;
+            still_holding(&targets, w.slot.addr, |a| mem.bytes(a, n)).map_or(1, |t| t.len())
         };
         Ok(Copies { count })
     }
@@ -600,18 +621,10 @@ impl Engine {
             )
         })?;
         self.lock().idle()?;
-        let lists = match (e.copies, at) {
-            (false, _) => vec![at],
-            (true, ListAt::Object(obj)) => self
-                .list_copies(mem, &w.u, obj, &parts)?
-                .into_iter()
-                .map(ListAt::Object)
-                .collect(),
-            (true, ListAt::Engine(_)) => self
-                .engine_list_copies(&w, &parts)?
-                .into_iter()
-                .map(ListAt::Engine)
-                .collect(),
+        let lists = if e.copies {
+            self.list_copies_at(&w, at, &parts)?
+        } else {
+            vec![at]
         };
         let u = w.u.clone();
         let changed = self.paused_writes(&w.mem, &w.u, None, |mem| {
@@ -646,8 +659,8 @@ struct BrowseRoots<'a> {
 }
 
 impl Roots for BrowseRoots<'_> {
-    fn class_index(&self, name: &str) -> Option<usize> {
-        self.u.class_index(name)
+    fn class_index(&self, name: &str) -> std::result::Result<usize, String> {
+        self.u.classes.find(name)
     }
 
     fn asset(&self, key: &str) -> std::result::Result<Slot, String> {
@@ -661,7 +674,7 @@ impl Roots for BrowseRoots<'_> {
 
 /// A list the list editor can change: a `List<T>` object, or an engine's own slot.
 #[derive(Clone, Copy)]
-enum ListAt {
+pub(super) enum ListAt {
     Object(u64),
     Engine(Slot),
 }
@@ -683,15 +696,11 @@ impl ListAt {
 }
 
 /// The list a slot leads to, and its storage now.
-fn list_at(mem: &dyn Memory, il: &Il2cpp, at: Slot) -> Option<(ListAt, ListParts)> {
+pub(super) fn list_at(mem: &dyn Memory, il: &Il2cpp, at: Slot) -> Option<(ListAt, ListParts)> {
     let l = if il.ext().is_some_and(|e| e.owns(at.ty)) {
         ListAt::Engine(at)
     } else {
-        (il.held_at(mem, at) == Held::Object)
-            .then(|| il.target(mem, at))
-            .flatten()
-            .filter(|&o| o != 0)
-            .map(ListAt::Object)?
+        il.held_object(mem, at).map(ListAt::Object)?
     };
     Some((l, l.parts(mem, il)?))
 }
@@ -704,7 +713,7 @@ fn list_plan(
 ) -> std::result::Result<Writes, String> {
     let p = at.parts(mem, il).ok_or("not a list any more")?;
     let (n, es) = (p.count, p.element);
-    let mut items = read(mem, p.at(0), n * es).ok_or("unreadable elements")?;
+    let mut items = p.items(mem).ok_or("unreadable elements")?;
     let elem = |i: u64| (i * es) as usize..((i + 1) * es) as usize;
     if e.index >= n {
         return Err(format!("no element {} (it has {n})", e.index));
@@ -788,7 +797,7 @@ fn number(
 ) -> (Option<String>, Vec<Choice>) {
     let (c, part) = choices(mem, u, at.ty);
     let text = match part {
-        Some(p) => read(mem, at.addr, p.ty.size() as u64).map(|b| {
+        Some(p) => mem.bytes(at.addr, p.ty.size()).map(|b| {
             let mut whole = vec![0u8; p.offset];
             whole.extend(b);
             p.text(&whole)
@@ -800,11 +809,10 @@ fn number(
 
 /// The slot an engine's steps (`.RawValue`) lead to from `at`.
 fn steps_slot(mem: &dyn Memory, u: &Unity, steps: &str, at: Slot) -> Option<Slot> {
-    let mut s = at;
-    for st in &NamePath::parse_steps(steps).ok()? {
-        s = u.il.step(mem, s, st)?;
-    }
-    Some(s)
+    NamePath::parse_steps(steps)
+        .ok()?
+        .iter()
+        .try_fold(at, |s, st| u.il.step(mem, s, st))
 }
 
 /// Where a fixed-point number's raw integer sits, through the engine's steps.
@@ -843,11 +851,7 @@ fn asset_ref(
     at: Slot,
 ) -> Option<AssetRefView> {
     let r = a.reference(type_name)?;
-    let steps = NamePath::parse_steps(r.steps).ok()?;
-    let mut s = at;
-    for st in &steps {
-        s = u.il.step(mem, s, st)?;
-    }
+    let s = steps_slot(mem, u, r.steps, at)?;
     let id = mem.i64_at(s.addr);
     let found = id.and_then(|i| a.get(i));
     Some(AssetRefView {
@@ -1109,7 +1113,7 @@ fn browse_slot(
                 v.length = il
                     .dict(mem, obj)
                     .ok()
-                    .map(|d| d.count as u64)
+                    .map(|d| d.live_count() as u64)
                     .or_else(|| field_count(mem, il, obj, k));
             } else if (generic && name == "List`1") || name.ends_with("[]") {
                 let array = name.ends_with("[]");
@@ -1179,7 +1183,7 @@ fn held_text(mem: &dyn Memory, il: &Il2cpp, obj: u64, k: u64, ns: &str, name: &s
         read_ptr(mem, obj + ARRAY_LEN).map(|n| count(n, "element", "elements"))
     } else {
         let dict = generic && name == "Dictionary`2";
-        dict.then(|| il.dict(mem, obj).ok().map(|d| d.count as u64))
+        dict.then(|| il.dict(mem, obj).ok().map(|d| d.live_count() as u64))
             .flatten()
             .or_else(|| collection_count(mem, il, obj, k, ns, name))
             .map(|n| {

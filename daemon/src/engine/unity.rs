@@ -26,11 +26,9 @@ pub struct Unity {
     pid: i32,
     il: Il2cpp,
     names: Vec<ClassName>,
-    /// Table index by full name, and by bare name when only one class has it.
-    by_full: HashMap<String, usize>,
-    by_name: HashMap<String, Option<usize>>,
-    /// The asset engine (`engines`), detected on first use; its error otherwise.
-    assets: Mutex<Option<std::result::Result<Arc<crate::engines::Assets>, String>>>,
+    classes: ClassIndex,
+    /// The asset engine (`engines`), detected on first use.
+    assets: Mutex<AssetState>,
     /// Recent scans of writable memory (`copies`).
     hits: copies::Hits,
 }
@@ -38,15 +36,7 @@ pub struct Unity {
 impl Unity {
     fn new(pid: i32, il: Il2cpp, mem: &dyn Memory, quantum: bool) -> Self {
         let names = il.names(mem);
-        let mut by_full = HashMap::new();
-        let mut by_name: HashMap<String, Option<usize>> = HashMap::new();
-        for (i, n) in names.iter().enumerate() {
-            by_full.entry(n.full()).or_insert(i);
-            by_name
-                .entry(n.name.clone())
-                .and_modify(|e| *e = None)
-                .or_insert(Some(i));
-        }
+        let classes = ClassIndex::new(&names);
         if quantum && let Some(c) = crate::engines::quantum::components::detect(&names) {
             il.set_ext(Arc::new(c));
         }
@@ -54,9 +44,8 @@ impl Unity {
             pid,
             il,
             names,
-            by_full,
-            by_name,
-            assets: Mutex::new(None),
+            classes,
+            assets: Mutex::new(AssetState::Empty),
             hits: Default::default(),
         }
     }
@@ -73,7 +62,9 @@ impl Unity {
         params: &[&str],
         instance: bool,
     ) -> Option<std::result::Result<u64, String>> {
-        let index = *self.by_full.get(class)?;
+        let Some(index) = *self.classes.by_full.get(class)? else {
+            return Some(Err(ClassIndex::ambiguous(class)));
+        };
         let Some(c) = self.il.class(mem, index) else {
             return Some(Err(format!(
                 "{class} is not loaded yet: the game has not used it"
@@ -96,16 +87,57 @@ impl Unity {
 
     /// A class's table index: by `Namespace.Name`, or a bare name only one class has.
     fn class_index(&self, name: &str) -> Option<usize> {
-        self.by_full
-            .get(name)
-            .copied()
-            .or_else(|| self.by_name.get(name).copied().flatten())
+        self.classes.find(name).ok()
+    }
+}
+
+/// Table indexes by full name, and by bare name; None where more than one class has it
+/// (nested classes, or the same name in two assemblies).
+struct ClassIndex {
+    by_full: HashMap<String, Option<usize>>,
+    by_name: HashMap<String, Option<usize>>,
+}
+
+impl ClassIndex {
+    fn new(names: &[ClassName]) -> Self {
+        let mut by_full = HashMap::new();
+        let mut by_name = HashMap::new();
+        let add = |m: &mut HashMap<String, Option<usize>>, k: String, i| {
+            m.entry(k).and_modify(|e| *e = None).or_insert(Some(i));
+        };
+        for (i, n) in names.iter().enumerate() {
+            add(&mut by_full, n.full(), i);
+            add(&mut by_name, n.name.clone(), i);
+        }
+        Self { by_full, by_name }
+    }
+
+    fn ambiguous(name: &str) -> String {
+        format!("{name} is ambiguous: more than one class has that name")
+    }
+
+    /// By `Namespace.Name`, or a bare name only one class has.
+    fn find(&self, name: &str) -> std::result::Result<usize, String> {
+        match self.by_full.get(name).or_else(|| self.by_name.get(name)) {
+            Some(Some(i)) => Ok(*i),
+            Some(None) => Err(Self::ambiguous(name)),
+            None => Err(format!("no class {name:?}")),
+        }
     }
 }
 
 /// How long a failed detection is remembered before trying again (the game may not have
 /// loaded its metadata yet).
 const RETRY: Duration = Duration::from_secs(5);
+
+/// The asset engine's detection: like `CellState`, a failure is tried again after `RETRY`.
+enum AssetState {
+    Empty,
+    /// With when the game's text was last looked for and not found (assets loaded before
+    /// their string tables get their titles once those appear).
+    Found(Arc<crate::engines::Assets>, Option<Instant>),
+    Failed(String, Instant),
+}
 
 enum CellState {
     Empty,
@@ -262,20 +294,17 @@ impl Names for UnityCell {
 impl Unity {
     /// The asset engine, once detected; never waits for a detection in progress.
     fn detected_assets(&self) -> Option<Arc<crate::engines::Assets>> {
-        self.assets
-            .try_lock()
-            .ok()?
-            .as_ref()?
-            .as_ref()
-            .ok()
-            .cloned()
+        match &*self.assets.try_lock().ok()? {
+            AssetState::Found(a, _) => Some(a.clone()),
+            _ => None,
+        }
     }
 }
 
 /// Asset roots only once the asset engine is detected: resolving never waits for it.
 impl crate::il2cpp::Roots for Unity {
-    fn class_index(&self, name: &str) -> Option<usize> {
-        Unity::class_index(self, name)
+    fn class_index(&self, name: &str) -> std::result::Result<usize, String> {
+        self.classes.find(name)
     }
 
     fn asset(&self, key: &str) -> std::result::Result<crate::il2cpp::Slot, String> {
@@ -456,12 +485,10 @@ impl Engine {
     /// one class has it).
     pub(super) fn class_ref(u: &Unity, class: &str) -> Result<usize> {
         let class = class.trim();
-        class
-            .parse::<usize>()
-            .ok()
-            .filter(|&i| i < u.il.count)
-            .or_else(|| u.class_index(class))
-            .ok_or_else(|| Error::NotFound(format!("no class {class}")))
+        match class.parse::<usize>().ok().filter(|&i| i < u.il.count) {
+            Some(i) => Ok(i),
+            None => u.classes.find(class).map_err(Error::NotFound),
+        }
     }
 
     /// Class `class`: a table index or a name.
@@ -686,10 +713,11 @@ impl Engine {
         let matching: Vec<usize> = (0..entries.len())
             .filter(|&i| {
                 let e = &entries[i];
-                q.is_empty()
-                    || has(&d.key.text(&e.key))
-                    || has(&d.value.text(&e.value))
-                    || asset(&e.key).is_some_and(|a| has(&a))
+                e.live()
+                    && (q.is_empty()
+                        || has(&d.key.text(&e.key))
+                        || has(&d.value.text(&e.value))
+                        || asset(&e.key).is_some_and(|a| has(&a)))
             })
             .collect();
         let limit = page.limit.unwrap_or(usize::MAX);
@@ -697,6 +725,7 @@ impl Engine {
         let missing = named.map_or_else(Vec::new, |i| {
             let have: std::collections::HashSet<String> = entries
                 .iter()
+                .filter(|e| e.live())
                 .map(|e| d.key.numbers(&e.key))
                 .filter(|k| k.iter().enumerate().all(|(j, x)| j == i || x == "0"))
                 .map(|mut k| k.swap_remove(i))
@@ -715,9 +744,9 @@ impl Engine {
         Ok(DictView {
             address: fmt_addr(d.address),
             name: d.name.clone(),
-            count: d.count,
-            capacity: d.capacity,
-            free: d.free_count,
+            count: d.live_count(),
+            capacity: d.st.capacity,
+            free: d.st.free_count,
             key: shape_view(&d.key),
             value: shape_view(&d.value),
             total: matching.len(),
@@ -737,7 +766,7 @@ impl Engine {
                         value_text: d.value.text(&e.value),
                         offsets: vec![
                             format!("0x{:x}", d.entries_field()),
-                            format!("0x{:x}", d.value_at(i) - d.array),
+                            format!("0x{:x}", d.value_at(i) - d.st.array),
                         ],
                     }
                 })
@@ -769,6 +798,23 @@ impl Engine {
         let mut previous = None;
         // Read again with the game stopped: it may have changed them meanwhile.
         let changed = self.paused_writes(&mem, &u, None, |mem| {
+            let entries = |a| {
+                let c = u.il.dict(mem, a).ok()?;
+                Some((c.entries(mem).ok()?, c))
+            };
+            // Copies that still hold what the original does: the key's value for a set,
+            // every entry for an add or a removal. The original's own errors come below.
+            let targets = match e.action {
+                DictAction::Set => copies::still_holding(&targets, d.address, |a| {
+                    let (es, c) = entries(a)?;
+                    c.value_of(&es, &e.key)
+                }),
+                _ => copies::still_holding(&targets, d.address, |a| {
+                    let (es, c) = entries(a)?;
+                    Some(c.contents(&es))
+                }),
+            }
+            .unwrap_or_else(|| vec![d.address]);
             targets
                 .iter()
                 .map(|&a| {
@@ -894,6 +940,21 @@ impl Engine {
 }
 
 #[cfg(test)]
+impl Engine {
+    /// Makes the asset engine's last try old enough to be tried again.
+    pub fn age_asset_detection(&self) {
+        let Ok((_, u, _)) = self.unity() else {
+            return;
+        };
+        if let AssetState::Failed(_, at) | AssetState::Found(_, Some(at)) =
+            &mut *u.assets.lock().unwrap()
+        {
+            *at = at.checked_sub(RETRY).unwrap_or(*at);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::il2cpp::fake_dict::game;
@@ -918,6 +979,26 @@ mod tests {
         assert!(cell.get(&mods).is_ok());
         assert!(cell.for_names(&mods).is_some());
         assert!(cell.detected().is_some());
+    }
+
+    #[test]
+    fn classes_with_one_name_are_ambiguous() {
+        let n = |ns: &str, name: &str| ClassName {
+            namespace: ns.into(),
+            name: name.into(),
+        };
+        let c = ClassIndex::new(&[
+            n("Game", "Holder"),
+            n("Game", "Holder"),
+            n("Other", "Holder"),
+            n("Game", "Vec"),
+        ]);
+        let e = c.find("Game.Holder").unwrap_err();
+        assert!(e.contains("ambiguous"), "{e}");
+        assert_eq!(c.find("Other.Holder"), Ok(2));
+        assert!(c.find("Holder").unwrap_err().contains("ambiguous"));
+        assert_eq!(c.find("Vec"), Ok(3));
+        assert!(c.find("Nope").unwrap_err().contains("no class"));
     }
 
     #[test]

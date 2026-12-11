@@ -24,5 +24,8 @@ export const useToolsStore = defineStore('tools', () => {
   const catchAt = ref<{ code: string; register?: string } | null>(null)
   // A new script another card asked for (New script here); the Scripts section opens its editor with it.
   const script = ref<ScriptTemplate | null>(null)
-  return { open, browse, catchAt, script }
+  /** The scan screen (where the tool cards live) is shown, not Settings or the process picker;
+   * App.vue keeps it. Tool polls run only while it is. */
+  const screen = ref(false)
+  return { open, browse, catchAt, script, screen }
 })

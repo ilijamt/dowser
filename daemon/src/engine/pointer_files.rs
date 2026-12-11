@@ -20,7 +20,14 @@ fn parse_list(r: impl BufRead, name: &str) -> Result<PointerScan> {
     let mut paths = Vec::new();
     let mut modules: BTreeSet<Arc<str>> = BTreeSet::new();
     for (n, line) in r.lines().enumerate() {
-        let line = line.map_err(|e| Error::BadRequest(format!("reading {name:?}: {e}")))?;
+        let line = line.map_err(|e| {
+            let m = format!("reading {name:?}: {e}");
+            // Text that is not UTF-8 is the file's fault; anything else the disk's.
+            match e.kind() {
+                std::io::ErrorKind::InvalidData => Error::BadRequest(m),
+                _ => Error::Failed(m),
+            }
+        })?;
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("# address ") {
             ps.address = parse_addr(rest).ok();
@@ -122,6 +129,18 @@ impl Engine {
         // The tab may have started a job while the file was read.
         self.lock().idle_ptab(tab)?.scan = Some(ps);
         Ok(())
+    }
+
+    /// The paths of saved pointer list `name` of the attached game, read and checked as
+    /// a load would, without changing any tab.
+    pub fn view_pointers(&self, name: &str) -> Result<Arc<Vec<Location>>> {
+        let (path, name) = {
+            let st = self.lock();
+            let (path, name) = self.saved_path(&st, Kind::Pointers, name)?;
+            (path, name.to_string())
+        };
+        let f = open_saved(&path, &name)?;
+        Ok(parse_list(std::io::BufReader::new(f), &name)?.paths)
     }
 
     /// Keeps tab `tab`'s paths that are also in the saved list `name` (same base and

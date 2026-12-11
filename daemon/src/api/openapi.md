@@ -24,11 +24,11 @@ and a Unity named path, unless it says otherwise.
 |---|---|---|
 | `bad_request` | 400 | the request is wrong (a value, a name, a limit) |
 | `not_found` | 404 | no such tab, entry, saved list, ... |
-| `conflict` | 409 | the state refuses it (a variable in use, a list order that misses entries) |
+| `conflict` | 409 | the state refuses it (a variable in use, a list order that misses entries, dowser stopping or restarting) |
 | `busy` | 409 | a job runs that excludes it |
 | `not_attached` | 409 | nothing is attached |
 | `process_changed` | 409 | the process was released or replaced while the request ran |
-| `failed` | 500 | reading /proc or the data folder failed |
+| `failed` | 500 | the OS failed it: reading /proc or the data folder, attaching, pausing, killing |
 | `unauthorized` / `locked_out` / `forbidden` | 401 / 429 / 403 | auth, lockout, open mode's same-site rule |
 
 **Answers.** A route with nothing to return answers `204`; one that starts a job answers

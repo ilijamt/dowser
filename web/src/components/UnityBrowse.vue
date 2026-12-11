@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import Button from 'openvue/button'
 import InputText from 'openvue/inputtext'
 import Message from 'openvue/message'
@@ -77,7 +77,6 @@ watch(
   (s) => go(s),
   { immediate: true },
 )
-onBeforeUnmount(() => poll.stop())
 
 const crumbs = computed(() => crumbsOf(path.value))
 const into = (step: string) => go(path.value + step)

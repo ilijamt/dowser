@@ -2,23 +2,20 @@
 
 use super::{Catchers, check_def, slot_at, unset};
 use crate::disasm::{Row, rows};
+use crate::engine::hooks::{self, Owner, Patched};
 use crate::engine::{Engine, Error, Result};
-use crate::inject::{self, READ, SLOT, STUB};
+use crate::inject::{self, SLOT, STUB};
 use crate::location::Location;
 use crate::memory::Memory;
 use crate::regs::Gpr;
-use crate::trace::{Patch, tracee};
+use crate::trace::Patch;
 
 /// Most catchers installed at once.
 pub const MAX_HOOKS: usize = 16;
 
-/// A hook in the game's code.
+/// A hook in the game's code, and what it changed, disassembled.
 pub(super) struct Installed {
-    at: u64,
-    page: u64,
-    stolen: Vec<u8>,
-    patch: Vec<u8>,
-    stub_len: u64,
+    hook: hooks::Installed,
     code: HookCode,
 }
 
@@ -31,32 +28,6 @@ pub struct HookCode {
     pub original: Vec<Row>,
     pub patch: Vec<Row>,
     pub stub: Vec<Row>,
-}
-
-impl Installed {
-    /// Puts the original bytes back, with every thread stepped out of the stub and the
-    /// patch. The page stays mapped, so a thread that still returns into it finds the
-    /// stub.
-    fn remove(&self, mem: &dyn Memory) -> std::io::Result<()> {
-        let mut now = vec![0u8; self.patch.len()];
-        // Not our patch any more (the module was unloaded and something else is there).
-        if mem.read_at(self.at, &mut now) != now.len() || now != self.patch {
-            return Ok(());
-        }
-        let stub = self.page + STUB;
-        let patch = Patch {
-            at: self.at,
-            expect: &self.patch,
-            new: &self.stolen,
-        };
-        // A thread on the jump's first byte is fine; one past it (on the NOPs, reached by
-        // a branch into the stolen bytes) would end up inside an original instruction.
-        let avoid = [
-            (stub, stub + self.stub_len),
-            (self.at + 1, self.at + self.patch.len() as u64),
-        ];
-        tracee(mem)?.patch_code(&[patch], &avoid)
-    }
 }
 
 /// A hook's stub: the game's instructions it moved there run at other addresses.
@@ -81,14 +52,17 @@ impl Moved {
     }
 }
 
-fn row_addr(r: &Row) -> Option<u64> {
-    u64::from_str_radix(r.address.trim_start_matches("0x"), 16).ok()
-}
-
 impl Catchers {
     /// The code ranges installed hooks have patched.
-    pub(in crate::engine) fn occupied(&self) -> Vec<(u64, usize)> {
-        self.hooks.values().map(|h| (h.at, h.patch.len())).collect()
+    pub(in crate::engine) fn occupied(&self) -> Vec<Patched> {
+        self.hooks
+            .iter()
+            .map(|(name, h)| Patched {
+                at: h.hook.at,
+                len: h.hook.patch.len(),
+                owner: Owner::Catcher(name.clone()),
+            })
+            .collect()
     }
 
     /// Every installed hook's stub, so find what writes can name code running there.
@@ -96,26 +70,13 @@ impl Catchers {
         self.hooks
             .iter()
             .map(|(name, h)| {
-                let start = h.page + STUB;
-                // The stub ends with the moved instructions, then the jump back.
-                let (orig, stub) = (&h.code.original, &h.code.stub);
-                let map = stub
-                    .len()
-                    .checked_sub(orig.len() + 1)
-                    .map(|first| {
-                        stub[first..stub.len() - 1]
-                            .iter()
-                            .zip(orig)
-                            .filter_map(|(s, o)| Some((row_addr(s)?, row_addr(o)?)))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let (start, end) = h.hook.stub();
                 Moved {
                     var: name.clone(),
-                    at: h.at,
+                    at: h.hook.at,
                     start,
-                    end: start + h.stub_len,
-                    map,
+                    end,
+                    map: h.hook.moved.clone(),
                 }
             })
             .collect()
@@ -129,29 +90,24 @@ impl Catchers {
         self.hooks.get(name).map(|h| h.code.clone())
     }
 
-    /// Puts the code of `mem`, the process being let go, back; a game that exited has
-    /// nothing to restore.
-    pub(in crate::engine) fn release(&mut self, mem: &dyn Memory) {
-        for (name, h) in std::mem::take(&mut self.hooks) {
-            if let Err(e) = h.remove(mem) {
-                eprintln!(
-                    "dowserd: catcher ${name}: restoring the code at 0x{:x} failed: {e}",
-                    h.at
-                );
-            }
-        }
+    /// Every installed hook's undo, for releasing the process.
+    pub(in crate::engine) fn undo(&self) -> Vec<(Owner, Patch<'_>)> {
+        self.hooks
+            .iter()
+            .map(|(name, h)| (Owner::Catcher(name.clone()), h.hook.undo()))
+            .collect()
+    }
+
+    pub(in crate::engine) fn clear(&mut self) {
+        self.hooks.clear();
     }
 
     /// Takes `name`'s hook out of the game in `mem`, if it has one.
     pub(super) fn unhook(&mut self, mem: Option<&dyn Memory>, name: &str) -> Result<()> {
-        if let Some(mem) = mem
-            && let Some(h) = self.hooks.remove(name)
-            && let Err(e) = h.remove(mem)
-        {
-            self.hooks.insert(name.into(), h);
-            return Err(Error::BadRequest(format!("restoring the game's code: {e}")));
+        match mem {
+            Some(mem) => hooks::take_out(&mut self.hooks, name, mem, |h| &h.hook),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -177,6 +133,7 @@ impl Engine {
         let code = check_def(&def)?;
         let reg = Gpr::parse(&def.register).expect("checked");
         let t = st.target()?;
+        // Asking again is harmless, also while paused.
         if st.catchers.hooks.contains_key(name) {
             return Ok(());
         }
@@ -202,91 +159,27 @@ impl Engine {
             }),
             None => None,
         };
-        if let Some((other, _)) = st
-            .catchers
-            .hooks
-            .iter()
-            .find(|(_, h)| at < h.at + h.patch.len() as u64 && h.at < at + READ as u64)
-        {
-            return Err(Error::BadRequest(format!(
-                "${other} already hooks the code there"
-            )));
-        }
-        if st
-            .scripts
-            .occupied("")
-            .iter()
-            .any(|&(a, l)| at < a + l as u64 && a < at + READ as u64)
-        {
-            return Err(Error::BadRequest(
-                "an enabled script patched the code there".into(),
-            ));
-        }
-        if st
-            .speedhack
-            .occupied()
-            .iter()
-            .any(|&(a, l)| at < a + l as u64 && a < at + READ as u64)
-        {
-            return Err(Error::BadRequest(
-                "the speedhack hooks the code there".into(),
-            ));
-        }
-        if st
-            .unrandom
-            .occupied()
-            .iter()
-            .any(|&(a, l)| at < a + l as u64 && a < at + READ as u64)
-        {
-            return Err(Error::BadRequest(
-                "the unrandomizer hooked the code there".into(),
-            ));
-        }
-        let mut bytes = [0u8; READ];
-        let n = mem.read_at(at, &mut bytes);
-        let fail = |what: &str, e: std::io::Error| Error::BadRequest(format!("{what}: {e}"));
-        // Every refusal comes before the page exists: a refused hook leaves nothing behind.
-        let stolen = inject::steal(&bytes[..n], at).map_err(Error::BadRequest)?;
-        let page = tracee(&*mem)
-            .and_then(|t| t.alloc_near(at, inject::PAGE))
-            .map_err(|e| fail("allocating memory in the game", e))?;
-        let hook = stolen.encode(page, reg, cond).map_err(Error::BadRequest)?;
-        // The page is new, so no thread runs it yet: write it before the jump exists.
-        mem.write_at(page + SLOT, &[0; 8])
-            .and_then(|()| mem.write_at(page + STUB, &hook.stub))
-            .map_err(|e| fail("writing the stub", e))?;
-        let end = at + hook.patch.len() as u64;
-        let patch = Patch {
-            at,
-            expect: &hook.stolen,
-            new: &hook.patch,
-        };
-        tracee(&*mem)
-            .and_then(|t| t.patch_code(&[patch], &[(at, end)]))
-            .map_err(|e| fail("patching the game's code", e))?;
+        let occupied = st.patched(None);
+        // The slot starts the page, which is mapped zeroed: null until the hook first runs.
+        let (hook, stub) = hooks::install(&*mem, at, &occupied, |stolen, page| {
+            Ok((Vec::new(), stolen.encode(page, reg, cond)?))
+        })?;
         let mods = st
             .target
             .as_mut()
             .expect("checked")
             .modules(std::iter::empty())
             .clone();
+        let page = hook.page;
         let code = HookCode {
             slot: crate::value::fmt_addr(page + SLOT),
             original: rows(&*mem, &mods, &hook.stolen, at),
             patch: rows(&*mem, &mods, &hook.patch, at),
-            stub: rows(&*mem, &mods, &hook.stub, page + STUB),
+            stub: rows(&*mem, &mods, &stub, page + STUB),
         };
-        st.catchers.hooks.insert(
-            name.into(),
-            Installed {
-                at,
-                page,
-                code,
-                stub_len: hook.stub.len() as u64,
-                stolen: hook.stolen,
-                patch: hook.patch,
-            },
-        );
+        st.catchers
+            .hooks
+            .insert(name.into(), Installed { hook, code });
         st.list.vars.insert(name.into(), slot_at(page + SLOT));
         Ok(())
     }

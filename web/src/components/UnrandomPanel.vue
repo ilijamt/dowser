@@ -1,17 +1,17 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed } from 'vue'
+import { storeToRefs } from 'pinia'
 import Button from 'openvue/button'
 import Checkbox from 'openvue/checkbox'
 import InputNumber from 'openvue/inputnumber'
 import Message from 'openvue/message'
 import Slider from 'openvue/slider'
 import ToggleSwitch from 'openvue/toggleswitch'
-import { api, errorText, type UnrandomTarget } from '../api'
+import type { UnrandomTarget } from '../api'
 import { closeTool, patchBlocked } from '../actions'
 import { count } from '../format'
-import { reconcile, usePoll } from '../poll'
 import { useDaemonStore } from '../stores/daemon'
-import { useToolsStore } from '../stores/tools'
+import { useUnrandomStore } from '../stores/unrandom'
 import { usePending } from '../composables/pending'
 import ErrorNote from './ErrorNote.vue'
 import HelpNote from './HelpNote.vue'
@@ -21,21 +21,10 @@ import HelpNote from './HelpNote.vue'
 // by name (IL2CPP methods of Unity, .NET and Photon Quantum; the C runtime's exports) and
 // counts their calls, so the card shows which ones the game uses while it rolls.
 const daemon = useDaemonStore()
-const tools = useToolsStore()
 const { busy, run } = usePending()
 
-const targets = ref<UnrandomTarget[]>([])
-const unityError = ref<string | null>(null)
-const loadError = ref('')
-const loaded = ref(false)
-// The value as shown: a percentage of each range, and Count up.
-const percent = ref(0)
-const counting = ref(false)
-// Calls per second, from the last two polls.
-const rates = ref<Record<string, number>>({})
-let last: { at: number; calls: Record<string, number> } | null = null
-// Set while a value change is waiting to be sent, so a poll does not put the old one back.
-let editing: ReturnType<typeof setTimeout> | undefined
+const ur = useUnrandomStore()
+const { targets, unityError, loadError, loaded, percent, counting, rates } = storeToRefs(ur)
 
 const blocked = computed(patchBlocked)
 const hooked = computed(() => targets.value.filter((t) => t.installed).length)
@@ -52,61 +41,8 @@ const groups = computed(() =>
 )
 const quantum = computed(() => targets.value.some((t) => t.kind === 'quantum'))
 
-async function load() {
-  if (!daemon.proc) return
-  try {
-    const v = await api.unrandomizer()
-    const now = performance.now()
-    const calls = Object.fromEntries(v.targets.map((t) => [t.id, t.calls]))
-    if (last) {
-      const secs = (now - last.at) / 1000
-      rates.value = Object.fromEntries(
-        v.targets
-          .filter((t) => t.installed && last!.calls[t.id] !== undefined && secs > 0)
-          .map((t) => [t.id, Math.max(0, (t.calls - last!.calls[t.id]) / secs)]),
-      )
-    }
-    last = { at: now, calls }
-    targets.value = reconcile(targets.value, v.targets, (t) => t.id)
-    unityError.value = v.unityError
-    if (editing === undefined) {
-      percent.value = Math.round(v.fraction * 10000) / 100
-      counting.value = v.mode === 'count'
-    }
-    loadError.value = ''
-    loaded.value = true
-  } catch (e) {
-    loadError.value = errorText(e)
-  }
-}
-
-const poll = usePoll(load, 1000, { visibleOnly: true, active: () => tools.open.unrandom && !!daemon.proc })
-poll.start()
-
-watch(
-  () => daemon.proc?.pid,
-  () => {
-    targets.value = []
-    rates.value = {}
-    last = null
-    loaded.value = false
-  },
-)
-
-function sendValue() {
-  clearTimeout(editing)
-  editing = setTimeout(() => {
-    editing = undefined
-    const fraction = Math.min(100, Math.max(0, percent.value ?? 0)) / 100
-    void daemon.act(() => api.setUnrandom(counting.value ? 'count' : 'fraction', fraction), 'unrandom')
-  }, 250)
-}
-
 function toggle(t: UnrandomTarget, on: boolean) {
-  void run(t.id, async () => {
-    await daemon.act(() => (on ? api.installUnrandom(t.id) : api.uninstallUnrandom(t.id)), 'unrandom')
-    await load()
-  })
+  void run(t.id, () => ur.toggle(t.id, on))
 }
 
 // What Random.Range(1, 7) returns now, as the stub works it out: an example of the setting.
@@ -134,7 +70,7 @@ function rate(t: UnrandomTarget): string {
       <h2 id="ur-title">Unrandomizer</h2>
       <span v-if="hooked" class="muted small">{{ hooked }} switched on</span>
       <span class="push"></span>
-      <Button label="Refresh" size="small" text severity="secondary" :disabled="!daemon.proc" @click="load()" />
+      <Button label="Refresh" size="small" text severity="secondary" :disabled="!daemon.proc" @click="ur.load()" />
       <Button label="Close" size="small" text severity="secondary" aria-label="Close Unrandomizer" @click="closeTool('unrandom')" />
     </header>
     <HelpNote lead="Makes the game's random number calls return the value you choose.">
@@ -167,7 +103,7 @@ function rate(t: UnrandomTarget): string {
             :step="1"
             :disabled="counting"
             aria-label="Position in the range, lowest to highest"
-            @update:model-value="sendValue()"
+            @update:model-value="ur.sendValue()"
           />
           <span class="muted small" aria-hidden="true">Highest</span>
           <div class="field">
@@ -181,11 +117,11 @@ function rate(t: UnrandomTarget): string {
               :max-fraction-digits="2"
               :disabled="counting"
               class="w-pos"
-              @update:model-value="sendValue()"
+              @update:model-value="ur.sendValue()"
             />
           </div>
           <div class="check">
-            <Checkbox v-model="counting" input-id="ur-count" binary @update:model-value="sendValue()" />
+            <Checkbox v-model="counting" input-id="ur-count" binary @update:model-value="ur.sendValue()" />
             <label for="ur-count">Count up</label>
           </div>
         </div>

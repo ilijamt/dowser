@@ -6,51 +6,24 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+use super::hooks::{self, Installed, Owner, Patched};
 use super::*;
 use crate::features::Feature;
-use crate::inject::{self, READ};
 use crate::modules::Modules;
 use crate::modules::exports::{self, through_thunks};
-use crate::trace::{Patch, tracee};
-use crate::unrandom::{self, CALLS, CONFIG, Conv, Find, STUB, Setting, Source, TARGETS, Target};
+use crate::trace::Patch;
+use crate::unrandom::{self, CALLS, CONFIG, Conv, Find, Setting, Source, TARGETS, Target};
 
 /// Most hooks installed at once.
 pub const MAX_HOOKS: usize = 16;
 
-/// A hook in the game's code.
-struct Installed {
-    at: u64,
-    page: u64,
-    stolen: Vec<u8>,
-    patch: Vec<u8>,
-}
-
-impl Installed {
-    /// Puts the function's first bytes back. A thread in the stub returns to its caller,
-    /// and the page stays mapped, so only the patch needs avoiding (past its first byte:
-    /// a thread on the jump itself is fine).
-    fn remove(&self, mem: &dyn Memory) -> std::io::Result<()> {
-        let mut now = vec![0u8; self.patch.len()];
-        // Not our patch any more (the module was unloaded and something else is there).
-        if mem.read_at(self.at, &mut now) != now.len() || now != self.patch {
-            return Ok(());
-        }
-        let patch = Patch {
-            at: self.at,
-            expect: &self.patch,
-            new: &self.stolen,
-        };
-        let avoid = [(self.at + 1, self.at + self.patch.len() as u64)];
-        tracee(mem)?.patch_code(&[patch], &avoid)
-    }
-
-    fn calls(&self, mem: &dyn Memory) -> u64 {
-        let mut b = [0u8; 8];
-        if mem.read_at(self.page + CALLS, &mut b) == 8 {
-            u64::from_le_bytes(b)
-        } else {
-            0
-        }
+/// Calls since the hook went in.
+fn calls(h: &Installed, mem: &dyn Memory) -> u64 {
+    let mut b = [0u8; 8];
+    if mem.read_at(h.page + CALLS, &mut b) == 8 {
+        u64::from_le_bytes(b)
+    } else {
+        0
     }
 }
 
@@ -64,21 +37,28 @@ pub(super) struct Unrandom {
 
 impl Unrandom {
     /// The code ranges the hooks patched.
-    pub(super) fn occupied(&self) -> Vec<(u64, usize)> {
-        self.hooks.values().map(|h| (h.at, h.patch.len())).collect()
+    pub(super) fn occupied(&self) -> Vec<Patched> {
+        self.hooks
+            .iter()
+            .map(|(&id, h)| Patched {
+                at: h.at,
+                len: h.patch.len(),
+                owner: Owner::Unrandom(id),
+            })
+            .collect()
     }
 
-    /// Puts back the code of `mem`, the process being let go; a failure (the game exited,
-    /// or changed the bytes since) is logged and the rest still go back. The value stays.
-    pub(super) fn release(&mut self, mem: &dyn Memory) {
-        for (id, h) in std::mem::take(&mut self.hooks) {
-            if let Err(e) = h.remove(mem) {
-                eprintln!(
-                    "dowserd: unrandomizer {id}: restoring the code at 0x{:x} failed: {e}",
-                    h.at
-                );
-            }
-        }
+    /// Every hook's undo, for releasing the process.
+    pub(super) fn undo(&self) -> Vec<(Owner, Patch<'_>)> {
+        self.hooks
+            .iter()
+            .map(|(&id, h)| (Owner::Unrandom(id), h.undo()))
+            .collect()
+    }
+
+    /// Forgets the hooks (their process was let go); the value stays.
+    pub(super) fn clear(&mut self) {
+        self.hooks.clear();
     }
 }
 
@@ -113,15 +93,6 @@ pub struct TargetView {
 /// A target found in the game: its code, or why it cannot be hooked now, and the calling
 /// convention its module uses.
 type Found = (&'static Target, std::result::Result<u64, String>, Conv);
-
-impl State {
-    /// Refuses where the game cannot be patched now: a job (find what writes holds
-    /// ptrace), or the game paused by the user.
-    fn unrandom_patchable(&self) -> Result<()> {
-        self.idle()?;
-        self.target()?.require_running()
-    }
-}
 
 /// Whether the process runs Windows code (Proton): it maps PE images. Its `libc.so.6` is
 /// then Wine's and the Steam runtime's, never the game's.
@@ -224,7 +195,7 @@ impl Engine {
                     address: at.map(fmt_addr),
                     static_name: at.and_then(|a| mods.static_name(a)),
                     installed: h.is_some(),
-                    calls: h.map_or(0, |h| h.calls(&*mem)),
+                    calls: h.map_or(0, |h| calls(h, &*mem)),
                     error: code.err().filter(|_| h.is_none()),
                 }
             })
@@ -241,7 +212,7 @@ impl Engine {
                     address: Some(fmt_addr(h.at)),
                     static_name: mods.static_name(h.at),
                     installed: true,
-                    calls: h.calls(&*mem),
+                    calls: calls(h, &*mem),
                     error: None,
                 });
             }
@@ -278,10 +249,12 @@ impl Engine {
             unrandom::target(id).ok_or_else(|| Error::NotFound(format!("no target {id}")))?;
         let session = {
             let st = self.lock();
-            st.unrandom_patchable()?;
+            st.idle()?;
+            // Asking again is harmless, also while paused.
             if st.unrandom.hooks.contains_key(target.id) {
                 return Ok(());
             }
+            st.target()?.require_running()?;
             st.target()?.session
         };
         // Finding the methods may read megabytes the first time: without the lock.
@@ -299,10 +272,11 @@ impl Engine {
         };
         let mut st = self.lock();
         st.same_session(session)?;
-        st.unrandom_patchable()?;
+        st.idle()?;
         if st.unrandom.hooks.contains_key(target.id) {
             return Ok(());
         }
+        st.target()?.require_running()?;
         if st.unrandom.hooks.len() >= MAX_HOOKS {
             return Err(Error::BadRequest(format!(
                 "at most {MAX_HOOKS} unrandomizer hooks installed"
@@ -316,63 +290,12 @@ impl Engine {
             ));
         }
         let mem = t.mem.clone();
-        let near = |&(a, l): &(u64, usize)| at < a + l as u64 && a < at + READ as u64;
-        if let Some((other, _)) = st
-            .unrandom
-            .hooks
-            .iter()
-            .find(|(_, h)| near(&(h.at, h.patch.len())))
-        {
-            return Err(Error::BadRequest(format!(
-                "the hook for {other} already patched the code there"
-            )));
-        }
-        if st.catchers.occupied().iter().any(near) {
-            return Err(Error::BadRequest(
-                "a catcher already hooks the code there".into(),
-            ));
-        }
-        if st.scripts.occupied("").iter().any(near) {
-            return Err(Error::BadRequest(
-                "an enabled script patched the code there".into(),
-            ));
-        }
-        if st.speedhack.occupied().iter().any(near) {
-            return Err(Error::BadRequest(
-                "the speedhack hooks the code there".into(),
-            ));
-        }
-        let mut bytes = [0u8; READ];
-        let n = mem.read_at(at, &mut bytes);
-        let fail = |what: &str, e: std::io::Error| Error::BadRequest(format!("{what}: {e}"));
-        // Every refusal comes before the page exists: a refused hook leaves nothing behind.
-        let stolen = inject::steal(&bytes[..n], at).map_err(Error::BadRequest)?;
-        let page = tracee(&*mem)
-            .and_then(|t| t.alloc_near(at, inject::PAGE))
-            .map_err(|e| fail("allocating memory in the game", e))?;
-        let hook = unrandom::encode(&stolen, page, target, conv).map_err(Error::BadRequest)?;
-        // The page is new, so no thread runs it yet: write it before the jump exists.
-        mem.write_at(page, &unrandom::header(&st.unrandom.setting))
-            .and_then(|()| mem.write_at(page + STUB, &hook.stub))
-            .map_err(|e| fail("writing the stub", e))?;
-        let end = at + hook.patch.len() as u64;
-        let patch = Patch {
-            at,
-            expect: &hook.stolen,
-            new: &hook.patch,
-        };
-        tracee(&*mem)
-            .and_then(|t| t.patch_code(&[patch], &[(at, end)]))
-            .map_err(|e| fail("patching the game's code", e))?;
-        st.unrandom.hooks.insert(
-            target.id,
-            Installed {
-                at,
-                page,
-                stolen: hook.stolen,
-                patch: hook.patch,
-            },
-        );
+        let occupied = st.patched(None);
+        let header = unrandom::header(&st.unrandom.setting);
+        let (hook, _) = hooks::install(&*mem, at, &occupied, |stolen, page| {
+            Ok((header, unrandom::encode(&stolen, page, target, conv)?))
+        })?;
+        st.unrandom.hooks.insert(target.id, hook);
         Ok(())
     }
 
@@ -383,16 +306,12 @@ impl Engine {
             unrandom::target(id).ok_or_else(|| Error::NotFound(format!("no target {id}")))?;
         let mut st = self.lock();
         st.target()?;
+        st.idle()?;
         if !st.unrandom.hooks.contains_key(target.id) {
             return Ok(());
         }
-        st.unrandom_patchable()?;
+        st.target()?.require_running()?;
         let mem = st.target()?.mem.clone();
-        let h = st.unrandom.hooks.remove(target.id).expect("checked");
-        if let Err(e) = h.remove(&*mem) {
-            st.unrandom.hooks.insert(target.id, h);
-            return Err(Error::BadRequest(format!("restoring the game's code: {e}")));
-        }
-        Ok(())
+        hooks::take_out(&mut st.unrandom.hooks, target.id, &*mem, |h| h)
     }
 }

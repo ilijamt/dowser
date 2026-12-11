@@ -49,15 +49,15 @@ scan() {
     i=0
     while :; do
         api GET /api/status
-        [ "$(body .scanning)" = false ] && break
+        [ "$(body .job)" = null ] && break
         i=$((i + 1))
         [ $i -le 600 ] || fail "scan did not finish within 60s"
         sleep 0.1
     done
-    err=$(body '.error // ""')
+    err=$(body '.tabs[0].error // ""')
     [ -z "$err" ] || fail "scan reported error: $err"
 }
-count() { api GET /api/status; body .count; }
+count() { api GET /api/status; body .tabs[0].count; }
 
 # Commands go to the target through a FIFO; replies are lines in its log.
 tsend() { echo "$1" >&3; }

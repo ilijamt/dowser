@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
 import { api, type Module } from '../api'
 import { toHex } from '../format'
+import { useLatest } from '../poll'
 import { useDaemonStore } from './daemon'
 
 export interface Engine {
@@ -18,7 +19,7 @@ export const useModulesStore = defineStore('modules', () => {
   let loaded: number | undefined
   let pending: Promise<void> | null = null
   // Bumped by each fetch and on attach, so only the latest fetch for this process lands.
-  let gen = 0
+  const gen = useLatest()
 
   /** Wine games: the .exe and .dll images. Native games: every mapped file. */
   const peModules = computed(() => {
@@ -28,7 +29,7 @@ export const useModulesStore = defineStore('modules', () => {
 
   function refresh() {
     const pid = daemon.proc?.pid
-    const id = ++gen
+    const latest = gen.begin()
     pending = (async () => {
       let l: Module[] = []
       try {
@@ -36,7 +37,7 @@ export const useModulesStore = defineStore('modules', () => {
       } catch {
         // no modules shown
       }
-      if (id !== gen) return
+      if (!latest()) return
       list.value = l
       loaded = pid
       pending = null
@@ -50,7 +51,7 @@ export const useModulesStore = defineStore('modules', () => {
   watch(
     () => daemon.proc?.pid,
     (pid) => {
-      gen++
+      gen.bump()
       pending = null
       list.value = []
       loaded = undefined

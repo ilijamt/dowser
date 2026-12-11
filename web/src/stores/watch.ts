@@ -3,7 +3,7 @@ import { ref, watch } from 'vue'
 import { api, errorText, saveBlob, type CatchWhen, type CtReport, type CtScript, type NewWatch, type Preset, type ScriptItem, type ValueType, type VarItem, type WatchItem, type WatchPatch } from '../api'
 import { useSavedFiles } from '../composables/savedFiles'
 import { isText, pointerExpr } from '../format'
-import { onVisible, reconcile, usePoll } from '../poll'
+import { onVisible, reconcile, useLatest, usePoll } from '../poll'
 import { IDLE_MS, useDaemonStore } from './daemon'
 import { useSessionStore } from './session'
 import { useStructStore } from './structs'
@@ -19,7 +19,10 @@ export const useWatchStore = defineStore('watch', () => {
   // Scripts the same way, and never while their feature is off.
   let varsAt = 0
   let scriptsAt = 0
+  // A reply overtaken by a newer load, a detach or a change shown at once (arrange) is dropped.
+  const loads = useLatest()
   async function load(all = true) {
+    const latest = loads.begin()
     const withVars = all || vars.value.length > 0 || Date.now() - varsAt >= IDLE_MS
     const withScripts =
       daemon.has('scripts') && (all || scripts.value.length > 0 || Date.now() - scriptsAt >= IDLE_MS)
@@ -29,6 +32,7 @@ export const useWatchStore = defineStore('watch', () => {
         withVars ? api.vars() : null,
         withScripts ? api.scripts() : null,
       ])
+      if (!latest()) return
       items.value = reconcile(items.value, i, (it) => it.id)
       if (v) {
         varsAt = Date.now()
@@ -39,11 +43,12 @@ export const useWatchStore = defineStore('watch', () => {
         scripts.value = reconcile(scripts.value, sc, (it) => it.name)
       } else if (!daemon.has('scripts')) scripts.value = []
     } catch (e) {
-      session.report(e)
+      if (latest()) session.report(e)
     }
   }
 
-  // Poll only while the tab is visible.
+  // Polled while a process is attached, whichever screen shows (the top bar counts the
+  // frozen entries), and only while the tab is visible; a new process starts empty.
   const poll = usePoll(() => load(false), 500, { visibleOnly: true })
   function start() {
     stop()
@@ -53,6 +58,7 @@ export const useWatchStore = defineStore('watch', () => {
   }
   function stop() {
     poll.stop()
+    loads.bump()
     items.value = []
     vars.value = []
     varsAt = 0
@@ -81,13 +87,6 @@ export const useWatchStore = defineStore('watch', () => {
       session.report(e)
     }
   }
-  watch(
-    () => daemon.proc?.pid,
-    () => {
-      recording.value = null
-      void loadPresets()
-    },
-  )
   // Changed in another browser tab meanwhile, perhaps; one request, and none without Unity.
   onVisible(() => void loadPresets())
   const presetCall = (fn: () => Promise<unknown>) =>
@@ -178,6 +177,7 @@ export const useWatchStore = defineStore('watch', () => {
   /** Shows `next` at once, then stores its order and any group changes. */
   const arrange = (next: WatchItem[]) => {
     const before = new Map(items.value.map((it) => [it.id, it.group]))
+    loads.bump()
     items.value = next
     return mutate(async () => {
       for (const it of next) {
@@ -248,10 +248,8 @@ export const useWatchStore = defineStore('watch', () => {
   }
   watch(
     () => daemon.proc?.pid,
-    () => {
-      ctReport.value = null
-      void loadKept()
-    },
+    (pid) => (pid === undefined ? stop() : start()),
+    { immediate: true },
   )
   const importCt = (file: Blob, append: boolean) =>
     mutate(async () => {
@@ -275,5 +273,5 @@ export const useWatchStore = defineStore('watch', () => {
       await loadKept()
     })
 
-  return { scripts, putScript, deleteScript, restoreScript, enableScript, disableScript, kept, ctReport, importCt, exportCt, clearScripts, items, vars, presets, recording, loadPresets, setPreset, deletePreset, record, added, addedNote, addMany, setVar, deleteVar, restoreVar, setCatch, installCatch, uninstallCatch, saved, start, stop, load, add, put, patch, setAll, remove, restore, arrange }
+  return { scripts, putScript, deleteScript, restoreScript, enableScript, disableScript, kept, ctReport, importCt, exportCt, clearScripts, items, vars, presets, recording, loadPresets, setPreset, deletePreset, record, added, addedNote, addMany, setVar, deleteVar, restoreVar, setCatch, installCatch, uninstallCatch, saved, load, add, put, patch, setAll, remove, restore, arrange }
 })

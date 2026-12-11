@@ -402,6 +402,7 @@ struct WatchAdd {
     /// Byte arrays and strings: bytes to show and freeze.
     #[serde(default)]
     length: Option<usize>,
+    /// The description, at most 256 characters.
     #[serde(default)]
     label: String,
     #[serde(default)]

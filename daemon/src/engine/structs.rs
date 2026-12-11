@@ -182,21 +182,6 @@ pub struct Target {
     pub string: Option<String>,
 }
 
-/// The text of the IL2CPP string object at `obj`: its length at 0x10, UTF-16 from 0x14.
-fn il2cpp_string(mem: &dyn crate::memory::Memory, obj: u64) -> Option<String> {
-    let mut n = [0u8; 4];
-    if mem.read_at(obj + 0x10, &mut n) != 4 {
-        return None;
-    }
-    let n = (i32::from_le_bytes(n).clamp(0, 64) as usize) * 2;
-    let mut b = vec![0u8; n];
-    let got = mem.read_at(obj + 0x14, &mut b) / 2 * 2;
-    Some(crate::value::format_bytes(
-        crate::value::ValueType::Utf16,
-        &b[..got],
-    ))
-}
-
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct Cell {
     /// The value as the field's type; null where unreadable.
@@ -362,7 +347,8 @@ impl Engine {
                 string: class
                     .as_ref()
                     .filter(|c| !c.1 && c.0 == "System.String")
-                    .and_then(|_| il2cpp_string(&*mem, v)),
+                    .and_then(|_| crate::il2cpp::string_at(&*mem, v, 64))
+                    .map(|s| s.0),
                 object: class.as_ref().filter(|c| !c.1).map(|c| c.0.clone()),
                 class: class.filter(|c| c.1).map(|c| c.0),
             })

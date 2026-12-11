@@ -144,11 +144,18 @@ class Plugin:
         self.proc = None
         if p is None or p.returncode is not None:
             return
-        p.send_signal(signal.SIGTERM)
+        # The process may exit on its own between the checks and a signal.
+        try:
+            p.send_signal(signal.SIGTERM)
+        except ProcessLookupError:
+            pass
         try:
             await asyncio.wait_for(p.wait(), 4)
         except asyncio.TimeoutError:
-            p.kill()
+            try:
+                p.kill()
+            except ProcessLookupError:
+                pass
             await p.wait()
         decky.logger.info("dowserd stopped")
 

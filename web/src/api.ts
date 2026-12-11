@@ -18,6 +18,7 @@ export interface ProcessInfo {
 /** Optional daemon features, as `GET /api/status` lists the enabled ones. */
 export type Feature =
   | 'memory' | 'pointers' | 'files' | 'repo' | 'trace' | 'catchers' | 'scripts' | 'speedhack' | 'unrandomizer' | 'unity' | 'quantum'
+  | 'mcp' | 'mcp-inject'
 
 export type JobKind = 'scan' | 'pointers' | 'trace' | 'preset'
 

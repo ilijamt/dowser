@@ -40,9 +40,13 @@ pub fn detect(g: &Game) -> Result<Assets, String> {
         let Some(d) = read_ptr(mem, obj + tables[&k]).filter(|&d| d != 0) else {
             continue;
         };
-        let Ok(entries) = il.dict(mem, d).and_then(|d| d.entries(mem)) else {
+        let Ok(mut entries) = il
+            .dict_up_to(mem, d, MAX_ASSETS)
+            .and_then(|d| d.entries(mem))
+        else {
             continue;
         };
+        entries.retain(|e| e.live());
         if best.as_ref().is_none_or(|b| entries.len() > b.len()) {
             best = Some(entries);
         }
@@ -63,7 +67,7 @@ pub fn detect(g: &Game) -> Result<Assets, String> {
         .ok_or("AssetResource.Asset")?;
     let (asset_at, asset_ty) = (asset.offset as u64, asset.ty);
     let mut assets = Vec::new();
-    for e in entries.iter().take(MAX_ASSETS) {
+    for e in &entries {
         let (Some(id), Some(res)) = (
             e.key
                 .get(..8)

@@ -4,9 +4,12 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::{Args, Out, ToolDef, bad, json, one_of, plural, s, schema, tab, text, wait, wait_job};
+use super::{
+    Args, Out, ToolDef, bad, json, one_of, plural, plurals, s, schema, search_tab, tab, text,
+    type_name, wait, wait_job,
+};
 use crate::engine::saved::Kind;
-use crate::engine::{self, Engine};
+use crate::engine::{self, Engine, SavedWatch};
 use crate::features::Feature;
 
 pub(super) const TOOLS: &[ToolDef] = &[
@@ -33,7 +36,7 @@ pub(super) const TOOLS: &[ToolDef] = &[
         },
         needs: &[Feature::Mcp, Feature::Files],
         read_only: false,
-        destructive: false,
+        destructive: true,
         run: saved,
     },
     ToolDef {
@@ -61,33 +64,31 @@ pub(super) const TOOLS: &[ToolDef] = &[
 /// Rows past this many are counted, not shown.
 const VIEW_ROWS: usize = 200;
 
-fn view(e: &Arc<Engine>, a: &Args) -> Out {
-    let kind: Kind = a.get("kind")?.ok_or_else(|| bad("kind is required"))?;
+/// Saved lists of `kind` need its feature: pointer lists need pointer scans.
+fn kind_allowed(e: &Engine, kind: Kind) -> Result<(), engine::Error> {
     if kind == Kind::Pointers && !e.features().has(Feature::Pointers) {
         return Err(engine::Error::NotFound("pointer scans are off".into()));
     }
+    Ok(())
+}
+
+fn view(e: &Arc<Engine>, a: &Args) -> Out {
+    let kind: Kind = a.get("kind")?.ok_or_else(|| bad("kind is required"))?;
+    kind_allowed(e, kind)?;
     let Some(name) = a.opt_str("name") else {
         return Ok(text(&json(&e.list_saved(kind)?)));
     };
-    let (path, _) = e.saved_file(kind, &name)?;
-    let bytes = std::fs::read(&path)
-        .map_err(|err| engine::Error::Failed(format!("reading {name:?}: {err}")))?;
-    let unreadable = || bad(format!("{name:?} cannot be read as its kind"));
     match kind {
-        Kind::Watch => {
-            let v: Value = serde_json::from_slice(&bytes).map_err(|_| unreadable())?;
-            Ok(watch_view(&name, &v))
-        }
+        Kind::Watch => Ok(watch_view(&name, &e.view_watch(&name)?)),
         Kind::Pointers => {
-            let t = String::from_utf8_lossy(&bytes);
-            let paths: Vec<&str> = t
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .collect();
+            let paths = e.view_pointers(&name)?;
             let mut out = format!("{name}: {}\n", plural(paths.len() as u64, "path"));
             for p in paths.iter().take(VIEW_ROWS) {
-                out.push_str(p);
+                out.push_str(&p.base_string());
+                for o in p.offset_strings() {
+                    out.push(' ');
+                    out.push_str(&o);
+                }
                 out.push('\n');
             }
             if paths.len() > VIEW_ROWS {
@@ -95,47 +96,24 @@ fn view(e: &Arc<Engine>, a: &Args) -> Out {
             }
             Ok(out)
         }
-        Kind::Scans => {
-            // Magic, version, then the JSON header's length and the header.
-            let len = bytes
-                .get(12..16)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
-                .ok_or_else(unreadable)?;
-            let header: Value = bytes
-                .get(16..16 + len)
-                .and_then(|h| serde_json::from_slice(h).ok())
-                .ok_or_else(unreadable)?;
-            Ok(format!(
-                "{name} (load it into a tab to use it):\n{}",
-                text(&header)
-            ))
-        }
+        Kind::Scans => Ok(format!(
+            "{name} (load it into a tab to use it):\n{}",
+            text(&json(&e.view_scan(&name)?))
+        )),
     }
 }
 
-/// An address list file (a bare array of entries, or `{vars, entries, presets, ...}`).
-fn watch_view(name: &str, v: &Value) -> String {
-    let none = Vec::new();
-    let list = |k: &str| v.get(k).and_then(Value::as_array).unwrap_or(&none);
-    let entries = v.as_array().unwrap_or_else(|| list("entries"));
-    let (vars, presets, scripts) = (list("vars"), list("presets"), list("scripts"));
+/// A saved address list: its entries, variables, presets and scripts.
+fn watch_view(name: &str, w: &SavedWatch) -> String {
     let mut groups: Vec<&str> = Vec::new();
-    for g in entries
-        .iter()
-        .filter_map(|e| e.get("group").and_then(Value::as_str))
-    {
+    for g in w.entries.iter().map(|e| e.group.as_str()) {
         if !g.is_empty() && !groups.contains(&g) {
             groups.push(g);
         }
     }
     let mut out = format!(
-        "{name}: {} {}{}, {}, {}, {}.\n",
-        entries.len(),
-        if entries.len() == 1 {
-            "entry"
-        } else {
-            "entries"
-        },
+        "{name}: {}{}, {}, {}, {}.\n",
+        plurals(w.entries.len() as u64, "entry", "entries"),
         if groups.is_empty() {
             String::new()
         } else {
@@ -145,24 +123,24 @@ fn watch_view(name: &str, v: &Value) -> String {
                 groups.join(", ")
             )
         },
-        plural(vars.len() as u64, "variable"),
-        plural(presets.len() as u64, "preset"),
-        plural(scripts.len() as u64, "script"),
+        plural(w.vars.len() as u64, "variable"),
+        plural(w.presets.len() as u64, "preset"),
+        plural(w.scripts.len() as u64, "script"),
     );
-    let str_of = |e: &Value, k: &str| e.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    let rows: Vec<Value> = entries
+    let rows: Vec<Value> = w
+        .entries
         .iter()
         .take(VIEW_ROWS)
         .map(|e| {
-            let mut at = str_of(e, "base");
-            for o in e.get("offsets").and_then(Value::as_array).unwrap_or(&none) {
+            let mut at = e.loc.base_string();
+            for o in e.loc.offset_strings() {
                 at.push(' ');
-                at.push_str(o.as_str().unwrap_or(""));
+                at.push_str(&o);
             }
             serde_json::json!({
-                "group": str_of(e, "group"),
-                "label": str_of(e, "label"),
-                "type": str_of(e, "type"),
+                "group": e.group,
+                "label": e.label,
+                "type": type_name(&e.ty),
                 "at": at,
             })
         })
@@ -171,46 +149,32 @@ fn watch_view(name: &str, v: &Value) -> String {
     if !out.ends_with('\n') {
         out.push('\n');
     }
-    if entries.len() > VIEW_ROWS {
-        out.push_str(&format!("... {} more entries\n", entries.len() - VIEW_ROWS));
+    if w.entries.len() > VIEW_ROWS {
+        out.push_str(&format!(
+            "... {} more entries\n",
+            w.entries.len() - VIEW_ROWS
+        ));
     }
-    if !vars.is_empty() {
-        let names: Vec<String> = vars
-            .iter()
-            .map(|x| format!("${}", str_of(x, "name")))
-            .collect();
+    if !w.vars.is_empty() {
+        let names: Vec<String> = w.vars.iter().map(|v| format!("${v}")).collect();
         out.push_str(&format!("Variables: {}\n", names.join(", ")));
     }
-    for p in presets {
-        let edits = p.get("edits").and_then(Value::as_array).unwrap_or(&none);
-        let mut inputs: Vec<String> = Vec::new();
-        for ed in edits {
-            for t in [str_of(ed, "path"), str_of(ed, "value")] {
-                for part in t.split('{').skip(1) {
-                    if let Some((input, _)) = part.split_once('}')
-                        && !inputs.iter().any(|i| i == input)
-                    {
-                        inputs.push(input.to_string());
-                    }
-                }
-            }
-        }
+    for p in &w.presets {
         out.push_str(&format!(
             "Preset {:?}: {}{}\n",
-            str_of(p, "name"),
-            plural(edits.len() as u64, "edit"),
-            if inputs.is_empty() {
+            p.name,
+            plural(p.edits.len() as u64, "edit"),
+            if p.inputs.is_empty() {
                 String::new()
             } else {
-                format!(", inputs {}", inputs.join(", "))
+                format!(", inputs {}", p.inputs.join(", "))
             }
         ));
     }
-    if !scripts.is_empty() {
-        let names: Vec<String> = scripts.iter().map(|x| str_of(x, "name")).collect();
+    if !w.scripts.is_empty() {
         out.push_str(&format!(
             "Scripts (not enabled by loading): {}\n",
-            names.join(", ")
+            w.scripts.join(", ")
         ));
     }
     out
@@ -218,9 +182,7 @@ fn watch_view(name: &str, v: &Value) -> String {
 
 fn saved(e: &Arc<Engine>, a: &Args) -> Out {
     let kind: Kind = a.get("kind")?.ok_or_else(|| bad("kind is required"))?;
-    if kind == Kind::Pointers && !e.features().has(Feature::Pointers) {
-        return Err(engine::Error::NotFound("pointer scans are off".into()));
-    }
+    kind_allowed(e, kind)?;
     let tab = a.tab()?;
     let action = a.str("action")?;
     if action == "list" {
@@ -238,11 +200,7 @@ fn saved(e: &Arc<Engine>, a: &Args) -> Out {
                 .iter()
                 .filter(|i| i.address.is_none())
                 .count();
-            let n = if n == 1 {
-                "1 entry".into()
-            } else {
-                format!("{n} entries")
-            };
+            let n = plurals(n as u64, "entry", "entries");
             Ok(match lost {
                 0 => format!("Loaded {n}; all resolve now."),
                 _ => format!(
@@ -253,20 +211,17 @@ fn saved(e: &Arc<Engine>, a: &Args) -> Out {
         }
         ("load", Kind::Pointers) => e.load_pointers(tab, &name).map(|()| "Loaded.".into()),
         ("save" | "load", Kind::Scans) => {
-            if action == "save" {
-                e.save_scan_file(tab, &name)?;
+            let id = if action == "save" {
+                e.save_scan_file(tab, &name)?
             } else {
-                e.load_scan_file(tab, &name)?;
-            }
-            if let Some(running) = wait_job(e, a, 60, 300)? {
+                e.load_scan_file(tab, &name)?
+            };
+            if let Some(running) = wait_job(e, id, a, 60, 300)? {
                 return Ok(running);
             }
             let st = e.status();
-            let t = match tab {
-                Some(id) => st.tabs.iter().find(|t| t.id == id),
-                None => st.tabs.first(),
-            };
-            Ok(t.and_then(|t| t.file.as_ref())
+            Ok(search_tab(&st, tab)
+                .and_then(|t| t.file.as_ref())
                 .map(|f| text(&json(f)))
                 .unwrap_or_else(|| "Done.".into()))
         }

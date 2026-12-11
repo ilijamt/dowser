@@ -150,4 +150,5 @@ change spans several.
 ## Changing this file
 
 Read `docs/dev/agents-md.md` first. A line belongs here only if an agent would otherwise break a
-rule it can't see in the code.
+rule it can't see in the code. `make test` fails when this file is over 10 KB or names a path
+that does not exist.

@@ -2,8 +2,7 @@
 //! indexes and dictionary keys, read through the runtime's classes on every resolve.
 
 use super::{
-    ARRAY_DATA, ARRAY_LEN, ClassName, Il2cpp, OBJECT_HEADER, et, read, read_u64, u16_at, u32_at,
-    u64_at,
+    ARRAY_DATA, ARRAY_LEN, ClassName, Il2cpp, MemExt, OBJECT_HEADER, et, read_ptr, u32_at, u64_at,
 };
 use crate::location::{NamePath, Root, Step};
 use crate::memory::Memory;
@@ -52,9 +51,21 @@ pub struct ListParts {
     pub version_at: Option<u64>,
 }
 
+/// More element bytes than a list worth editing by hand holds.
+const MAX_LIST_BYTES: u64 = 1 << 24;
+
 impl ListParts {
     pub fn at(&self, i: u64) -> u64 {
         self.data + i * self.element
+    }
+
+    /// The elements' bytes; None when unreadable or implausibly many.
+    pub fn items(&self, mem: &dyn Memory) -> Option<Vec<u8>> {
+        let n = self
+            .count
+            .checked_mul(self.element)
+            .filter(|&n| n <= MAX_LIST_BYTES)?;
+        mem.bytes(self.at(0), n as usize)
     }
 }
 
@@ -155,10 +166,10 @@ impl Il2cpp {
     pub fn type_size(&self, mem: &dyn Memory, ty: u64) -> Option<u64> {
         let (kind, data) = self.type_kind(mem, ty)?;
         Some(match kind {
-            0x02 | 0x04 | 0x05 => 1,
-            0x03 | 0x06 | 0x07 => 2,
-            0x08 | 0x09 | 0x0c => 4,
-            0x0a | 0x0b | 0x0d | et::PTR | 0x18 | 0x19 => 8,
+            et::BOOLEAN | et::I1 | et::U1 => 1,
+            et::CHAR | et::I2 | et::U2 => 2,
+            et::I4 | et::U4 | et::R4 => 4,
+            et::I8 | et::U8 | et::R8 | et::PTR | et::I | et::U => 8,
             et::VALUETYPE => {
                 let k = self.def_index(data).and_then(|i| self.class_ptr(mem, i))?;
                 return self.value_size(mem, k);
@@ -184,31 +195,16 @@ impl Il2cpp {
         Some((f.ty, size, self.value_size(mem, k)? / size))
     }
 
-    /// A class's own methods: name, parameter count and the `Il2CppType` it returns.
-    pub fn method_types(&self, mem: &dyn Memory, k: u64) -> Vec<(String, u8, u64)> {
-        let l = self.layout;
-        let Some(b) = read(mem, k, l.class_len) else {
-            return Vec::new();
-        };
-        let mp = u64_at(&b, l.methods);
-        let mc = (u16_at(&b, l.method_count) as usize).min(super::MAX_MEMBERS);
-        let Some(list) = (mp != 0).then(|| read(mem, mp, mc * 8)).flatten() else {
-            return Vec::new();
-        };
-        list.as_chunks::<8>()
-            .0
-            .iter()
-            .filter_map(|w| {
-                let mb = read(mem, u64::from_le_bytes(*w), l.method_len)?;
-                (u64_at(&mb, l.m_klass) == k).then(|| {
-                    (
-                        self.cstr(mem, u64_at(&mb, l.m_name)),
-                        mb[l.m_argc as usize],
-                        u64_at(&mb, l.m_return),
-                    )
-                })
-            })
-            .collect()
+    /// A class's own methods: name, parameter count and the `Il2CppType` it returns; None
+    /// until IL2CPP sets up its `methods` (the metadata has no `Il2CppType`s).
+    pub fn method_types(&self, mem: &dyn Memory, k: u64) -> Option<Vec<(String, u8, u64)>> {
+        let b = mem.bytes(k, self.layout.class_len)?;
+        Some(
+            self.method_infos(mem, k, &b)?
+                .into_iter()
+                .map(|m| (m.name, m.argc, m.returns))
+                .collect(),
+        )
     }
 
     /// A generic instance type (`FixedArray<int>`): its generic class's name and the type
@@ -218,13 +214,13 @@ impl Il2cpp {
         if kind != et::GENERICINST {
             return None;
         }
-        let g = read(mem, data, 16)?;
+        let g = mem.bytes(data, 16)?;
         let (_, def) = self.type_kind(mem, u64_at(&g, 0))?;
         let name = self.name(mem, self.def_index(def)?)?;
-        let inst = read(mem, u64_at(&g, 8), 16)?;
+        let inst = mem.bytes(u64_at(&g, 8), 16)?;
         let argv = u64_at(&inst, 8);
         let args = (0..(u32_at(&inst, 0) as u64).min(8))
-            .map(|j| read_u64(mem, argv + 8 * j))
+            .map(|j| read_ptr(mem, argv + 8 * j))
             .collect::<Option<Vec<_>>>()?;
         Some((name, args))
     }
@@ -237,14 +233,14 @@ impl Il2cpp {
     /// The loaded class of table entry `index`.
     pub fn class_ptr(&self, mem: &dyn Memory, index: usize) -> Option<u64> {
         (index < self.count)
-            .then(|| read_u64(mem, self.table + 8 * index as u64))
+            .then(|| read_ptr(mem, self.table + 8 * index as u64))
             .flatten()
             .filter(|&k| k != 0)
     }
 
     /// A class's parent class.
     pub fn parent_of(&self, mem: &dyn Memory, k: u64) -> Option<u64> {
-        read_u64(mem, k + self.layout.parent).filter(|&p| p != 0)
+        read_ptr(mem, k + self.layout.parent).filter(|&p| p != 0)
     }
 
     /// A class's name and namespace.
@@ -252,7 +248,7 @@ impl Il2cpp {
         if let Some(c) = self.info(mem, k) {
             return Some((c.name.namespace.clone(), c.name.name.clone()));
         }
-        let b = read(mem, k, self.layout.this as usize + 8)?;
+        let b = mem.bytes(k, self.layout.this as usize + 8)?;
         Some((
             self.cstr(mem, u64_at(&b, self.layout.namespace)),
             self.cstr(mem, u64_at(&b, self.layout.name)),
@@ -320,7 +316,7 @@ impl Il2cpp {
         match kind {
             STRING | CLASS | ARRAY | OBJECT | SZARRAY => Held::Object,
             GENERICINST => {
-                let def = read_u64(mem, data).unwrap_or(0);
+                let def = read_ptr(mem, data).unwrap_or(0);
                 match self.type_kind(mem, def).map(|t| t.0) {
                     Some(CLASS) => Held::Object,
                     _ => Held::Value,
@@ -343,8 +339,8 @@ impl Il2cpp {
 
     /// The object a slot points at, and its class.
     pub fn object(&self, mem: &dyn Memory, slot: u64) -> Option<(u64, u64)> {
-        let obj = read_u64(mem, slot).filter(|&p| p != 0)?;
-        let k = read_u64(mem, obj).filter(|&k| self.is_class(mem, k))?;
+        let obj = read_ptr(mem, slot).filter(|&p| p != 0)?;
+        let k = read_ptr(mem, obj).filter(|&k| self.is_class(mem, k))?;
         Some((obj, k))
     }
 
@@ -363,8 +359,16 @@ impl Il2cpp {
         if at.direct {
             Some(at.addr)
         } else {
-            read_u64(mem, at.addr)
+            read_ptr(mem, at.addr)
         }
+    }
+
+    /// The object a slot holds: None for a value, a struct or null.
+    pub fn held_object(&self, mem: &dyn Memory, at: Slot) -> Option<u64> {
+        (self.held_at(mem, at) == Held::Object)
+            .then(|| self.target(mem, at))
+            .flatten()
+            .filter(|&o| o != 0)
     }
 
     /// The object a reference slot leads to, and its class.
@@ -372,13 +376,13 @@ impl Il2cpp {
         if !at.direct {
             return self.object(mem, at.addr);
         }
-        let k = read_u64(mem, at.addr).filter(|&k| self.is_class(mem, k))?;
+        let k = read_ptr(mem, at.addr).filter(|&k| self.is_class(mem, k))?;
         Some((at.addr, k))
     }
 
     /// A path's start at the object `obj` (`@0x...`), when its header names a class.
     pub fn object_slot(&self, mem: &dyn Memory, obj: u64) -> Option<Slot> {
-        let k = read_u64(mem, obj).filter(|&k| obj != 0 && self.is_class(mem, k))?;
+        let k = read_ptr(mem, obj).filter(|&k| obj != 0 && self.is_class(mem, k))?;
         Some(Slot {
             addr: obj,
             ty: self.class_type(k),
@@ -389,8 +393,8 @@ impl Il2cpp {
 
     /// Element `i` of the array object `arr`.
     fn element(&self, mem: &dyn Memory, arr: u64, i: u64, ctx: u64) -> Option<Slot> {
-        let (ek, size) = self.info(mem, read_u64(mem, arr)?)?.element;
-        let len = read_u64(mem, arr + ARRAY_LEN)?;
+        let (ek, size) = self.info(mem, read_ptr(mem, arr)?)?.element;
+        let len = read_ptr(mem, arr + ARRAY_LEN)?;
         if ek == 0 {
             return None;
         }
@@ -405,7 +409,7 @@ impl Il2cpp {
     /// The static field a path starts at.
     pub fn static_slot(&self, mem: &dyn Memory, k: u64, field: &str) -> Option<Slot> {
         let f = self.field_of(mem, k, field).filter(|f| f.is_static)?;
-        let statics = read_u64(mem, f.class + self.layout.static_fields).filter(|&s| s != 0)?;
+        let statics = read_ptr(mem, f.class + self.layout.static_fields).filter(|&s| s != 0)?;
         (f.offset >= 0).then(|| Slot {
             addr: statics + f.offset as u64,
             ty: f.ty,
@@ -483,18 +487,18 @@ impl Il2cpp {
                             ctx: at.ctx,
                             direct: false,
                         },
-                        Holder::Object(d.array),
+                        Holder::Object(d.st.array),
                     ));
                 }
                 let i = parse_index(key)?;
                 if c.is_generic("List`1") {
                     let items = self.field_of(mem, k, "_items")?;
                     let size = self.field_of(mem, k, "_size")?;
-                    let n = read(mem, obj + size.offset as u64, 4).map(|b| u32_at(&b, 0))?;
+                    let n = mem.u32_at(obj + size.offset as u64)?;
                     if i >= n as u64 {
                         return None;
                     }
-                    let arr = read_u64(mem, obj + items.offset as u64).filter(|&a| a != 0)?;
+                    let arr = read_ptr(mem, obj + items.offset as u64).filter(|&a| a != 0)?;
                     return Some((self.element(mem, arr, i, at.ctx)?, Holder::Object(arr)));
                 }
                 if c.is_array() {
@@ -508,9 +512,9 @@ impl Il2cpp {
     /// An object's size in bytes: an array's header and elements, or the class's instance
     /// size.
     pub fn object_size(&self, mem: &dyn Memory, obj: u64) -> Option<u64> {
-        let c = self.info(mem, read_u64(mem, obj)?)?;
+        let c = self.info(mem, read_ptr(mem, obj)?)?;
         if c.is_array() {
-            return Some(ARRAY_DATA + read_u64(mem, obj + ARRAY_LEN)? * c.element.1);
+            return Some(ARRAY_DATA + read_ptr(mem, obj + ARRAY_LEN)? * c.element.1);
         }
         Some(c.instance_size)
     }
@@ -518,23 +522,24 @@ impl Il2cpp {
     /// A `List<T>`: its items array, element count and the offsets of `_size` and
     /// `_version` in the list object.
     pub fn list_parts(&self, mem: &dyn Memory, obj: u64) -> Option<ListParts> {
-        let k = read_u64(mem, obj)?;
+        let k = read_ptr(mem, obj)?;
         if !self.info(mem, k)?.is_generic("List`1") {
             return None;
         }
         let items = self.field_of(mem, k, "_items")?.offset as u64;
         let size = self.field_of(mem, k, "_size")?.offset as u64;
         let version = self.field_of(mem, k, "_version").map(|f| f.offset as u64);
-        let array = read_u64(mem, obj + items).filter(|&a| a != 0)?;
-        let element = self.info(mem, read_u64(mem, array)?)?.element.1;
+        let array = read_ptr(mem, obj + items).filter(|&a| a != 0)?;
+        let element = self.info(mem, read_ptr(mem, array)?)?.element.1;
         Some(ListParts {
             data: array + ARRAY_DATA,
-            count: read(mem, obj + size, 4).map(|b| u32_at(&b, 0) as u64)?,
-            capacity: read_u64(mem, array + ARRAY_LEN)?,
+            count: mem.u32_at(obj + size).map(u64::from)?,
+            capacity: read_ptr(mem, array + ARRAY_LEN)?,
             element,
             count_at: obj + size,
             version_at: version.map(|v| obj + v),
         })
+        .filter(|p| p.count <= p.capacity)
     }
 
     /// Follows a path (its variable already joined in) from its root, which `roots`
@@ -548,12 +553,12 @@ impl Il2cpp {
         let root = |m: String| WalkError::Root(m);
         let mut at = match &path.root {
             Root::Static { class, field } => {
-                let i = roots
-                    .class_index(class)
-                    .ok_or_else(|| root(format!("no class {class:?} (or more than one)")))?;
-                let k = self
-                    .class_ptr(mem, i)
-                    .ok_or_else(|| root(format!("{class} is not loaded yet")))?;
+                let i = roots.class_index(class).map_err(root)?;
+                let k = self.class_ptr(mem, i).ok_or_else(|| {
+                    WalkError::NotLoaded(format!(
+                        "{class} is not loaded yet: the game has not used it"
+                    ))
+                })?;
                 self.static_slot(mem, k, field).ok_or_else(|| {
                     root(format!(
                         "{class} has no static field {field} with storage yet"
@@ -611,8 +616,8 @@ impl Il2cpp {
     ) -> Option<Slot> {
         struct Fns<'a, C>(C, &'a dyn Fn(&str) -> Option<Slot>);
         impl<C: Fn(&str) -> Option<usize>> Roots for Fns<'_, C> {
-            fn class_index(&self, name: &str) -> Option<usize> {
-                (self.0)(name)
+            fn class_index(&self, name: &str) -> Result<usize, String> {
+                (self.0)(name).ok_or_else(|| format!("no class {name:?}"))
             }
             fn asset(&self, key: &str) -> Result<Slot, String> {
                 (self.1)(key).ok_or_else(|| format!("no asset {key}"))
@@ -641,8 +646,9 @@ pub enum Holder {
 
 /// What a path's roots are: classes by name, and assets by id or name.
 pub trait Roots {
-    /// A class's table index, by `Namespace.Name` or a bare name only one class has.
-    fn class_index(&self, name: &str) -> Option<usize>;
+    /// A class's table index, by `Namespace.Name` or a bare name only one class has; why
+    /// not otherwise.
+    fn class_index(&self, name: &str) -> Result<usize, String>;
     /// The slot holding asset `key`'s object (`@key`).
     fn asset(&self, key: &str) -> Result<Slot, String>;
 }
@@ -662,6 +668,8 @@ pub struct Walk {
 pub enum WalkError {
     /// The root does not resolve, and why.
     Root(String),
+    /// The root's class is not set up yet (the game has not used it): try again later.
+    NotLoaded(String),
     /// Step `n` (from 0) leads nowhere: null, missing or past the end.
     Step(usize),
 }

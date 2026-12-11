@@ -225,7 +225,7 @@ pub(super) const TOOLS: &[ToolDef] = &[
         },
         needs: UNITY,
         read_only: false,
-        destructive: false,
+        destructive: true,
         run: write,
     },
 ];

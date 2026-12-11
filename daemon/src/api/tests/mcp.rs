@@ -137,6 +137,20 @@ async fn needs_the_password() {
 }
 
 #[tokio::test]
+async fn bodies_have_the_apis_limit() {
+    let t = setup_mcp(&[Feature::Mcp], &[]);
+    let big = "x".repeat(64 << 10);
+    let (s, _) = t
+        .rpc(
+            Some(PASS),
+            "tools/call",
+            json!({"name": "status", "arguments": {"pad": big}}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
 async fn tools_follow_the_features() {
     let t = setup_mcp(&[Feature::Mcp], &[]);
     let names = t.tool_names().await;
@@ -189,6 +203,23 @@ async fn tools_follow_the_features() {
             .find(|t| t["name"] == "catcher")
             .unwrap();
         assert_eq!(catcher["annotations"]["destructiveHint"], true, "{catcher}");
+        let hints = |name: &str| {
+            let t = v["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap();
+            (
+                t["annotations"]["readOnlyHint"].as_bool().unwrap(),
+                t["annotations"]["destructiveHint"].as_bool().unwrap(),
+            )
+        };
+        assert_eq!(hints("scan"), (false, false));
+        assert_eq!(hints("status"), (true, false));
+        for name in ["detach", "scan_tab", "write"] {
+            assert_eq!(hints(name), (false, true), "{name}");
+        }
     }
 }
 
@@ -241,6 +272,24 @@ async fn saved_view_shows_a_list_without_loading_it() {
         text.contains("(2 entries, from saved list \"run\")"),
         "{text}"
     );
+
+    t.ok("scan", json!({"op": "eq", "value": 123456})).await;
+    t.ok(
+        "saved_lists",
+        json!({"kind": "scans", "action": "save", "name": "hp"}),
+    )
+    .await;
+    let text = t
+        .ok("saved_view", json!({"kind": "scans", "name": "hp"}))
+        .await;
+    assert!(text.starts_with("hp (load it into a tab"), "{text}");
+    assert!(text.contains("process: Game.exe"), "{text}");
+    let scans = dir.join("Game.exe").join("scans");
+    std::fs::write(scans.join("bad.scan"), b"not a results file").unwrap();
+    let (err, text) = t
+        .tool("saved_view", json!({"kind": "scans", "name": "bad"}))
+        .await;
+    assert!(err && text.contains("not a dowser results file"), "{text}");
 }
 
 #[tokio::test]
@@ -334,6 +383,24 @@ async fn knowledge_carries_over_to_the_next_session() {
     assert_eq!(text, "Loaded 1 entry; all resolve now.");
     let (err, text) = t.tool("knowledge", json!({"action": "repo"})).await;
     assert!(err, "{text}");
+    // An empty write removes the notes, as PUT /api/notes does.
+    let text = t
+        .ok("knowledge", json!({"action": "write", "text": ""}))
+        .await;
+    assert_eq!(text, "Notes removed.");
+    let (_, n) = t.call("GET", "/api/notes", None).await;
+    assert_eq!(n["text"], "");
+}
+
+#[tokio::test]
+async fn attach_names_only_lists_it_can_load() {
+    let dir = TempDir::new("mcp-lists");
+    let t = setup_mcp_data(&[Feature::Mcp], &[Feature::Pointers], Some(&dir));
+    let lists = dir.join("Game.exe/pointers");
+    std::fs::create_dir_all(&lists).unwrap();
+    std::fs::write(lists.join("hp.txt"), "0x10040\n").unwrap();
+    let text = t.ok("attach", json!({"pid": 42})).await;
+    assert!(!text.contains("pointer lists"), "{text}");
 }
 
 #[tokio::test]
@@ -393,7 +460,10 @@ async fn find_and_change_a_value() {
     let (err, text) = t
         .tool("address_list", json!({"ops": [{"op": "remove", "id": 7}]}))
         .await;
-    assert!(err && text.contains("op 1 (remove) failed"), "{text}");
+    assert!(
+        err && text.starts_with("not_found: op 1 (remove) failed"),
+        "{text}"
+    );
     let text = t.ok("status", json!({})).await;
     assert!(text.contains("process: Game.exe (pid 42)"), "{text}");
     assert!(
@@ -415,6 +485,8 @@ async fn jobs_refuse_and_wait() {
     assert!(err && text.starts_with("busy:"), "{text}");
     let text = t.ok("job", json!({"action": "wait", "timeout": 0})).await;
     assert!(text.contains("still runs"), "{text}");
+    let (err, text) = t.tool("job", json!({"action": "stop", "id": 9999})).await;
+    assert!(err && text.starts_with("conflict:"), "{text}");
     let text = t.ok("job", json!({"action": "wait", "timeout": 10})).await;
     assert!(text.contains("ended"), "{text}");
     let text = t.ok("find_writes", json!({})).await;

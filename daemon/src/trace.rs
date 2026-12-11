@@ -252,6 +252,7 @@ pub trait Tracee {
 }
 
 /// One change of the game's code: `new` over `expect` at `at`.
+#[derive(Clone, Copy)]
 pub struct Patch<'a> {
     pub at: u64,
     pub expect: &'a [u8],

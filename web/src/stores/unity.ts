@@ -1,6 +1,8 @@
 import { defineStore } from 'pinia'
 import { ref, watch } from 'vue'
 import { errorText } from '../api'
+import { useGuard } from '../composables/guard'
+import { count } from '../format'
 import { unityApi, type DictAction, type ListAction, type UnityInfo } from '../api/unity'
 import { useDaemonStore } from './daemon'
 import { useSessionStore, type ErrorPlace } from './session'
@@ -47,6 +49,7 @@ export const useUnityStore = defineStore('unity', () => {
       info.value = null
       infoError.value = ''
       infoPid = undefined
+      presetResult.value = null
     },
   )
 
@@ -63,8 +66,14 @@ export const useUnityStore = defineStore('unity', () => {
   }
   /** Shows a message of the card's own (a value it cannot write) at `at`. */
   const say = (msg: string, at: ErrorPlace) => session.report(msg, at)
-  const back = (fn: () => Promise<unknown>, at: ErrorPlace) => async () => {
-    await call(fn, at)
+  const OTHER_PROCESS = 'Not undone: another process is attached now.'
+  /** An Undo for the process attached now; skipped, saying so, once another one is. */
+  const back = (fn: () => Promise<unknown>, at: ErrorPlace) => {
+    const pid = daemon.proc?.pid
+    return async () => {
+      if (daemon.proc?.pid !== pid) return say(OTHER_PROCESS, at)
+      await call(fn, at)
+    }
   }
 
   /** Writes a number, enum or asset id at a named path (and its copies). */
@@ -107,13 +116,64 @@ export const useUnityStore = defineStore('unity', () => {
     return { changed: r.changed, undo }
   }
 
-  /** Starts applying a preset (a job); true when it started. */
-  async function applyPreset(name: string, copies: boolean, inputs: Record<string, string>) {
+  // The preset being applied (a background job) and the last one's outcome, kept here so
+  // they survive the card going away (Settings, the process picker) while it runs.
+  const applying = ref<{ name: string; total: number; copies: boolean } | null>(null)
+  const presetResult = ref<{ name: string; text: string; failed: { path: string; error: string }[] } | null>(null)
+  const { undoable } = useGuard()
+
+  /** Starts applying a preset of `total` edits (a job); true when it started. */
+  async function applyPreset(name: string, total: number, copies: boolean, inputs: Record<string, string>) {
+    presetResult.value = null
     const ok = await call(() => unityApi.applyPreset(name, copies, inputs), 'presets')
     if (ok === null) return false
+    applying.value = { name, total, copies }
     await daemon.pollNow()
+    // Short presets can end before status ever shows the job.
+    if (daemon.job !== 'preset') await finishPreset()
     return true
   }
+  watch(
+    () => daemon.job,
+    (j, was) => {
+      if (was === 'preset' && j !== 'preset') void finishPreset()
+    },
+  )
 
-  return { info, infoError, loadInfo, call, say, write, editList, editDict, applyPreset }
+  async function finishPreset() {
+    const a = applying.value
+    if (!a) return
+    applying.value = null
+    const pid = daemon.proc?.pid
+    const r = await call(() => unityApi.presetRun(a.name), 'presets')
+    if (!r) return
+    const ok = r.items.filter((x) => x.changed !== undefined)
+    const objects = ok.reduce((n, x) => n + (x.changed ?? 0), 0)
+    // Undo writes back what each edit replaced, last first.
+    const undo = ok.filter((x) => x.previous !== undefined).reverse()
+    if (undo.length) {
+      undoable(`Applied ${a.name}: ${count(undo.length, 'value')} written.`, async () => {
+        if (daemon.proc?.pid !== pid) return say(OTHER_PROCESS, 'presets')
+        const failed: { path: string; error: string }[] = []
+        for (const x of undo) {
+          try {
+            await unityApi.write(x.path, x.previous!, a.copies)
+          } catch (e) {
+            failed.push({ path: x.path, error: errorText(e) })
+          }
+        }
+        presetResult.value = { name: a.name, text: `${a.name}: put back ${undo.length - failed.length} of ${undo.length}.`, failed }
+      })
+    }
+    const copiesNote = objects > ok.length ? ` (${objects} objects with copies)` : ''
+    presetResult.value = {
+      name: a.name,
+      text: r.stopped
+        ? `${a.name}: stopped after ${r.items.length} of ${r.total} edits, ${ok.length} written${copiesNote}. The edits already written stay written.`
+        : `${a.name}: ${ok.length} of ${r.total} written${copiesNote}.`,
+      failed: r.items.filter((x) => x.error).map((x) => ({ path: x.path, error: x.error! })),
+    }
+  }
+
+  return { info, infoError, loadInfo, call, say, write, editList, editDict, applying, presetResult, applyPreset }
 })

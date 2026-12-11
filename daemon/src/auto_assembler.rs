@@ -430,6 +430,13 @@ fn parse_line(
             .ok()
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| err(line, format!("nop takes a count, not {rest:?}")))?;
+        // No more than an allocation could hold, so a typo cannot build gigabytes.
+        if count as u64 > crate::resolve::MAX_ALLOC {
+            return Err(err(
+                line,
+                format!("nop: at most {:#x} bytes", crate::resolve::MAX_ALLOC),
+            ));
+        }
         return Ok(Some(Node::Nop { count, line }));
     }
 
@@ -994,6 +1001,16 @@ dealloc(newmem)
         assert_eq!(n[2], Node::Nop { count: 3, line: 4 });
         assert!(matches!(&n[3], Node::Instruction { .. }));
         assert!(fail("[ENABLE]\nnop zz").message.contains("count"));
+        assert_eq!(
+            nodes("nop 10000")[0],
+            Node::Nop {
+                count: 0x10000,
+                line: 2
+            }
+        );
+        let e = fail("[ENABLE]\nnop 10001");
+        assert_eq!(e.line, 2);
+        assert!(e.message.contains("at most 0x10000"), "{}", e.message);
     }
 
     #[test]

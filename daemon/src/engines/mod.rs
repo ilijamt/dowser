@@ -200,6 +200,16 @@ impl Assets {
         self
     }
 
+    /// A copy of these assets with titles from the game's text.
+    pub fn relabeled(&self, s: localization::Strings) -> Self {
+        Self {
+            hints: self.hints.clone(),
+            table: self.table.clone(),
+            strings: None,
+        }
+        .labeled(s)
+    }
+
     pub fn engine(&self) -> &'static str {
         self.hints.engine()
     }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
+use super::saved::Kind;
 use super::{Engine, Error, Result};
 use crate::files;
 #[cfg(feature = "repo")]
@@ -40,8 +41,8 @@ pub struct Notes {
 #[derive(Serialize, Debug)]
 pub struct Summary {
     pub notes: Notes,
-    /// Saved list names by folder (`watch`, `pointers`).
-    pub lists: Vec<(&'static str, Vec<String>)>,
+    /// Saved list names by kind (address lists, pointer lists).
+    pub lists: Vec<(Kind, Vec<String>)>,
 }
 
 fn now() -> u64 {
@@ -49,6 +50,10 @@ fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
+
+/// A shareable file here: its size, and its bytes unless it is too large to share.
+#[cfg(feature = "repo")]
+pub(super) type LocalFile = (File, u64, Option<Vec<u8>>);
 
 /// The attached game as the knowledge base needs it, taken under the lock.
 pub(super) struct Game {
@@ -80,21 +85,26 @@ impl Game {
         self.root.join(f.rel())
     }
 
-    /// The pack's shareable files that exist here, with their contents.
+    /// The pack's shareable files that exist here, with their size and contents; a file
+    /// larger than `FILE_MAX` is not read (None), since it is never shared.
     #[cfg(feature = "repo")]
-    pub fn local_files(&self) -> Result<Vec<(File, Vec<u8>)>> {
-        let mut out = Vec::new();
-        if let Ok(b) = std::fs::read(self.root.join(NOTES)) {
-            out.push((File::Notes, b));
-        }
-        for (folder, ext) in LISTS {
-            let list = files::list(&self.root.join(folder), ext)
+    pub fn local_files(&self) -> Result<Vec<LocalFile>> {
+        let mut found = vec![File::Notes];
+        for kind in LISTS {
+            let list = files::list(&self.root.join(kind.folder()), kind.ext())
                 .map_err(|e| Error::Failed(format!("listing saved lists: {e}")))?;
-            for i in list {
-                let f = File::List(folder, i.name);
-                if let Ok(b) = std::fs::read(self.path(&f)) {
-                    out.push((f, b));
-                }
+            found.extend(list.into_iter().map(|i| File::List(kind, i.name)));
+        }
+        let mut out = Vec::new();
+        for f in found {
+            let path = self.path(&f);
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if meta.len() > crate::knowledge::FILE_MAX {
+                out.push((f, meta.len(), None));
+            } else if let Ok(b) = std::fs::read(&path) {
+                out.push((f, b.len() as u64, Some(b)));
             }
         }
         Ok(out)
@@ -136,14 +146,11 @@ impl Game {
 impl Engine {
     /// The attached game's folder in the data folder, its memory and modules.
     pub(super) fn game(&self) -> Result<Game> {
-        let data = self.data.as_ref().ok_or_else(|| {
-            Error::BadRequest("notes need a data folder (--data) and the files feature".into())
-        })?;
         let mut st = self.lock();
+        let (root, folder) = self.game_root(&st)?;
         let t = st.target_mut()?;
-        let folder = files::game_folder(&t.name);
         Ok(Game {
-            root: data.join(&folder),
+            root,
             folder,
             process: t.name.clone(),
             mem: t.mem.clone(),
@@ -157,14 +164,24 @@ impl Engine {
 
     /// Replaces the notes (empty removes them), recording the game version they are for.
     pub fn set_notes(&self, text: &str) -> Result<Notes> {
+        self.edit_notes(|_| text.to_string())
+    }
+
+    /// Replaces the notes with `edit` of them, as `set_notes` does; edits never interleave,
+    /// so two appends both land.
+    pub fn edit_notes(&self, edit: impl FnOnce(&str) -> String) -> Result<Notes> {
+        static EDITS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = EDITS.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.game()?;
+        let path = g.root.join(NOTES);
+        let old = std::fs::read_to_string(&path).unwrap_or_default();
+        let text = edit(&old);
         if text.len() > NOTES_MAX {
             return Err(Error::BadRequest(format!(
                 "notes are at most {} KB",
                 NOTES_MAX >> 10
             )));
         }
-        let g = self.game()?;
-        let path = g.root.join(NOTES);
         if text.trim().is_empty() {
             match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -184,13 +201,13 @@ impl Engine {
     pub fn knowledge(&self) -> Result<Summary> {
         let g = self.game()?;
         let mut lists = Vec::new();
-        for (folder, ext) in LISTS {
-            let names = files::list(&g.root.join(folder), ext)
+        for kind in LISTS {
+            let names = files::list(&g.root.join(kind.folder()), kind.ext())
                 .map_err(|e| Error::Failed(format!("listing saved lists: {e}")))?
                 .into_iter()
                 .map(|i| i.name)
                 .collect();
-            lists.push((folder, names));
+            lists.push((kind, names));
         }
         Ok(Summary {
             notes: g.notes(),
@@ -377,22 +394,22 @@ mod repo {
             let local = g.local_files()?;
             let mut files: Vec<RepoFile> = local
                 .iter()
-                .map(|(f, b)| {
+                .map(|(f, size, b)| {
                     let there = remote.iter().find(|(rf, ..)| rf == f);
                     RepoFile {
                         path: f.rel(),
-                        local: Some(b.len() as u64),
+                        local: Some(*size),
                         remote: there.map(|t| t.2),
-                        state: match there {
-                            None => "local",
-                            Some((_, sha, _)) if *sha == blob_sha(b) => "same",
-                            Some(_) => "differs",
+                        state: match (there, b) {
+                            (None, _) => "local",
+                            (Some((_, sha, _)), Some(b)) if *sha == blob_sha(b) => "same",
+                            _ => "differs",
                         },
                     }
                 })
                 .collect();
             for (f, _, size) in &remote {
-                if !local.iter().any(|(lf, _)| lf == f) {
+                if !local.iter().any(|(lf, ..)| lf == f) {
                     files.push(RepoFile {
                         path: f.rel(),
                         local: None,
@@ -518,29 +535,29 @@ mod repo {
             if let Some(p) = paths
                 && let Some(miss) = p
                     .iter()
-                    .find(|p| !local.iter().any(|(f, _)| f.rel() == **p))
+                    .find(|p| !local.iter().any(|(f, ..)| f.rel() == **p))
             {
                 return Err(Error::NotFound(format!("no {miss:?} here for this game")));
             }
             let mut skipped = Vec::new();
             let mut send = Vec::new();
-            for (f, b) in &local {
+            for (f, _, b) in &local {
                 let rel = f.rel();
                 if paths.is_some_and(|p| !p.contains(&rel)) {
-                    continue;
-                }
-                if remote
-                    .iter()
-                    .any(|(rf, sha, _)| rf == f && *sha == blob_sha(b))
-                {
                     continue;
                 }
                 let skip = |reason: String| Skipped {
                     path: rel.clone(),
                     reason,
                 };
-                if b.len() as u64 > FILE_MAX {
+                let Some(b) = b else {
                     skipped.push(skip(format!("larger than {} KB", FILE_MAX >> 10)));
+                    continue;
+                };
+                if remote
+                    .iter()
+                    .any(|(rf, sha, _)| rf == f && *sha == blob_sha(b))
+                {
                     continue;
                 }
                 let Ok(text) = String::from_utf8(b.clone()) else {
@@ -562,21 +579,23 @@ mod repo {
             }
             send.truncate(FILES_MAX);
             let fingerprint = g.fingerprint();
-            let pack = Pack {
-                game: g.process.clone(),
-                fingerprint: fingerprint.clone(),
-                updated: now(),
-                platform: Some(g.platform().join(" ")),
-            };
             let names: Vec<String> = send.iter().map(|(p, _)| p.clone()).collect();
             let mut out: Vec<(String, String)> = send
                 .into_iter()
                 .map(|(p, t)| (format!("games/{}/{p}", g.folder), t))
                 .collect();
-            out.push((
-                format!("games/{}/{PACK}", g.folder),
-                serde_json::to_string_pretty(&pack).expect("a pack serializes") + "\n",
-            ));
+            // `pack.json` says which version the notes are for, so it goes with them only,
+            // as written here: not the running game's version.
+            if names.iter().any(|n| n == NOTES) {
+                let pack = g.pack().unwrap_or_else(|| Pack {
+                    game: g.process.clone(),
+                    ..Pack::default()
+                });
+                out.push((
+                    format!("games/{}/{PACK}", g.folder),
+                    serde_json::to_string_pretty(&pack).expect("a pack serializes") + "\n",
+                ));
+            }
             let title = message
                 .map(str::trim)
                 .filter(|m| !m.is_empty())
@@ -616,8 +635,7 @@ mod repo {
                     ))
                 })
             }
-            File::List("watch", name) => super::super::watch_files::check_list(bytes, name),
-            File::List(_, name) => super::super::pointer_files::check_list(bytes, name),
+            File::List(kind, name) => kind.check(&mut &bytes[..], name),
         }
     }
 }

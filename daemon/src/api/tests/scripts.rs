@@ -684,6 +684,32 @@ mod run {
         assert_eq!(read(&t, GAME + 0x220, 2), before[0x220..0x222]);
     }
 
+    #[tokio::test]
+    async fn a_write_the_game_changed_is_left_and_the_rest_restored() {
+        let t = game(None);
+        t.attach().await;
+        let before = read(&t, GAME, 0x1000);
+        let text = "[ENABLE]\nGame.exe+210:\ndb 01 02\nGame.exe+220:\ndb 03 04\n";
+        put(&t, "a", text.into()).await;
+        post(&t, "/api/scripts/a/enable").await;
+        t.mem.write_at(GAME + 0x210, &[7, 7]).unwrap();
+        let (s, v) = post(&t, "/api/scripts/a/disable").await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+        assert_eq!(read(&t, GAME + 0x210, 2), [7, 7]);
+        assert_eq!(read(&t, GAME + 0x220, 2), before[0x220..0x222]);
+        let (_, list) = t.call("GET", "/api/scripts", None).await;
+        assert_eq!(list[0]["enabled"], false);
+        let e = list[0]["error"].as_str().unwrap();
+        assert!(e.contains("0x40210") && e.contains("left as it is"), "{e}");
+
+        // Released in one go: the same rule.
+        post(&t, "/api/scripts/a/enable").await;
+        t.mem.write_at(GAME + 0x220, &[9, 9]).unwrap();
+        post(&t, "/api/detach").await;
+        assert_eq!(read(&t, GAME + 0x210, 2), [7, 7]);
+        assert_eq!(read(&t, GAME + 0x220, 2), [9, 9]);
+    }
+
     /// Pages come from `alloc_near` (under Proton an `mmap` run from a Linux library's
     /// `syscall`); `enable_writes_the_plan_and_disable_runs_its_section` checks the cave
     /// lands on the page it hands out.

@@ -159,8 +159,22 @@ pub struct WatchPatch {
     pub base: Option<String>,
     pub offsets: Option<Vec<String>>,
     pub frozen: Option<bool>,
+    /// The description, at most 256 characters.
     pub label: Option<String>,
     pub group: Option<String>,
+}
+
+/// Longest description: room for a Cheat Engine table's longer ones, well past the 64
+/// characters the UI's editor takes.
+const MAX_LABEL: usize = 256;
+
+fn check_label(label: &str) -> Result<()> {
+    if label.chars().count() > MAX_LABEL {
+        return Err(Error::BadRequest(format!(
+            "descriptions are at most {MAX_LABEL} characters"
+        )));
+    }
+    Ok(())
 }
 
 impl Engine {
@@ -221,6 +235,7 @@ impl Engine {
     ) -> Result<u64> {
         let loc = Location::parse(base, offsets).map_err(Error::BadRequest)?;
         let group = short_name(group, "group")?;
+        check_label(&label)?;
         let mut st = self.lock();
         st.target()?;
         st.check_var(&loc)?;
@@ -256,6 +271,7 @@ impl Engine {
             .as_deref()
             .map(|g| short_name(g, "group"))
             .transpose()?;
+        patch.label.as_deref().map(check_label).transpose()?;
         // The entry's (new) location and a resolver for it, under the lock.
         let (loc, r, value) = {
             let mut st = self.lock();

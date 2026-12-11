@@ -47,7 +47,7 @@ pub fn pointer_routes() -> OpenApiRouter<App> {
         .routes(routes!(compare_pointers))
 }
 
-/// The name of a saved list.
+/// What loading a saved address list did.
 #[derive(Serialize, ToSchema)]
 struct Loaded {
     /// How many entries the address list now has.

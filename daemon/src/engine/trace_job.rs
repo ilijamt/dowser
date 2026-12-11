@@ -153,7 +153,7 @@ impl Engine {
         size: u64,
         kind: Kind,
         seconds: Option<u64>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let seconds = seconds.unwrap_or(10);
         if !(1..=MAX_SECONDS).contains(&seconds) {
             return Err(Error::BadRequest(format!(

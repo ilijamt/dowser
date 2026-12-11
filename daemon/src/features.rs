@@ -22,7 +22,8 @@ pub enum Feature {
     Scripts,
     /// The speedhack: the game's clocks at another speed.
     Speedhack,
-    /// Random number functions made to return a chosen value (Unity IL2CPP methods).
+    /// Random number functions made to return a chosen value: Unity IL2CPP methods, Photon
+    /// Quantum's `RNGSession` (with `quantum`) and the C runtime's `rand`.
     Unrandomizer,
     /// The classes of a Unity IL2CPP game.
     Unity,

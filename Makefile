@@ -10,7 +10,7 @@ docker run --rm $(1) \
 		$(RUST_IMAGE) sh -c 'apk add --no-cache musl-dev >/dev/null && cargo $(3)'
 endef
 
-.PHONY: typecheck build daemon daemon-linux web plugin-ui plugin test test-linux e2e dev deck-dev deck-targets lint fmt docs clean
+.PHONY: typecheck build daemon daemon-linux web plugin-ui plugin test test-linux e2e e2e-image dev deck-dev deck-targets lint fmt docs clean
 
 DECK ?= deck@steamdeck.local
 DECK_DEV_PORT ?= 8788
@@ -47,6 +47,7 @@ typecheck:
 	cd plugin && pnpm typecheck
 
 test: typecheck
+	python3 -I scripts/check-agents-md.py
 	cargo test
 	cargo test --no-default-features
 	# The plugin's tests run this build's `dowserd settings`.
@@ -63,13 +64,14 @@ test-linux:
 	$(call docker-cargo,,docker-native,test)
 
 # End-to-end test against a real process, in Docker (native architecture).
-e2e:
-	docker build -q -f e2e/Dockerfile -t dowser-e2e .
+e2e-image:
+	docker build -q --build-arg RUST_IMAGE=$(RUST_IMAGE) -f e2e/Dockerfile -t dowser-e2e .
+
+e2e: e2e-image
 	docker run --rm --cap-add SYS_PTRACE dowser-e2e
 
 # Daemon + UI + test target in Docker; open http://localhost:8787, password: dev-password-123
-dev: web
-	docker build -q -f e2e/Dockerfile -t dowser-e2e .
+dev: web e2e-image
 	-docker rm -f dowser-dev >/dev/null 2>&1
 	docker run -d --name dowser-dev --cap-add SYS_PTRACE -p 127.0.0.1:8787:8787 \
 		-e DOWSER_PASSWORD=dev-password-123 -v "$(CURDIR)/dist/web":/web:ro \
@@ -99,6 +101,7 @@ lint:
 	cargo clippy --all-targets --features fake -- -D warnings
 	cargo clippy --all-targets --no-default-features -- -D warnings
 	cargo clippy --all-targets --no-default-features --features fake -- -D warnings
+	cargo clippy --all-targets --no-default-features --features mcp,repo -- -D warnings
 	$(MAKE) typecheck
 
 fmt:

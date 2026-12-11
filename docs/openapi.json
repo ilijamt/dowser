@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "dowser",
-    "description": "dowser's HTTP API, served by `dowserd` on the Steam Deck. When it was started with\n`--settings` (as the Decky plugin starts it), `/api/settings` reads and changes the same\nsettings as the Decky panel; a change restarts the daemon.\n\n**Auth.** Every route except `GET /api/auth` needs `Authorization: Bearer <password>`.\n\nAfter 10 wrong passwords an IP is locked out for 5 minutes (`429 locked_out`). In open\nmode (no password, switched off in the Decky panel) no password is asked, CORS is off,\nand only requests whose `Origin` (when sent) matches `Host`, for a `Host` that is an IP\naddress, `localhost`, a bare hostname or `*.local`, are answered (`403 forbidden`\notherwise). The settings routes follow the same rules, so in open mode anyone who reaches\nthe port can change every setting. `GET /api/auth` is readable from any page (it says only\nwhether a password is needed and when the daemon started), so the UI can find the daemon\nagain after a settings change moved it. Plain HTTP: use it on trusted networks only.\n\n**Values.** Addresses are hex strings (`\"0x7f12...\"`), since JSON numbers lose precision\nabove 2^53. Values are strings formatted per type, which also keeps NaN and Inf from\nbreaking JSON. Where a route takes an address it also takes `module+offset`, `$variable`\nand a Unity named path, unless it says otherwise.\n\n**Errors.** `{\"error\": message, \"code\": kind}`; match on `code`, never on the message:\n\n| code | status | when |\n|---|---|---|\n| `bad_request` | 400 | the request is wrong (a value, a name, a limit) |\n| `not_found` | 404 | no such tab, entry, saved list, ... |\n| `conflict` | 409 | the state refuses it (a variable in use, a list order that misses entries) |\n| `busy` | 409 | a job runs that excludes it |\n| `not_attached` | 409 | nothing is attached |\n| `process_changed` | 409 | the process was released or replaced while the request ran |\n| `failed` | 500 | reading /proc or the data folder failed |\n| `unauthorized` / `locked_out` / `forbidden` | 401 / 429 / 403 | auth, lockout, open mode's same-site rule |\n\n**Answers.** A route with nothing to return answers `204`; one that starts a job answers\n`202`, and status `job` follows it.\n\n**Jobs.** One job (a scan, a results file save or load, a pointer job, a trace or a preset\napply) runs at a time. While one runs, `attach`, `detach`, `kill` and `scan` (in any tab)\nreturn `409`, and so do `undo`, `reset`, `results`, `write-all`, saving a scan and closing\nthe tab for the tab it works on; other tabs stay usable.\n\n**Tabs.** Searches live in tabs, each with its own results, undo, first-scan copy and\nsaved scans. The per-search routes take `?tab=<id>`; without it they use the first tab.\n\n**Paging.** Paged lists take `?offset=&limit=` and answer `{total, offset, items}`:\n`items` from place `offset` of `total`. A limit above a route's maximum is lowered to it.\n\n**Features.** Each operation's tags name the features it needs (`core` when none). A\nfeature that is off has no routes (`404`); `GET /api/status` lists the enabled ones in\n`features`.\n",
+    "description": "dowser's HTTP API, served by `dowserd` on the Steam Deck. When it was started with\n`--settings` (as the Decky plugin starts it), `/api/settings` reads and changes the same\nsettings as the Decky panel; a change restarts the daemon.\n\n**Auth.** Every route except `GET /api/auth` needs `Authorization: Bearer <password>`.\n\nAfter 10 wrong passwords an IP is locked out for 5 minutes (`429 locked_out`). In open\nmode (no password, switched off in the Decky panel) no password is asked, CORS is off,\nand only requests whose `Origin` (when sent) matches `Host`, for a `Host` that is an IP\naddress, `localhost`, a bare hostname or `*.local`, are answered (`403 forbidden`\notherwise). The settings routes follow the same rules, so in open mode anyone who reaches\nthe port can change every setting. `GET /api/auth` is readable from any page (it says only\nwhether a password is needed and when the daemon started), so the UI can find the daemon\nagain after a settings change moved it. Plain HTTP: use it on trusted networks only.\n\n**Values.** Addresses are hex strings (`\"0x7f12...\"`), since JSON numbers lose precision\nabove 2^53. Values are strings formatted per type, which also keeps NaN and Inf from\nbreaking JSON. Where a route takes an address it also takes `module+offset`, `$variable`\nand a Unity named path, unless it says otherwise.\n\n**Errors.** `{\"error\": message, \"code\": kind}`; match on `code`, never on the message:\n\n| code | status | when |\n|---|---|---|\n| `bad_request` | 400 | the request is wrong (a value, a name, a limit) |\n| `not_found` | 404 | no such tab, entry, saved list, ... |\n| `conflict` | 409 | the state refuses it (a variable in use, a list order that misses entries, dowser stopping or restarting) |\n| `busy` | 409 | a job runs that excludes it |\n| `not_attached` | 409 | nothing is attached |\n| `process_changed` | 409 | the process was released or replaced while the request ran |\n| `failed` | 500 | the OS failed it: reading /proc or the data folder, attaching, pausing, killing |\n| `unauthorized` / `locked_out` / `forbidden` | 401 / 429 / 403 | auth, lockout, open mode's same-site rule |\n\n**Answers.** A route with nothing to return answers `204`; one that starts a job answers\n`202`, and status `job` follows it.\n\n**Jobs.** One job (a scan, a results file save or load, a pointer job, a trace or a preset\napply) runs at a time. While one runs, `attach`, `detach`, `kill` and `scan` (in any tab)\nreturn `409`, and so do `undo`, `reset`, `results`, `write-all`, saving a scan and closing\nthe tab for the tab it works on; other tabs stay usable.\n\n**Tabs.** Searches live in tabs, each with its own results, undo, first-scan copy and\nsaved scans. The per-search routes take `?tab=<id>`; without it they use the first tab.\n\n**Paging.** Paged lists take `?offset=&limit=` and answer `{total, offset, items}`:\n`items` from place `offset` of `total`. A limit above a route's maximum is lowered to it.\n\n**Features.** Each operation's tags name the features it needs (`core` when none). A\nfeature that is off has no routes (`404`); `GET /api/status` lists the enabled ones in\n`features`.\n",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -3908,8 +3908,8 @@
         "tags": [
           "repo"
         ],
-        "summary": "Opens a pull request with this game's files and a `pack.json` for this version.",
-        "description": "`400` without a repository token or with nothing to upload.",
+        "summary": "Opens a pull request with this game's files.",
+        "description": "With the notes goes this game's `pack.json`: the version they were written for.\n\n`400` without a repository token or with nothing to upload.",
         "operationId": "upload",
         "parameters": [
           {
@@ -5301,7 +5301,7 @@
           "unity"
         ],
         "summary": "Shows what a named path leads to.",
-        "description": "The path is `Class::field.field[0]`, `@asset.field`, `@0x....field` or `$var...`. Gives its address, type, value, fields or elements.",
+        "description": "The path is `Class::field.field[0]`, `@asset.field`, `@0x....field` or `$var...`. Gives its address, type, value, fields or elements. `409` while the class it starts at is not loaded yet (the game has not used it).",
         "operationId": "browse",
         "parameters": [
           {
@@ -7808,7 +7808,7 @@
       },
       "Loaded": {
         "type": "object",
-        "description": "The name of a saved list.",
+        "description": "What loading a saved address list did.",
         "required": [
           "loaded"
         ],
@@ -10494,7 +10494,8 @@
             "minimum": 0
           },
           "label": {
-            "type": "string"
+            "type": "string",
+            "description": "The description, at most 256 characters."
           },
           "group": {
             "type": "string"
@@ -10611,7 +10612,8 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "The description, at most 256 characters."
           },
           "group": {
             "type": [

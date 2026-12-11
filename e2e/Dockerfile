@@ -1,4 +1,5 @@
-FROM rust:1.100.1-alpine AS build
+ARG RUST_IMAGE=rust:1.100.1-alpine
+FROM ${RUST_IMAGE} AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY . .

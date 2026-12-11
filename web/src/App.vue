@@ -77,6 +77,12 @@ const anyOpen = computed(() => offered.value.some((t) => tools.open[t.id]))
 const toggleTool = (t: Tool) => (tools.open[t] ? closeTool(t) : void reveal(t))
 
 const picker = computed(() => s.picking || !daemon.proc)
+// The same conditions as the `main` blocks below: the scan screen is the last one.
+watch(
+  () => s.connected && !settings.restarting && !settings.open && !picker.value,
+  (on) => (tools.screen = on),
+  { immediate: true },
+)
 const proc = computed(() => daemon.proc)
 const tabs = computed(() => scan.tabs)
 
@@ -96,7 +102,6 @@ function detach(e: Event) {
   const lost = n ? `, the address list and ${count(n, 'freeze')}` : ' and the address list'
   confirm(e, `Detach from ${proc.value?.name}? This drops the results${lost}.`, 'Detach', async () => {
     await daemon.detach()
-    watchStore.items = []
     void s.loadProcesses()
   })
 }
@@ -184,7 +189,7 @@ watch(
               text
               severity="secondary"
               :disabled="proc.alive === false"
-              @click="daemon.act(() => api.setSpeed(1), 'speedhack')"
+              @click="daemon.act(() => api.setSpeed(1))"
             />
           </span>
         </span>

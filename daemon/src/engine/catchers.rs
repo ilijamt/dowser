@@ -78,7 +78,7 @@ pub(super) fn compared(what: &str) -> std::result::Result<Operand, String> {
 }
 
 /// The `catchers` feature's state. Attach and detach drop it, taking every hook out of
-/// the old process first (`release`).
+/// the old process first (`State::release_patches`).
 #[derive(Default)]
 pub(super) struct Catchers {
     /// Installed hooks, by variable name.
@@ -92,8 +92,6 @@ impl Catchers {
     pub(super) fn installed(&self, _name: &str) -> bool {
         false
     }
-
-    pub(super) fn release(&mut self, _mem: &dyn crate::memory::Memory) {}
 
     fn unhook(&mut self, _mem: Option<&dyn crate::memory::Memory>, _name: &str) -> Result<()> {
         Ok(())
@@ -177,7 +175,10 @@ impl State {
     /// Forgets `name` as a catcher, removing its hook first.
     pub(super) fn drop_catch(&mut self, name: &str) -> Result<()> {
         if self.list.catches.contains_key(name) {
-            self.idle()?;
+            // Only a hook needs ptrace; a definition alone is plain data.
+            if self.catchers.installed(name) {
+                self.idle()?;
+            }
             self.unhook(name)?;
             self.list.catches.remove(name);
         }

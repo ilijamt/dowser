@@ -42,22 +42,25 @@ pub(crate) struct ToolDef {
     schema: fn() -> Value,
     needs: &'static [Feature],
     read_only: bool,
-    /// Changes the game in a way that cannot simply be written back (code, a process).
+    /// Can change something that cannot be taken back: the game's memory or code, a
+    /// process, the session's results and lists, or files on the Deck.
     destructive: bool,
     run: fn(&Arc<Engine>, &Args) -> Out,
 }
 
 fn tools() -> impl Iterator<Item = &'static ToolDef> {
-    let mut all: Vec<&'static [ToolDef]> = vec![
+    let all: [&'static [ToolDef]; _] = [
         core::TOOLS,
         memory::TOOLS,
         pointers::TOOLS,
         unity::TOOLS,
         files::TOOLS,
         knowledge::TOOLS,
+        #[cfg(feature = "debugger")]
+        trace::TOOLS,
+        #[cfg(feature = "debugger")]
+        inject::TOOLS,
     ];
-    #[cfg(feature = "debugger")]
-    all.extend([trace::TOOLS, inject::TOOLS]);
     all.into_iter().flatten()
 }
 
@@ -91,6 +94,7 @@ pub fn service(engine: Arc<Engine>) -> StreamableHttpService<Server, NeverSessio
         .with_legacy_session_mode(false)
         .with_json_response(true)
         .with_sse_keep_alive(None)
+        .with_max_request_body_bytes(crate::api::BODY_LIMIT)
         // The API's own checks apply: the password, or open mode's same-site rule.
         .disable_allowed_hosts();
     StreamableHttpService::new(
@@ -255,26 +259,29 @@ impl Args {
     }
 }
 
-/// Waits for the job a tool just started, up to `wait` seconds (`default` when not
-/// given, `max` at most); None when it ended, else a line saying it still runs.
+/// Waits for job `id`, which a tool just started, up to `wait` seconds (`default` when
+/// not given, `max` at most); None when it ended, else a line saying it still runs.
 fn wait_job(
     e: &Engine,
+    id: u64,
     args: &Args,
     default: u64,
     max: u64,
 ) -> Result<Option<String>, engine::Error> {
     let secs = args.opt_u64("wait")?.unwrap_or(default).min(max);
-    let Some(id) = e.running_job() else {
-        return Ok(None);
-    };
+    Ok(wait_for(e, id, secs))
+}
+
+/// Waits up to `secs` for job `id`; None when it ended, else a line saying it still runs.
+fn wait_for(e: &Engine, id: u64, secs: u64) -> Option<String> {
     if e.wait_job(id, Duration::from_secs(secs)) {
-        return Ok(None);
+        return None;
     }
     let progress = e.status().job.map_or(0.0, |j| j.progress);
-    Ok(Some(format!(
+    Some(format!(
         "Job {id} still runs ({:.0}%): call job with action wait, or stop.",
         progress * 100.0
-    )))
+    ))
 }
 
 /// A value's name in the API (`int32`, `float32`, ...).
@@ -300,7 +307,25 @@ fn count(n: u64) -> String {
 
 /// `1 result`, `53,248 results`.
 fn plural(n: u64, word: &str) -> String {
-    format!("{} {word}{}", count(n), if n == 1 { "" } else { "s" })
+    plurals(n, word, &format!("{word}s"))
+}
+
+/// `1 entry`, `2 entries`.
+fn plurals(n: u64, one: &str, many: &str) -> String {
+    format!("{} {}", count(n), if n == 1 { one } else { many })
+}
+
+/// Search tab `id` in status, the first when None.
+fn search_tab(st: &engine::Status, id: Option<u32>) -> Option<&engine::TabStatus> {
+    st.tabs.iter().find(|t| id.is_none_or(|id| t.id == id))
+}
+
+/// Pointer tab `id` in status, the first when None.
+fn pointer_tab(st: &engine::Status, id: Option<u32>) -> Option<&engine::PointerStatus> {
+    st.pointers
+        .iter()
+        .flatten()
+        .find(|p| id.is_none_or(|id| p.id == id))
 }
 
 fn scalar(v: &Value) -> Option<String> {

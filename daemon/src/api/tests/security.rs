@@ -50,6 +50,21 @@ async fn lockout_after_ten_wrong_passwords() {
     assert_eq!(s, StatusCode::OK);
 }
 
+#[test]
+fn password_compare_needs_the_same_length() {
+    let pw = b"correct horse";
+    assert!(crate::api::same_password(pw, pw));
+    for given in [
+        &b""[..],
+        b"correct",
+        b"correct horsE",
+        b"correct horse!",
+        b"correct horse\0",
+    ] {
+        assert!(!crate::api::same_password(given, pw), "{given:?}");
+    }
+}
+
 #[tokio::test]
 async fn cors_preflight_and_security_headers() {
     let t = setup();

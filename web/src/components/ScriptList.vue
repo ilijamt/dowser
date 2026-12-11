@@ -20,6 +20,8 @@ import { useSessionStore } from '../stores/session'
 import { useToolsStore } from '../stores/tools'
 import { useWatchStore } from '../stores/watch'
 import { useGuard } from '../composables/guard'
+import { useRowMenu } from '../composables/rowMenu'
+import { useStoredFlag } from '../composables/storedFlag'
 import { usePending } from '../composables/pending'
 import { refocus } from '../composables/refocus'
 import ErrorNote from './ErrorNote.vue'
@@ -36,12 +38,7 @@ const { confirm, undoable } = useGuard()
 const { busy, run } = usePending()
 
 // Folded, the section shows only its heading and count; remembered.
-const FOLDED_KEY = 'dowser.scriptsFolded'
-const folded = ref(localStorage.getItem(FOLDED_KEY) === '1')
-function toggleFolded() {
-  folded.value = !folded.value
-  localStorage.setItem(FOLDED_KEY, folded.value ? '1' : '0')
-}
+const folded = useStoredFlag('dowser.scriptsFolded')
 
 /** Why the switches are off now (a job runs, the game is paused), or null. */
 const blocked = computed(patchBlocked)
@@ -71,7 +68,7 @@ watch(
   (t) => {
     if (!t) return
     tools.script = null
-    if (folded.value) toggleFolded()
+    folded.value = false
     edit(null, t)
   },
 )
@@ -191,22 +188,13 @@ function remove(s: ScriptItem, at: HTMLElement) {
 }
 
 // One menu for every script's actions; a confirmation opens next to the row's "…" button.
-const menu = ref<InstanceType<typeof Menu> | null>(null)
-const menuFor = ref<ScriptItem | null>(null)
-const menuOpen = ref(false)
-function openMenu(e: Event, s: ScriptItem) {
-  const m = menu.value
-  if (!m) return
-  if (menuOpen.value && menuFor.value?.name === s.name) return m.hide()
-  menuFor.value = s
-  m.show(e, e.currentTarget as HTMLElement)
-}
-// A confirmation opened by the menu item's own click would take that click as one outside it.
-const later = (s: ScriptItem, f: (at: HTMLElement) => void) =>
-  setTimeout(() => {
-    const at = moreButton(s.name)
-    if (at) f(at)
-  })
+const {
+  row: menuFor,
+  shown: menuOpen,
+  isOpen: menuOpenFor,
+  open: openMenu,
+  confirmLater,
+} = useRowMenu<ScriptItem>((s) => s.name, 'menu', (s) => moreButton(s.name))
 const menuItems = computed<MenuItem[]>(() => {
   const s = menuFor.value
   if (!s) return []
@@ -221,7 +209,7 @@ const menuItems = computed<MenuItem[]>(() => {
       label: s.enabled ? 'Delete…' : 'Delete',
       class: 'danger',
       disabled: busy(s.name) || (s.enabled && !!blocked.value),
-      command: () => later(s, (at) => remove(s, at)),
+      command: () => confirmLater(s, (at) => remove(s, at)),
     },
   )
   return items
@@ -240,7 +228,7 @@ const status = (s: ScriptItem) => {
     <div class="shead">
       <h3 v-if="!w.scripts.length">Scripts</h3>
       <h3 v-else>
-        <button type="button" class="fold" :aria-expanded="!folded" aria-controls="script-list" @click="toggleFolded()">
+        <button type="button" class="fold" :aria-expanded="!folded" aria-controls="script-list" @click="folded = !folded">
           <span aria-hidden="true">{{ folded ? '▸' : '▾' }}</span> Scripts
           <span class="muted count">{{ w.scripts.length }}</span>
         </button>
@@ -278,7 +266,7 @@ const status = (s: ScriptItem) => {
               class="more"
               :aria-label="`Actions for script ${s.name}`"
               aria-haspopup="menu"
-              :aria-expanded="menuOpen && menuFor?.name === s.name"
+              :aria-expanded="menuOpenFor(s)"
               title="Edit, check, code, delete"
               @click="openMenu($event, s)"
             >

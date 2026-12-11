@@ -1,10 +1,17 @@
-import { computed, watch } from 'vue'
+import { computed, getCurrentScope, onScopeDispose, watch } from 'vue'
 
-/** Calls `fn` each time the browser tab is shown again. */
+/**
+ * Calls `fn` each time the browser tab is shown again, until the returned function is
+ * called or the calling component or store is disposed.
+ */
 export function onVisible(fn: () => void) {
-  document.addEventListener('visibilitychange', () => {
+  const listener = () => {
     if (document.visibilityState === 'visible') fn()
-  })
+  }
+  document.addEventListener('visibilitychange', listener)
+  const remove = () => document.removeEventListener('visibilitychange', listener)
+  if (getCurrentScope()) onScopeDispose(remove)
+  return remove
 }
 
 export interface PollOptions {
@@ -20,6 +27,7 @@ export interface PollOptions {
 /**
  * Calls `fn` now and then every `ms` after the previous call finished, until stopped.
  * `ms` may be a function, read after each call (faster polling while a job runs).
+ * Created in a component or store, it stops when that is disposed (a component unmounted).
  */
 export function usePoll(fn: () => Promise<unknown> | void, ms: number | (() => number), opts: PollOptions = {}) {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -77,6 +85,7 @@ export function usePoll(fn: () => Promise<unknown> | void, ms: number | (() => n
     halt()
     started = false
   }
+  if (getCurrentScope()) onScopeDispose(stop)
 
   /** The next call comes a whole interval from now (`ms` changed, or `fn` was just called). */
   function delay() {
@@ -87,6 +96,24 @@ export function usePoll(fn: () => Promise<unknown> | void, ms: number | (() => n
   }
 
   return { start, stop, delay }
+}
+
+/**
+ * Numbers requests, so a reply that a newer request (or a change made meanwhile) has
+ * overtaken is dropped: `begin` starts one and returns whether it is still the latest,
+ * `bump` makes every request in flight stale.
+ */
+export function useLatest() {
+  let n = 0
+  return {
+    begin() {
+      const id = ++n
+      return () => id === n
+    },
+    bump() {
+      n++
+    },
+  }
 }
 
 const same = (a: unknown, b: unknown) =>

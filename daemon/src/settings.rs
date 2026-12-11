@@ -12,7 +12,6 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -93,6 +92,23 @@ pub struct Launch {
     pub enable: Vec<Feature>,
     pub repos: Vec<String>,
     pub repo_token: Option<String>,
+}
+
+/// Renames a settings file that could not be used to `<file>.bad`, for the user to look at.
+fn set_aside(path: &Path, e: &io::Error) {
+    let mut bad = path.as_os_str().to_owned();
+    bad.push(".bad");
+    match std::fs::rename(path, &bad) {
+        Ok(()) => eprintln!(
+            "settings: {} could not be used ({e}); moved to {}, starting from the defaults on localhost",
+            path.display(),
+            Path::new(&bad).display()
+        ),
+        Err(r) => eprintln!(
+            "settings: {} could not be used ({e}) nor moved aside ({r}); starting from the defaults on localhost",
+            path.display()
+        ),
+    }
 }
 
 /// A new random password: 12 random bytes as 16 URL-safe characters.
@@ -256,6 +272,23 @@ pub const KEYS: &[&str] = &[
     "hidden",
 ];
 
+/// The API's name of a file key: camelCase (`require_password` is `requirePassword`).
+pub fn api_name(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    let mut upper = false;
+    for c in key.chars() {
+        if c == '_' {
+            upper = true;
+        } else if upper {
+            out.push(c.to_ascii_uppercase());
+            upper = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 impl Settings {
     /// The defaults, with a new random password.
     pub fn new() -> io::Result<Self> {
@@ -303,11 +336,21 @@ impl Settings {
         changes: impl IntoIterator<Item = (&'a str, &'a Value)>,
         env: &Env,
     ) -> Result<(), String> {
+        self.patch_as(changes, env, str::to_string)
+    }
+
+    /// As `patch`, the error naming each bad key as `name` gives it.
+    pub fn patch_as<'a>(
+        &mut self,
+        changes: impl IntoIterator<Item = (&'a str, &'a Value)>,
+        env: &Env,
+        name: impl Fn(&str) -> String,
+    ) -> Result<(), String> {
         let mut next = self.clone();
         let mut errors = Vec::new();
         for (k, v) in changes {
             if let Err(e) = next.set(k, v, env) {
-                errors.push(format!("{k}: {e}"));
+                errors.push(format!("{}: {e}", name(k)));
             }
         }
         if !errors.is_empty() {
@@ -317,15 +360,29 @@ impl Settings {
         Ok(())
     }
 
-    /// Reads a settings file: a missing or unreadable one gives the defaults, a bad
-    /// value its fallback, a missing password a new one. Writes the file back when it
-    /// changed anything (first run, a hand-edited file), so the password stays.
+    /// Reads a settings file: a missing one gives the defaults, a bad value its fallback,
+    /// a missing password a new one. One that cannot be read or is not a JSON object is
+    /// set aside as `<file>.bad` and the defaults used, listening on localhost only.
+    /// Writes the file back when it changed anything (first run, a hand-edited file), so
+    /// the password stays.
     pub fn load(path: &Path, env: &Env) -> io::Result<Self> {
-        let raw: Value = std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or(Value::Null);
+        let read = std::fs::read(path).and_then(|b| {
+            match serde_json::from_slice::<Value>(&b).map_err(io::Error::other)? {
+                v @ Value::Object(_) => Ok(v),
+                _ => Err(io::Error::other("not a JSON object")),
+            }
+        });
         let mut s = Self::new()?;
+        let raw = match read {
+            Ok(v) => v,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
+            Err(e) => {
+                set_aside(path, &e);
+                // Whatever the file said, a damaged one never opens dowser to the network.
+                s.listen = "localhost".into();
+                Value::Null
+            }
+        };
         if let Value::Object(saved) = &raw {
             for &k in KEYS {
                 let Some(v) = saved.get(k) else { continue };
@@ -442,7 +499,8 @@ pub struct Store {
     lock: Mutex<()>,
     env: Option<Env>,
     restart: tokio::sync::Notify,
-    pending: AtomicBool,
+    #[cfg(test)]
+    pending: std::sync::atomic::AtomicBool,
 }
 
 /// A change saved by `Store::change`.
@@ -463,7 +521,8 @@ impl Store {
             lock: Mutex::new(()),
             env: None,
             restart: tokio::sync::Notify::new(),
-            pending: AtomicBool::new(false),
+            #[cfg(test)]
+            pending: Default::default(),
         }
     }
 
@@ -501,7 +560,9 @@ impl Store {
         let restart = next != self.running;
         let password_changed = next.password.is_some() && next.password != self.running.password;
         if restart {
-            self.pending.store(true, Ordering::SeqCst);
+            #[cfg(test)]
+            self.pending
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             self.restart.notify_one();
         }
         Ok(Changed {
@@ -517,8 +578,9 @@ impl Store {
     }
 
     /// Whether a change has asked for a restart.
+    #[cfg(test)]
     pub fn restart_pending(&self) -> bool {
-        self.pending.load(Ordering::SeqCst)
+        self.pending.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -585,6 +647,24 @@ mod tests {
         assert_eq!(Settings::load(&path, &env()).unwrap().listen, "localhost");
         std::fs::write(&path, "[1]").unwrap();
         assert_eq!(Settings::load(&path, &env()).unwrap().port, DEFAULT_PORT);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_damaged_file_is_set_aside() {
+        let path = temp("damaged");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for text in ["{\"port\": 9000, \"listen\": \"all\"", "[1, 2]"] {
+            std::fs::write(&path, text).unwrap();
+            let s = Settings::load(&path, &env()).unwrap();
+            assert_eq!(s.listen, "localhost");
+            assert_eq!(s.port, DEFAULT_PORT);
+            let mut bad = path.as_os_str().to_owned();
+            bad.push(".bad");
+            assert_eq!(std::fs::read_to_string(&bad).unwrap(), text);
+            // The new file holds the defaults, and loads as it is.
+            assert_eq!(Settings::load(&path, &env()).unwrap().password, s.password);
+        }
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -674,6 +754,10 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("workers:") && err.contains("listen:"), "{err}");
+        let err = s
+            .patch_as([("require_password", &json!(1))], &e, api_name)
+            .unwrap_err();
+        assert!(err.starts_with("requirePassword:"), "{err}");
         assert_eq!(s, before, "all or nothing");
     }
 

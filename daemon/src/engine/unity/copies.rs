@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::Unity;
-use super::browse::{Walked, read};
+use super::browse::{ListAt, Walked};
 use crate::engine::{Engine, Error, Result};
-use crate::il2cpp::{Dict, ListParts, Slot, read_ptr};
+use crate::il2cpp::{Dict, ListParts, MemExt, Slot, read_ptr};
 use crate::location::Step;
 use crate::maps::RegionFilter;
 use crate::memory::Memory;
@@ -111,15 +111,56 @@ impl Engine {
         Ok(out)
     }
 
-    /// The objects of class `k` in writable memory: places holding `k` that read as its
-    /// header now, in address order.
+    /// The objects of class `k` in writable memory: places holding `k` that read as an
+    /// object of it now (`Il2cpp::is_instance`), in address order.
     pub(super) fn objects_of(&self, mem: &dyn Memory, u: &Unity, k: u64) -> Result<Vec<u64>> {
         Ok(self
             .words(mem, u, &[k])?
             .into_iter()
             .map(|(a, _)| a)
-            .filter(|&a| read_ptr(mem, a) == Some(k))
+            .filter(|&a| u.il.is_instance(mem, a, k))
             .collect())
+    }
+
+    /// Where a value edit of `n` bytes at the walked slot writes with "Every copy": the same
+    /// place in every copy of what holds it (the engine member in each object it was
+    /// taken on, else the object holding the slot). The walked slot first.
+    pub(super) fn value_copies(&self, w: &Walked, n: u64) -> Result<Vec<u64>> {
+        let slot = w.slot.addr;
+        if w.member.is_some() {
+            return self.member_copies(w, n);
+        }
+        let Some(h) = w.holder else {
+            return Ok(vec![slot]);
+        };
+        let off = slot.wrapping_sub(h);
+        Ok(self
+            .object_copies(&*w.mem, &w.u, h, None)?
+            .into_iter()
+            .map(|o| o.wrapping_add(off))
+            .collect())
+    }
+
+    /// The copies of the list at `at` (`parts` its storage now): a `List<T>`'s or an
+    /// engine's. `at` first.
+    pub(super) fn list_copies_at(
+        &self,
+        w: &Walked,
+        at: ListAt,
+        parts: &ListParts,
+    ) -> Result<Vec<ListAt>> {
+        Ok(match at {
+            ListAt::Object(obj) => self
+                .list_copies(&*w.mem, &w.u, obj, parts)?
+                .into_iter()
+                .map(ListAt::Object)
+                .collect(),
+            ListAt::Engine(_) => self
+                .engine_list_copies(w, parts)?
+                .into_iter()
+                .map(ListAt::Engine)
+                .collect(),
+        })
     }
 
     /// Other objects of `d`'s class holding the same keys: copies the game keeps of it.
@@ -149,7 +190,9 @@ impl Engine {
     /// which the comparison leaves out.
     pub(super) fn member_copies(&self, w: &Walked, n: u64) -> Result<Vec<u64>> {
         let mem = &*w.mem;
-        let me = read(mem, w.slot.addr, n).ok_or_else(|| Error::BadRequest("unreadable".into()))?;
+        let me = mem
+            .bytes(w.slot.addr, n as usize)
+            .ok_or_else(|| Error::BadRequest("unreadable".into()))?;
         let is_ptr = pointer_test(mem)?;
         Ok(self
             .member_slots(w)?
@@ -158,7 +201,7 @@ impl Engine {
             .enumerate()
             .filter(|&(i, a)| {
                 i == 0
-                    || read(mem, a, n).is_some_and(|b| {
+                    || mem.bytes(a, n as usize).is_some_and(|b| {
                         if n > 8 {
                             same(&me, &b, &is_ptr)
                         } else {
@@ -207,7 +250,7 @@ impl Engine {
         let Some(ext) = il.ext() else {
             return Ok(vec![w.slot]);
         };
-        let items = read(mem, parts.at(0), parts.count * parts.element).unwrap_or_default();
+        let items = parts.items(mem).unwrap_or_default();
         let is_ptr = pointer_test(mem)?;
         Ok(self
             .member_slots(w)?
@@ -250,16 +293,19 @@ impl Engine {
             }
             b
         };
-        let me = read(mem, obj, size)
+        let me = mem
+            .bytes(obj, size as usize)
             .map(mask)
             .ok_or_else(|| Error::BadRequest("unreadable object".into()))?;
         let is_ptr = pointer_test(mem)?;
+        // An array's length is among the bytes compared, so sizes need no test of their own.
         let mut out = vec![obj];
         for c in self.objects_of(mem, u, k)? {
-            if c == obj || il.object_size(mem, c) != Some(size) {
-                continue;
-            }
-            if read(mem, c, size).is_some_and(|b| same(&me, &mask(b), &is_ptr)) {
+            if c != obj
+                && mem
+                    .bytes(c, size as usize)
+                    .is_some_and(|b| same(&me, &mask(b), &is_ptr))
+            {
                 out.push(c);
             }
         }
@@ -275,7 +321,7 @@ impl Engine {
         obj: u64,
         parts: &ListParts,
     ) -> Result<Vec<u64>> {
-        let items = read(mem, parts.at(0), parts.count * parts.element).unwrap_or_default();
+        let items = parts.items(mem).unwrap_or_default();
         let is_ptr = pointer_test(mem)?;
         let version = parts.version_at.map(|v| v - obj);
         Ok(self
@@ -289,6 +335,25 @@ impl Engine {
             })
             .collect())
     }
+}
+
+/// The rule "Every copy" writes by: of `targets` (copies of what holds `first`), those that
+/// still hold what `first` holds now, as `read` gives it, so a copy holding something else
+/// (a sibling of the same class) is left alone. `first` is always kept; None when it reads
+/// as nothing.
+pub(super) fn still_holding<T: PartialEq>(
+    targets: &[u64],
+    first: u64,
+    read: impl Fn(u64) -> Option<T>,
+) -> Option<Vec<u64>> {
+    let old = read(first)?;
+    Some(
+        targets
+            .iter()
+            .copied()
+            .filter(|&a| a == first || read(a).as_ref() == Some(&old))
+            .collect(),
+    )
 }
 
 /// Whether a value points into mapped memory.
@@ -318,7 +383,8 @@ pub(super) fn same_elements(
 ) -> bool {
     b.count == a.count
         && b.element == a.element
-        && read(mem, b.at(0), b.count * b.element).is_some_and(|x| same_from(items, &x, is_ptr, 0))
+        && b.items(mem)
+            .is_some_and(|x| same_from(items, &x, is_ptr, 0))
 }
 
 pub(super) fn same_from(a: &[u8], b: &[u8], is_ptr: &dyn Fn(u64) -> bool, start: usize) -> bool {

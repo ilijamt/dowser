@@ -40,9 +40,11 @@ function Content() {
   const [portText, setPortText] = useState("");
   const [pwText, setPwText] = useState("");
 
-  const apply = async (p: Promise<Settings>) => {
+  // Resolves whether the change was taken, so a field can keep or reset what was typed.
+  const apply = async (p: Promise<Settings>): Promise<boolean> => {
     try {
       setS(await p);
+      return true;
     } catch (e) {
       toaster.toast({ title: "dowser", body: errorText(e) });
       try {
@@ -50,6 +52,7 @@ function Content() {
       } catch {
         /* backend unavailable */
       }
+      return false;
     }
   };
 
@@ -149,7 +152,8 @@ function Content() {
             onChange={(e) => setPortText(e.target.value)}
             onBlur={() => {
               const n = Number(portText);
-              if (n !== s.port) apply(setPort(n));
+              if (n !== s.port)
+                apply(setPort(n)).then((ok) => ok || setPortText(String(s.port)));
             }}
           />
         </PanelSectionRow>
@@ -169,7 +173,7 @@ function Content() {
             value={pwText}
             onChange={(e) => setPwText(e.target.value)}
             onBlur={() => {
-              if (pwText) apply(setPassword(pwText)).then(() => setPwText(""));
+              if (pwText) apply(setPassword(pwText)).then((ok) => ok && setPwText(""));
             }}
           />
         </PanelSectionRow>

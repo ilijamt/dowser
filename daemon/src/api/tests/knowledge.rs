@@ -35,6 +35,12 @@ async fn notes_remember_the_game_version() {
     assert_eq!(v["fingerprint"], "Game.exe 5f000001 1000");
     assert_eq!(v["stale"], false);
 
+    let (s, v) = t.call("PUT", "/api/notes", Some(json!({"text": 5}))).await;
+    assert_eq!(
+        (s, &v["code"]),
+        (StatusCode::BAD_REQUEST, &json!("bad_request")),
+        "{v}"
+    );
     let (s, v) = t
         .call(
             "PUT",
@@ -332,7 +338,7 @@ mod repo {
             .await;
         assert_eq!(s, StatusCode::NOT_FOUND);
 
-        // Nothing differs yet; then a new list goes up with a pack for this build.
+        // Nothing differs yet; then a new list goes up, without a pack (no notes).
         let (s, v) = t.call("POST", "/api/repo/upload", Some(json!({}))).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
         t.call(
@@ -353,22 +359,42 @@ mod repo {
         assert_eq!(s, StatusCode::OK, "{v}");
         assert_eq!(v["url"], "https://github.com/owner/packs/pull/7");
         assert_eq!(v["files"], json!(["watch/gold.json"]));
+        {
+            let h = hub.lock().unwrap();
+            assert_eq!(h.tree_repo, "owner/packs");
+            let paths: Vec<_> = h.posted.iter().map(|(p, _)| p.as_str()).collect();
+            assert_eq!(paths, ["games/Game.exe/watch/gold.json"]);
+            assert!(h.refs[0].starts_with("refs/heads/dowser/Game-exe-"));
+            let pr = &h.pulls[0];
+            assert_eq!(
+                (&pr["title"], &pr["base"]),
+                (&json!("Gold for Game"), &json!("main"))
+            );
+            assert!(pr["head"].as_str().unwrap().starts_with("dowser/Game-exe-"));
+            assert!(!h.forked);
+        }
+
+        // Notes go up with the pack they were written for, not the running build's.
+        std::fs::write(dir.join("Game.exe/notes.md"), "HP moved").unwrap();
+        let (s, v) = t
+            .call(
+                "POST",
+                "/api/repo/upload",
+                Some(json!({"files": ["notes.md"]})),
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
         let h = hub.lock().unwrap();
-        assert_eq!(h.tree_repo, "owner/packs");
         let paths: Vec<_> = h.posted.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(
             paths,
-            ["games/Game.exe/watch/gold.json", "games/Game.exe/pack.json"]
+            ["games/Game.exe/notes.md", "games/Game.exe/pack.json"]
         );
-        assert!(h.posted[1].1.contains("Game.exe 5f000001 1000"));
-        assert!(h.refs[0].starts_with("refs/heads/dowser/Game-exe-"));
-        let pr = &h.pulls[0];
-        assert_eq!(
-            (&pr["title"], &pr["base"]),
-            (&json!("Gold for Game"), &json!("main"))
+        assert!(
+            h.posted[1].1.contains("Game.exe 1 1000"),
+            "{}",
+            h.posted[1].1
         );
-        assert!(pr["head"].as_str().unwrap().starts_with("dowser/Game-exe-"));
-        assert!(!h.forked);
     }
 
     #[tokio::test]
@@ -393,6 +419,19 @@ mod repo {
             );
             assert_eq!(h.pulls[0]["title"], "Game.exe: notes and saved lists");
         }
+        // A file over the limit is listed but never read or sent.
+        let big = dir.join("Game.exe/watch/big.json");
+        std::fs::create_dir_all(big.parent().unwrap()).unwrap();
+        std::fs::write(&big, vec![b' '; (1 << 20) + 1]).unwrap();
+        let (s, v) = t
+            .call(
+                "POST",
+                "/api/repo/upload",
+                Some(json!({"files": ["watch/big.json"]})),
+            )
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("larger than"), "{v}");
 
         let dir = TempDir::new("repo-anon");
         let t = setup(Shared::default(), None, &dir).await;
