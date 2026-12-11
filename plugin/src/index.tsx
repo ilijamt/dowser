@@ -24,6 +24,8 @@ interface Settings {
   debugger: boolean;
   mcp: boolean;
   mcp_inject: boolean;
+  repos: string[];
+  repo_token_set: boolean;
   hidden: string[];
   hidden_custom: boolean;
   running: boolean;
@@ -43,6 +45,8 @@ const setWorkers = callable<[number | null], Settings>("set_workers");
 const setDebugger = callable<[boolean], Settings>("set_debugger");
 const setMcp = callable<[boolean], Settings>("set_mcp");
 const setMcpInject = callable<[boolean], Settings>("set_mcp_inject");
+const setRepos = callable<[string[]], Settings>("set_repos");
+const setRepoToken = callable<[string], Settings>("set_repo_token");
 const setHidden = callable<[string[] | null], Settings>("set_hidden");
 
 function errorText(e: unknown): string {
@@ -55,6 +59,8 @@ function Content() {
   const [reveal, setReveal] = useState(false);
   const [portText, setPortText] = useState("");
   const [pwText, setPwText] = useState("");
+  const [repoText, setRepoText] = useState("");
+  const [tokenText, setTokenText] = useState("");
   const [hideText, setHideText] = useState("");
   const [showHidden, setShowHidden] = useState(false);
   const [workersDraft, setWorkersDraft] = useState<number | null>(null);
@@ -111,6 +117,8 @@ function Content() {
   useEffect(() => {
     if (s) setPortText(String(s.port));
   }, [s?.port]);
+
+
 
   if (!s) {
     return (
@@ -250,6 +258,55 @@ function Content() {
             checked={s.mcp_inject}
             onChange={(v) => apply(setMcpInject(v))}
           />
+        </PanelSectionRow>
+        )}
+        <PanelSectionRow>
+          <TextField
+            label="Add a knowledge repository"
+            description="GitHub owner/name with game notes and saved lists (download, and upload as pull requests). The first one is the default. Needs internet."
+            value={repoText}
+            onChange={(e) => setRepoText(e.target.value)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            disabled={!repoText.trim()}
+            onClick={() => apply(setRepos([...s.repos, repoText.trim()])).then(() => setRepoText(""))}
+          >
+            Add repository
+          </ButtonItem>
+        </PanelSectionRow>
+        {s.repos.map((r, i) => (
+          <PanelSectionRow key={r}>
+            <ButtonItem
+              layout="inline"
+              label={i === 0 ? `${r} (default)` : r}
+              onClick={() => apply(setRepos(s.repos.filter((x) => x !== r)))}
+            >
+              Remove
+            </ButtonItem>
+          </PanelSectionRow>
+        ))}
+        {s.repos.length > 0 && (
+        <PanelSectionRow>
+          <TextField
+            label={s.repo_token_set ? "Upload token (set; type to replace)" : "Upload token (optional)"}
+            description="A GitHub token that may open pull requests; kept on the Deck only. Without one, download only."
+            bIsPassword
+            value={tokenText}
+            onChange={(e) => setTokenText(e.target.value)}
+            onBlur={() => {
+              if (tokenText) apply(setRepoToken(tokenText)).then(() => setTokenText(""));
+            }}
+          />
+        </PanelSectionRow>
+        )}
+        {s.repos.length > 0 && s.repo_token_set && (
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={() => apply(setRepoToken(""))}>
+            Remove the upload token
+          </ButtonItem>
         </PanelSectionRow>
         )}
         <PanelSectionRow>

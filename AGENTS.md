@@ -38,16 +38,18 @@ on another device.
 
 ### Security
 
-- The password never appears in argv, logs or a GET response. Memory contents are never logged.
+- The password and the repository token never appear in argv, logs or a GET response. Memory
+  contents are never logged.
 - Every route that touches memory needs the password. Open mode keeps its `Origin` and `Host`
   checks.
 - The UI renders API strings as text, never as HTML.
 
 ## When the work is done
 
-Run `make fmt`, `make lint` and `make test`, in that order, without being asked. If a check can't
-run here (Docker, the Deck), name what is still unchecked. Then propose a commit message in chat.
-Never run `git commit` or `git push` unless the user asks.
+Run `make fmt`, `make lint` and `make test`, in that order, without being asked. Run `make docs`
+first if you changed a route or an MCP tool. If a check can't run here (Docker, the Deck), name
+what is still unchecked. Then propose a commit message in chat. Never run `git commit` or
+`git push` unless the user asks.
 
 ## Writing style (docs, comments, commits, UI text)
 
@@ -64,6 +66,7 @@ Never run `git commit` or `git push` unless the user asks.
 | `make fmt` | `cargo fmt` |
 | `make lint` | fmt check, then clippy with every feature combination |
 | `make test` | type check web and plugin, Rust tests with and without default features, plugin tests |
+| `make docs` | regenerate `docs/openapi.json` and `docs/mcp-tools.json` |
 | `make test-linux` | Rust tests in Docker, for the `/proc` code |
 | `make e2e` | end-to-end test against a real process in Docker |
 | `make dev` | daemon, UI and a test target in Docker at `localhost:8787` |
@@ -81,8 +84,9 @@ Never run `git commit` or `git push` unless the user asks.
 2. Put its operations in `daemon/src/engine/<feature>.rs` and its state in a field of its own on
    `State`. Release what it holds in `State::released`. Its status fields are `Option`s, left
    out when the feature is off.
-3. Put its routes in `daemon/src/api/<feature>.rs`, with one line in `FEATURE_ROUTES` naming the
-   features it needs.
+3. Put its routes in `daemon/src/api/<feature>.rs`. Every handler gets a doc comment and
+   `#[utoipa::path]`, and is registered with `routes!()` plus one line in `FEATURE_ROUTES`.
+   Then run `make docs`.
 4. Add the routes to `ROUTES` in `api/tests/features.rs` and the tests to
    `api/tests/<feature>.rs`.
 5. In the UI, add it to `FEATURES` (`web/src/api.ts`) and a getter in `can`
@@ -110,6 +114,8 @@ change spans several.
 
 ## Gotchas
 
+- `docs/openapi.json` and `docs/mcp-tools.json` are generated. `make test` fails while they are
+  stale. Change the code they come from, never the files.
 - `make lint` and `make test` also build without default features, so code that needs
   `debugger`, `mcp` or `repo` must be gated behind that cargo feature.
 - The Deck binary is static musl, built in Docker. glibc and musl disagree on ptrace's request
@@ -128,6 +134,8 @@ change spans several.
 | Task touches | Doc |
 | --- | --- |
 | building, trying it without a Deck, feature status | `README.md` |
+| API rules: auth, errors, jobs, paging | `daemon/src/api/openapi.md` |
+| HTTP routes | `docs/openapi.json` (generated) |
 | MCP tools | `docs/mcp-tools.json` (generated) |
 | end-to-end tests and checks on the Deck | `e2e/README.md` |
 | scans, types, results, saved results files | `docs/dev/scanner.md` |

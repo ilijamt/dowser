@@ -16,6 +16,8 @@ use subtle::ConstantTimeEq;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
 
 use crate::engine::{self, Engine};
 use crate::features::Feature;
@@ -24,7 +26,9 @@ use crate::features::Feature;
 mod catchers;
 mod core;
 mod files;
+mod knowledge;
 mod memory;
+mod openapi;
 mod pointers;
 #[cfg(feature = "debugger")]
 mod scripts;
@@ -44,6 +48,13 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// An error answer: `{"error": message, "code": kind}`, `code` a short stable name
 /// (`engine::Error::code`, or `unauthorized`, `locked_out`, `forbidden`).
 pub struct ApiError(StatusCode, &'static str, String);
+
+/// What a route that creates something answers (`201`).
+#[derive(ToSchema)]
+#[allow(dead_code)]
+struct Created {
+    id: u64,
+}
 
 impl ApiError {
     fn bad_request(message: String) -> Self {
@@ -165,23 +176,28 @@ async fn auth(
 }
 
 /// `?tab=<id>`: the search tab a route works on; the first tab when left out.
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 struct TabQuery {
+    /// The tab's id (status `tabs`); the first tab when left out.
     tab: Option<u32>,
 }
 
 /// A body that only names something: a tab label, a saved scan or a saved list.
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 struct Name {
     name: String,
 }
 
 /// `?offset=&limit=`: which page of a list. Taken as its own `Query` beside a route's
 /// other parameters: flattened into one, the numbers would not parse from a query string.
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 struct Paging {
+    /// The place of the first item, from 0.
     #[serde(default)]
     offset: u64,
+    /// How many items; each route has its default and maximum, and lowers a larger one.
     limit: Option<usize>,
 }
 
@@ -192,7 +208,7 @@ impl Paging {
     }
 }
 
-type Routes = fn() -> Router<App>;
+type Routes = fn() -> OpenApiRouter<App>;
 
 /// Each feature's routes and the features they need. A route of a feature that is off
 /// does not exist (404).
@@ -201,6 +217,9 @@ const FEATURE_ROUTES: &[(&[Feature], Routes)] = &[
     (&[Feature::Pointers], pointers::routes),
     (&[Feature::Files], files::routes),
     (&[Feature::Files, Feature::Pointers], files::pointer_routes),
+    (&[Feature::Files], knowledge::routes),
+    #[cfg(feature = "repo")]
+    (&[Feature::Repo], knowledge::repo_routes),
     #[cfg(feature = "debugger")]
     (&[Feature::Trace], trace::routes),
     #[cfg(feature = "debugger")]
@@ -213,6 +232,22 @@ const FEATURE_ROUTES: &[(&[Feature], Routes)] = &[
     (&[Feature::Unrandomizer], unrandom::routes),
     (&[Feature::Unity], unity::routes),
 ];
+
+/// `GET /api/auth`: needs no password and touches no memory, so the UI served by the Deck
+/// asks it before connecting instead of drawing a 401.
+#[utoipa::path(get, path = "/auth", tag = "core", security(()),
+    responses((status = 200, body = AuthInfo)))]
+async fn auth_info(State(app): State<App>) -> Json<AuthInfo> {
+    Json(AuthInfo {
+        password: app.password.is_some(),
+    })
+}
+
+#[derive(serde::Serialize, ToSchema)]
+struct AuthInfo {
+    /// Whether a password is required (false in open mode).
+    password: bool,
+}
 
 /// Whether `host` (from a Host header, port stripped) names this machine on the LAN rather
 /// than a public domain: an IP address, `localhost`, a bare hostname, or `*.local`.
@@ -314,11 +349,10 @@ pub fn router(engine: Arc<Engine>, password: Option<&str>, web: Option<&Path>) -
             api = api.merge(routes());
         }
     }
+    let (api, _) = api.split_for_parts();
     // `/auth` sits outside the password check: the UI asks it whether to show the
     // password form before trying, so a locked Deck is not a 401 in the console.
-    let auth_info = axum::routing::get(|State(app): State<App>| async move {
-        Json(serde_json::json!({ "password": app.password.is_some() }))
-    });
+    let auth_info = axum::routing::get(auth_info);
     let api = if app.password.is_some() {
         api.route_layer(middleware::from_fn_with_state(app.clone(), auth))
             .route("/auth", auth_info)
@@ -385,6 +419,8 @@ pub async fn serve(listener: tokio::net::TcpListener, router: Router) -> std::io
         });
     }
 }
+
+pub use openapi::openapi;
 
 #[cfg(test)]
 mod tests;

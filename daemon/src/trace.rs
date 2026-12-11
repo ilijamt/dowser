@@ -11,7 +11,7 @@ use crate::maps::{RangeSet, Region};
 use crate::memory::Memory;
 use crate::regs::Regs;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Write,

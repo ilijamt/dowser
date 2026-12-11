@@ -41,7 +41,7 @@ pub fn game_folder(process: &str) -> String {
     if s.is_empty() { "_".into() } else { s.into() }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct FileInfo {
     pub name: String,
     pub size: u64,

@@ -27,6 +27,9 @@ const ROUTES: &[(&[Feature], &str, &str)] = &[
     (&[Feature::Files], "POST", "/api/ct/import"),
     (&[Feature::Files], "GET", "/api/ct/export"),
     (&[Feature::Files], "GET", "/api/ct/scripts"),
+    (&[Feature::Files], "GET", "/api/notes"),
+    // Opt-in (`--repo`), so off in these tests; `tests/knowledge.rs` covers it on.
+    (&[Feature::Repo], "GET", "/api/repo"),
     (
         &[Feature::Files, Feature::Pointers],
         "GET",

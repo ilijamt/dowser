@@ -24,7 +24,7 @@ pub(super) struct Installed {
 
 /// What an installed hook changed, disassembled: the game's instructions at the hook
 /// address, what replaced them, and the stub they moved to.
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, serde::Serialize, utoipa::ToSchema)]
 pub struct HookCode {
     /// Where the caught register is kept.
     pub slot: String,

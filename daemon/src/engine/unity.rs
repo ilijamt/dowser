@@ -15,8 +15,10 @@ use crate::modules::Modules;
 mod browse;
 mod copies;
 mod instances;
-pub use browse::{BrowseEdit, ListAction, ListEdit};
-pub use instances::MAX_INSTANCES;
+pub use browse::{
+    AssetKinds, AssetPage, BrowseEdit, BrowseView, Copies, Edited, ListAction, ListEdit,
+};
+pub use instances::{InstancePage, MAX_INSTANCES};
 
 /// Found once per attach: detection reads `GameAssembly.dll`'s (or `.so`'s) data and every
 /// class name.
@@ -305,7 +307,7 @@ pub(super) fn uses_asset(loc: &Location, vars: &crate::location::Vars) -> bool {
         if p.joined(vars).is_some_and(|p| matches!(p.root, crate::location::Root::Asset(_))))
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UnityInfo {
     pub version: u32,
@@ -319,7 +321,7 @@ pub struct UnityInfo {
     pub first_arg: &'static str,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct ClassItem {
     pub index: usize,
     pub namespace: String,
@@ -337,7 +339,7 @@ pub(crate) fn page_of<T>(all: Vec<T>, offset: usize, limit: usize) -> Page<T> {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct FieldItem {
     pub name: String,
@@ -353,7 +355,7 @@ pub struct FieldItem {
     pub address: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct MethodItem {
     pub name: String,
     pub address: Option<String>,
@@ -364,7 +366,7 @@ pub struct MethodItem {
     pub params: u8,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ClassView {
     pub index: usize,
@@ -528,7 +530,7 @@ fn item(u: &Unity, entries: &[u64], i: usize) -> ClassItem {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct PartView {
     pub name: String,
     pub r#type: crate::value::ValueType,
@@ -536,20 +538,20 @@ pub struct PartView {
     pub choices: Vec<Choice>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct Choice {
     pub name: String,
     pub value: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct ShapeView {
     pub name: String,
     /// Empty when the type is not made of numbers: shown only.
     pub parts: Vec<PartView>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DictEntry {
     pub index: usize,
@@ -568,7 +570,7 @@ pub struct DictEntry {
     pub offsets: Vec<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DictView {
     pub address: String,
@@ -598,7 +600,7 @@ pub struct DictPage {
     pub q: String,
 }
 
-#[derive(Deserialize, Clone, Copy)]
+#[derive(Deserialize, Clone, Copy, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum DictAction {
     Set,
@@ -606,7 +608,7 @@ pub enum DictAction {
     Remove,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 pub struct DictEdit {
     /// The field holding the dictionary, or a path to it (`at` is the older name).
     #[serde(alias = "at")]
@@ -793,7 +795,7 @@ impl Engine {
 const MAX_HITS: usize = 2000;
 pub const MAX_OWNERS: usize = 100;
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnerView {
     /// `static`, `field` or `element`.

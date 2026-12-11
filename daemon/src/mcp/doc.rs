@@ -1,7 +1,7 @@
 //! `docs/mcp-tools.json`: the `tools/list` answer with every feature on, in MCP's own
 //! `Tool` format, each tool's needed features in `_meta` (`dowser/needs`). `make docs`
-//! writes it, and the test fails while the file differs. Only with `debugger`, which
-//! builds every tool.
+//! writes it, and the test fails while the file differs. Only with `debugger` and
+//! `repo`, which build every tool.
 
 use rmcp::model::{ListToolsResult, MetaObject};
 

@@ -7,7 +7,7 @@ use crate::maps::RegionFilter;
 use crate::value::{Num, Pattern, Rounding, ValueType, parse_hex, parse_pattern, strip_0x};
 use crate::with_type;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Op {
     Eq,
@@ -46,7 +46,7 @@ impl Op {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, utoipa::ToSchema)]
 pub struct Request {
     #[serde(rename = "type")]
     pub ty: ValueType,

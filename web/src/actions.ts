@@ -23,6 +23,7 @@ export const SECTIONS: Record<Tool, string> = {
   unity: 'unity-classes',
   assets: 'game-assets',
   unrandom: 'unrandomizer',
+  knowledge: 'knowledge',
 }
 
 /**
@@ -65,9 +66,13 @@ export const can = {
   get unrandomizer() {
     return useDaemonStore().has('unrandomizer')
   },
-  /** Saved lists on the Deck (the files feature, with a data folder). */
+  /** Saved lists on the Deck (the files feature, with a data folder), and the game's notes. */
   get files() {
     return useDaemonStore().has('files')
+  },
+  /** The shared knowledge repository (`--repo`). */
+  get repo() {
+    return useDaemonStore().has('repo')
   },
   /** The Unity cards: the feature, and a game whose engine they read (IL2CPP). */
   get unityTools() {

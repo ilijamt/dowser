@@ -10,7 +10,7 @@ use crate::files;
 use crate::location::{Base, Location};
 use crate::value::ValueType;
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct CtExport {
     /// The file name to save it as.
     pub name: String,

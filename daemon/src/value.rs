@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ValueType {
     Int8,
@@ -248,7 +248,7 @@ macro_rules! with_type {
 
 /// How a typed float matches (Cheat Engine's rounding options). With `1.5`:
 /// rounded 1.45..=1.55, extreme 1.4..1.6, truncated 1.5..1.6.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Rounding {
     #[default]

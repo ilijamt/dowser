@@ -60,6 +60,13 @@ struct Args {
     /// agents at /mcp) and `mcp-inject` (its code injection tools).
     #[arg(long, value_enum, value_delimiter = ',')]
     enable: Vec<Feature>,
+
+    /// A shared knowledge repository on GitHub, `owner/name` or `owner/name@branch`:
+    /// game notes and saved lists to download, and to upload as pull requests with the
+    /// token in `DOWSER_REPO_TOKEN`. Repeat it (or separate with commas) for several; the
+    /// first is the default. Needs `--data`.
+    #[arg(long, value_delimiter = ',')]
+    repo: Vec<String>,
 }
 
 /// Matches the Decky plugin layout: bin/dowserd next to dist/web.
@@ -103,7 +110,30 @@ async fn main() -> ExitCode {
     if !platform::CAPS.debugger() {
         disabled.extend(Feature::DEBUGGER);
     }
-    let features = Features::with(&args.enable, &disabled, args.data.is_some());
+    let mut enable = args.enable.clone();
+    enable.retain(|&f| f != Feature::Repo);
+    #[cfg(feature = "repo")]
+    let mut remotes = Vec::new();
+    #[cfg(feature = "repo")]
+    for spec in args.repo.iter().filter(|s| !s.trim().is_empty()) {
+        let token = std::env::var("DOWSER_REPO_TOKEN").ok();
+        match dowserd::knowledge::repo::Remote::parse(spec, token) {
+            Ok(r) => remotes.push(r),
+            Err(e) => {
+                eprintln!("dowserd: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    #[cfg(feature = "repo")]
+    if !remotes.is_empty() {
+        enable.push(Feature::Repo);
+    }
+    #[cfg(not(feature = "repo"))]
+    if !args.repo.is_empty() {
+        eprintln!("dowserd: this build has no shared repository support; --repo ignored");
+    }
+    let features = Features::with(&enable, &disabled, args.data.is_some());
     let hidden = match args.hide {
         Some(list) => list
             .iter()
@@ -122,6 +152,12 @@ async fn main() -> ExitCode {
             data: args.data,
         },
     );
+    #[cfg(feature = "repo")]
+    if features.has(Feature::Repo) {
+        engine.set_repos(remotes);
+    } else if !remotes.is_empty() {
+        eprintln!("dowserd: --repo needs --data; shared repositories are off");
+    }
     engine.start_freezer();
     let router = api::router(engine.clone(), password, web.as_deref());
 

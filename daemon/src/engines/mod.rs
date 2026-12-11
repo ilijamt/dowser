@@ -37,11 +37,12 @@ pub struct Game<'a> {
     pub find: &'a dyn Fn(&[u64]) -> Places,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
 pub struct Asset {
     /// As the field holding it stores it; sent as a decimal string (JSON numbers lose
     /// precision past 2^53).
     #[serde(serialize_with = "decimal")]
+    #[schema(value_type = String)]
     pub id: i64,
     pub name: String,
     pub path: String,
@@ -265,7 +266,7 @@ pub struct Reference {
 }
 
 /// A fixed-point number type: the integer at `steps` holds the value times 2^`bits`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 pub struct Fixed {
     pub steps: &'static str,
     pub bits: u32,

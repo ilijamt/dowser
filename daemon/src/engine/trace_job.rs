@@ -35,7 +35,7 @@ fn lock(hits: &Mutex<Hits>) -> MutexGuard<'_, Hits> {
     hits.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct Reg {
     pub name: &'static str,
     pub value: String,
@@ -48,7 +48,7 @@ fn regs(r: &Regs) -> Vec<Reg> {
         .collect()
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct TraceItem {
     /// The instruction's address; rip after it when it could not be decoded.
     pub address: String,
@@ -76,7 +76,7 @@ pub struct TraceItem {
     pub stacks: Vec<StackView>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct MovedFrom {
     /// The catcher variable, without `$`.
     pub var: String,
@@ -85,14 +85,14 @@ pub struct MovedFrom {
     pub r#static: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct StackView {
     pub count: u64,
     pub frames: Vec<Frame>,
 }
 
 /// A return address: the caller continues there.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct Frame {
     pub address: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -102,7 +102,7 @@ pub struct Frame {
     pub at: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct TraceView {
     pub address: String,
     pub size: u64,

@@ -984,6 +984,66 @@
       }
     },
     {
+      "name": "knowledge",
+      "description": "Notes kept per game by dowser, next to its saved lists: what was found where, which paths and catchers work, what failed. They are a short summary (what attach shows, with the section titles) and `## ` sections. read: all of them, or one with section. append: a `## Title` section (the value, its type, the path or variable, how it was found); one with the same title is replaced. Tag a section that holds only on some platforms in its title: `## Shells [proton]` (tags linux, windows, macos, proton, native; untagged applies everywhere). summary: replaces the summary (keep it to a few lines: the engine, the types it uses, what works). write replaces everything. With shared repositories (several may be set; the first is the default): repo compares this game's notes and lists with each, games lists the games one has, download fetches them (a file that differs here is kept unless overwrite), upload opens a pull request with the ones that differ (ask the user first: it is public).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "read",
+              "append",
+              "summary",
+              "write",
+              "repo",
+              "games",
+              "download",
+              "upload"
+            ],
+            "description": ""
+          },
+          "text": {
+            "type": "string",
+            "description": "Markdown for append, summary or write."
+          },
+          "section": {
+            "type": "string",
+            "description": "read: only this section, by its title."
+          },
+          "files": {
+            "type": "string",
+            "description": "download / upload: paths in the pack, comma-separated (notes.md, watch/<name>.json, pointers/<name>.txt); default all."
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "download: replace files that differ here."
+          },
+          "message": {
+            "type": "string",
+            "description": "upload: the pull request's title."
+          },
+          "repo": {
+            "type": "string",
+            "description": "Which shared repository (owner/name); default the first. repo without it compares with every one."
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": [
+          "files"
+        ]
+      }
+    },
+    {
       "name": "find_writes",
       "description": "Watches an address with a hardware breakpoint for some seconds (the game must change the value meanwhile, so ask the user to) and answers the instructions that wrote (or accessed) it, with how often, the effective address and where it was called from. Without address, shows the last watch again.",
       "inputSchema": {

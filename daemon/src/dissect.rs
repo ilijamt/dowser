@@ -19,6 +19,22 @@ pub enum FieldType {
     Value(ValueType),
 }
 
+/// Written as its name (`pointer`, `int32`, ...), so the derived schema would not fit.
+impl utoipa::PartialSchema for FieldType {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        let names = std::iter::once("pointer").chain(VALUE_TYPES.iter().map(|(_, n)| *n));
+        utoipa::openapi::ObjectBuilder::new()
+            .schema_type(utoipa::openapi::schema::Type::String)
+            .enum_values(Some(names))
+            .description(Some(
+                "A field's type: one of dowser's value types (not `all`), or a pointer.",
+            ))
+            .into()
+    }
+}
+
+impl utoipa::ToSchema for FieldType {}
+
 const VALUE_TYPES: [(ValueType, &str); 14] = [
     (ValueType::Int8, "int8"),
     (ValueType::Uint8, "uint8"),

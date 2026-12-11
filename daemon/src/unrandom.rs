@@ -68,7 +68,7 @@ impl Conv {
 }
 
 /// Where a target comes from: its `kind` in the API.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
     /// Unity's and .NET's generators: IL2CPP methods.
@@ -413,7 +413,7 @@ pub fn target(id: &str) -> Option<&'static Target> {
 }
 
 /// How the value is chosen.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     /// A fixed position in each call's range.
@@ -424,7 +424,7 @@ pub enum Mode {
 }
 
 /// The value every hook returns.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Setting {
     pub mode: Mode,
     /// 0 (lowest) to 1 (highest).

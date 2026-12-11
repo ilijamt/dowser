@@ -13,7 +13,7 @@ use crate::pointers::Phase;
 use crate::scan::{Ctx, ScanError};
 
 /// What a search tab's job does with a results file instead of scanning.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum FileOp {
     Save,
@@ -87,7 +87,7 @@ impl Job {
 }
 
 /// The running job, as status shows it.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct JobStatus {
     /// Numbers jobs, so a Stop names the one it means (`POST /api/stop {id}`).
     pub id: u64,
@@ -110,7 +110,7 @@ pub struct JobStatus {
 }
 
 /// How a job ended, kept with what it worked on (a search tab, a pointer tab).
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Outcome {
     pub error: Option<String>,

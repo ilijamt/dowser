@@ -48,7 +48,26 @@ fn saved(e: &Arc<Engine>, a: &Args) -> Out {
         ("delete", _) => e.delete_saved_file(kind, &name).map(|()| "Deleted.".into()),
         ("save", Kind::Watch) => e.save_watch(&name).map(|()| "Saved.".into()),
         ("save", Kind::Pointers) => e.save_pointers(tab, &name).map(|()| "Saved.".into()),
-        ("load", Kind::Watch) => e.load_watch(&name).map(|n| format!("Loaded {n} entries.")),
+        ("load", Kind::Watch) => {
+            let n = e.load_watch(&name)?;
+            let lost = e
+                .watch_list()
+                .iter()
+                .filter(|i| i.address.is_none())
+                .count();
+            let n = if n == 1 {
+                "1 entry".into()
+            } else {
+                format!("{n} entries")
+            };
+            Ok(match lost {
+                0 => format!("Loaded {n}; all resolve now."),
+                _ => format!(
+                    "Loaded {n}; {lost} do not resolve now (a module, pointer or \
+                     catcher on the way is missing)."
+                ),
+            })
+        }
         ("load", Kind::Pointers) => e.load_pointers(tab, &name).map(|()| "Loaded.".into()),
         ("save" | "load", Kind::Scans) => {
             if action == "save" {

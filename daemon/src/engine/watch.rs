@@ -135,7 +135,7 @@ impl State {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct WatchItem {
     pub id: u64,
     /// The resolved address; null when a module or pointer on the way is missing.
@@ -152,7 +152,7 @@ pub struct WatchItem {
     pub value: Option<String>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 pub struct WatchPatch {
     pub value: Option<String>,
     /// A new location: `base`, with `offsets` (kept when only `base` is given).

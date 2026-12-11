@@ -21,7 +21,7 @@ const MAX_PRESETS: usize = 64;
 const MAX_EDITS: usize = 256;
 const MAX_TEXT: usize = 1024;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct PresetEdit {
     /// A named path, as the browser writes it (`Class::field.field`, `$var.field`).
     pub path: String,
@@ -44,7 +44,7 @@ impl Named for Preset {
 }
 
 /// A preset as listed: its inputs are the `{name}` placeholders its edits use.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct PresetView {
     pub name: String,
     pub edits: Vec<PresetEdit>,
@@ -114,7 +114,7 @@ fn substitute(text: &str, f: impl Fn(&str) -> String) -> std::result::Result<Str
 }
 
 /// What applying one edit did: how many objects were written, or why it failed.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, utoipa::ToSchema)]
 pub struct Applied {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,7 +127,7 @@ pub struct Applied {
 }
 
 /// The last preset applied: the outcome of each edit done so far.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, utoipa::ToSchema)]
 pub struct PresetRun {
     pub name: String,
     pub running: bool,

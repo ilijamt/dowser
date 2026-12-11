@@ -82,7 +82,7 @@ impl Unrandom {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UnrandomView {
     pub mode: unrandom::Mode,
@@ -93,7 +93,7 @@ pub struct UnrandomView {
     pub unity_error: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct TargetView {
     pub id: &'static str,
     pub kind: Source,

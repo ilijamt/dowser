@@ -371,7 +371,12 @@ fn attach(e: &Arc<Engine>, a: &Args) -> Out {
         (None, None) => return Err(bad("give pid or name")),
     };
     let (pid, name) = e.attach(pid)?;
-    Ok(format!("Attached to {name} (pid {pid})."))
+    let mut out = format!("Attached to {name} (pid {pid}).");
+    if e.features().has(Feature::Files) {
+        out.push('\n');
+        out.push_str(&super::knowledge::on_attach(e));
+    }
+    Ok(out)
 }
 
 fn scan_schema() -> Value {

@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::memory::Memory;
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct ProcInfo {
     pub pid: i32,
     pub name: String,

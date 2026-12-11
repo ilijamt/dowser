@@ -2,9 +2,9 @@ import { defineStore } from 'pinia'
 import { reactive, ref } from 'vue'
 import type { ScriptTemplate } from '../api'
 
-export type Tool = 'memory' | 'struct' | 'pointers' | 'trace' | 'speedhack' | 'unity' | 'assets' | 'unrandom'
+export type Tool = 'memory' | 'struct' | 'pointers' | 'trace' | 'speedhack' | 'unity' | 'assets' | 'unrandom' | 'knowledge'
 
-// The tool cards (memory viewer, structure dissector, pointer scan, find what writes, Unity classes, Unity assets, the unrandomizer) open on demand; a closed
+// The tool cards (memory viewer, structure dissector, pointer scan, find what writes, Unity classes, Unity assets, the unrandomizer, the knowledge base) open on demand; a closed
 // card stays mounted, so it keeps its state.
 export const useToolsStore = defineStore('tools', () => {
   const open = reactive<Record<Tool, boolean>>({
@@ -16,6 +16,7 @@ export const useToolsStore = defineStore('tools', () => {
     unity: false,
     assets: false,
     unrandom: false,
+    knowledge: false,
   })
   // A path another card asked the Unity browser to open; the Unity card takes it.
   const browse = ref<string | null>(null)

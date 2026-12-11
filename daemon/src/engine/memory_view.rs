@@ -12,7 +12,7 @@ use crate::memory::read_pages;
 /// Most bytes one request reads.
 pub const MAX_VIEW: usize = 64 << 10;
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct MemRegion {
     pub start: String,
     pub end: String,
@@ -21,7 +21,7 @@ pub struct MemRegion {
     pub path: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryView {
     /// The first byte's address.

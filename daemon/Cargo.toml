@@ -16,6 +16,9 @@ memchr = "2.8.3"
 moka = { version = "0.12.16", features = ["sync"] }
 rayon = "1.12.0"
 rmcp = { version = "3.13.0", default-features = false, features = ["server", "transport-streamable-http-server"], optional = true }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+sha1_smol = { version = "1.0.1", optional = true }
 roxmltree = { version = "0.21.2", default-features = false, features = ["std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
@@ -23,9 +26,13 @@ subtle = "2.6.1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"] }
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["fs", "cors", "limit", "set-header"] }
+utoipa = { version = "6", features = ["axum_extras", "preserve_order", "preserve_path_order", "non_strict_integers"] }
+utoipa-axum = "0.3.0"
 
 [features]
-default = ["debugger", "mcp"]
+default = ["debugger", "mcp", "repo"]
+# The shared knowledge repository (`--repo`): an HTTPS client for GitHub.
+repo = ["dep:ureq", "dep:rustls", "dep:sha1_smol"]
 # The MCP endpoint for AI agents (`/mcp`), still off at run time unless `--enable mcp`.
 mcp = ["dep:rmcp"]
 # Find what writes and pointer catchers: ptrace, code injection, the x86 encoder.
