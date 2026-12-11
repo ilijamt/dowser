@@ -4,7 +4,9 @@ A memory scanner for Linux games, made for the Steam Deck.
 
 The daemon, `dowserd`, runs on the Deck or any other x86-64 Linux machine. It scans the
 game's memory on every core and serves a web UI, which you open in a browser on another
-device. On the Deck, a Decky plugin starts and stops it and holds its settings.
+device. On the Deck, a Decky plugin starts and stops it. The Decky panel has the basics
+(enable, port, listen address, password); everything else is on the web UI's Settings
+screen.
 
 ## What it does
 
@@ -61,7 +63,7 @@ and `DOWSER_DATA` in the environment work as `--disable`, `--enable` and `--data
 
 ## AI agents (MCP)
 
-Switch on "AI agent access (MCP)" in the Decky panel (`dowserd --enable mcp`), then
+Switch on "AI agent access (MCP)" in dowser's Settings (`dowserd --enable mcp`), then
 connect an MCP client with the password as a Bearer token:
 
     claude mcp add --transport http dowser http://<deck>:8787/mcp --header "Authorization: Bearer <password>"
@@ -75,7 +77,8 @@ tool is listed in `docs/mcp-tools.json`.
 ## Docs
 
 - `docs/openapi.json`: the HTTP API.
-- `docs/dev/`: how the scanner, pointers, code injection and Unity IL2CPP support work.
+- `docs/dev/`: how the scanner, pointers, code injection, Unity IL2CPP support and
+  settings work.
 - `AGENTS.md`: rules for working on the code, for people and AI agents.
 
 ## License

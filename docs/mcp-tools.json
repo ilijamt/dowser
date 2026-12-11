@@ -42,7 +42,7 @@
     },
     {
       "name": "attach",
-      "description": "Attaches to a process by pid or by (part of its) name. Drops the results and the address list of the process attached before.",
+      "description": "Attaches to a process by pid or by (part of its) name. Drops the results and the address list of the process attached before; the process attached now is kept as it is (detach first to start over).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -931,7 +931,7 @@
     },
     {
       "name": "saved_lists",
-      "description": "Lists saved on the Deck for this game. kind watch: the address list (with its variables and scripts); pointers: a pointer tab's paths; scans: a search tab's results. action list, save, load (replaces what is there; never freezes), delete.",
+      "description": "Lists saved on the Deck for this game. kind watch: the address list (with its variables and scripts); pointers: a pointer tab's paths; scans: a search tab's results. action list, save, load (replaces what is there; never freezes), delete. saved_view shows a list without loading it.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -974,6 +974,41 @@
       },
       "annotations": {
         "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "dowser/needs": [
+          "files"
+        ]
+      }
+    },
+    {
+      "name": "saved_view",
+      "description": "Shows what is saved on the Deck for this game without loading anything: without name the lists of that kind, with name one list's contents (an address list's entries, variables, presets and scripts; a pointer list's paths; a saved scan's header).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "watch",
+              "pointers",
+              "scans"
+            ],
+            "description": ""
+          },
+          "name": {
+            "type": "string",
+            "description": "The list's name; left out, the names."
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
         "destructiveHint": false,
         "openWorldHint": false
       },

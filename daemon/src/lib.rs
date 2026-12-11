@@ -29,6 +29,7 @@ pub mod regs;
 #[cfg(feature = "debugger")]
 pub mod resolve;
 pub mod scan;
+pub mod settings;
 #[cfg(feature = "debugger")]
 pub mod speedhack;
 #[cfg(feature = "debugger")]

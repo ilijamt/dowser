@@ -1102,8 +1102,9 @@ impl Engine {
     pub fn shutdown(&self) {
         self.stop(None);
         // Longer than find what writes may take to let go of the game's threads (2 s), so
-        // the catchers' removal below can attach; shorter than the 5 s the plugin waits.
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        // the catchers' removal below can attach; well inside main's 3.5 s limit, which
+        // leaves the removal the rest.
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(2500);
         while self.lock().job.is_some() && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }

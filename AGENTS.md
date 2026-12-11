@@ -40,9 +40,10 @@ on another device.
 
 - The password and the repository token never appear in argv, logs or a GET response. Memory
   contents are never logged.
-- Every route that touches memory needs the password. Open mode keeps its `Origin` and `Host`
-  checks.
+- Every route that touches memory or settings needs the password. Open mode keeps its
+  `Origin` and `Host` checks.
 - The UI renders API strings as text, never as HTML.
+- No MCP tool changes settings.
 
 ## When the work is done
 
@@ -125,6 +126,8 @@ change spans several.
   Deck. Say so instead of claiming they work.
 - Only one tracer can attach to a process. Detach the plugin's dowserd from the game before
   `make deck-dev`.
+- The plugin validates nothing itself. It reads and changes settings only through
+  `dowserd settings`, so the panel and the web UI share one validator.
 - The MCP server instructions must stay under 2 KB. Claude Code keeps only the first 2 KB, and
   a test checks the size.
 - pnpm enforces a minimum release age. Widen a version range instead of adding an exclusion.
@@ -142,6 +145,7 @@ change spans several.
 | locations, pointer map and scan, variables, saved lists | `docs/dev/pointers.md` |
 | ptrace, find what writes, catchers, scripts, speedhack, unrandomizer | `docs/dev/code-injection.md` |
 | IL2CPP layouts, named paths, dictionaries, copies, Photon Quantum | `docs/dev/unity-il2cpp.md` |
+| the settings file, restart, auth, open mode | `docs/dev/settings-and-security.md` |
 
 ## Changing this file
 

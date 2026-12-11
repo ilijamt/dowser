@@ -61,33 +61,29 @@ fn tools() -> impl Iterator<Item = &'static ToolDef> {
     all.into_iter().flatten()
 }
 
-const INSTRUCTIONS: &str = "dowser scans and edits the memory of a game running on a Steam Deck.
-Addresses are hex strings (0x7f12a0); `Module.dll+0x1a2` is static and survives restarts; \
-`$name` is a variable; `Class::field.sub[0]` is a Unity named path.
-Knowledge: attach shows the summary of this game's notes, their section titles (knowledge \
-read for the details) and its saved lists, when there are any; use them first (saved_lists load, then check the entries resolve). Notes marked as written for \
-another version may be off. When something works (a value's path, a catcher, a variable), \
-knowledge append a `## ` section on it (and keep the summary short and current) and save the address list, so the next session starts \
-there.
+const INSTRUCTIONS: &str = "dowser scans and edits the memory of a game on a Steam Deck.
+Addresses are hex (0x7f12a0); `Module.dll+0x1a2` is static and survives restarts; `$name` \
+is a variable; `Class::field.sub[0]` is a Unity named path.
+Knowledge: attach shows this game's notes summary, section titles (knowledge read for one) \
+and saved lists. Use them first: saved_view shows a list, saved_lists load loads it. Notes \
+for another game version may be off. When something works, knowledge append a `## ` section \
+on it and save the address list, so the next session starts there.
 Finding a value:
-1. processes, then attach (by pid or name).
-2. scan with the value the game shows (type int32 unless it is a decimal: float32; Photon \
-Quantum games keep many numbers as `fixed`). Unknown value: op `any`, then changed / unchanged \
-/ increased / decreased after changing it in the game.
-3. Change the value in the game, scan again with the new value (the same tab narrows its \
-results). Repeat until a handful are left. Several left with the same value are often copies: \
-write one and see whether the game uses it.
+1. processes, then attach (pid or name).
+2. scan for the value the game shows (int32, float32 for decimals; Photon Quantum games use \
+`fixed`). Unknown value: op `any`, then changed / unchanged / increased / decreased.
+3. Change it in the game and scan again in the same tab until a few are left. Several with \
+the same value are often copies: write one and see if the game uses it.
 4. address_list add it, then write or freeze it there.
-Surviving restarts: a result shown as `Module+0x..` already does. Otherwise pointers scan on \
-its address, ask the user to restart the game, attach again, pointers rescan with the new \
-address; repeat until few paths are left, and add one to the address list. When no path \
-survives, find_writes shows the instruction that writes it; a catcher there (if offered) \
+Surviving restarts: `Module+0x..` results already do. Else pointers scan its address, ask \
+the user to restart the game, attach, pointers rescan with the new address until few paths \
+are left. If none survives, find_writes shows the instruction writing it; a catcher there \
 keeps the object's address in a variable.
-Unity IL2CPP games: unity_classes / unity_class / unity_browse reach values by name, which \
-survives game updates; prefer named paths over raw addresses there.
-One job (scan, pointer scan, find_writes) runs at a time; tools that start one wait for it \
-(`wait` seconds) and say when it still runs: then call job wait. Errors start with a code \
-(busy, not_attached, bad_request, ...). Ask the user before writes that could break a save.";
+Unity IL2CPP: unity_classes / unity_class / unity_browse reach values by name, which survives \
+game updates; prefer named paths there.
+One job (scan, pointer scan, find_writes) runs at a time; tools starting one wait `wait` \
+seconds and say if it still runs: then job wait. Errors start with a code (busy, \
+not_attached, bad_request, ...). Ask the user before writes that could break a save.";
 
 /// The MCP service for `/mcp`: stateless, plain JSON answers.
 pub fn service(engine: Arc<Engine>) -> StreamableHttpService<Server, NeverSessionManager> {

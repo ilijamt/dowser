@@ -32,15 +32,13 @@ web:
 plugin-ui:
 	cd plugin && pnpm install --frozen-lockfile && pnpm build
 
-# Decky plugin zip: bin/dowserd (static linux/amd64), dist/index.js (QAM), dist/web (UI),
-# hidden.txt (the default hidden processes, for the panel).
+# Decky plugin zip: bin/dowserd (static linux/amd64), dist/index.js (QAM), dist/web (UI).
 plugin: daemon-linux web plugin-ui
 	rm -rf build/dowser && mkdir -p build/dowser/dist
 	cp -R plugin/bin build/dowser/bin
 	cp plugin/dist/index.js build/dowser/dist/
 	cp -R dist/web build/dowser/dist/web
 	cp plugin/main.py plugin/plugin.json plugin/package.json README.md LICENSE build/dowser/
-	cp daemon/src/hidden.txt build/dowser/
 	cd build && rm -f dowser.zip && zip -qr dowser.zip dowser
 	@echo "build/dowser.zip"
 
@@ -51,6 +49,8 @@ typecheck:
 test: typecheck
 	cargo test
 	cargo test --no-default-features
+	# The plugin's tests run this build's `dowserd settings`.
+	cargo build
 	cd plugin && python3 -m unittest discover -s tests
 
 # Rewrites the generated docs (docs/mcp-tools.json, docs/openapi.json); `make test` fails while they are out

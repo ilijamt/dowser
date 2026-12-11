@@ -35,3 +35,8 @@ impl Host for NoHost {
 pub fn host(_opts: HostOptions) -> Arc<dyn Host> {
     Arc::new(NoHost)
 }
+
+/// The running executable, for restarting it.
+pub fn self_exe() -> std::path::PathBuf {
+    std::env::current_exe().unwrap_or_default()
+}

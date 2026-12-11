@@ -39,7 +39,8 @@ pub(super) const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "attach",
         description: "Attaches to a process by pid or by (part of its) name. Drops the \
-            results and the address list of the process attached before.",
+            results and the address list of the process attached before; the process \
+            attached now is kept as it is (detach first to start over).",
         schema: || {
             schema(
                 &[
@@ -370,8 +371,27 @@ fn attach(e: &Arc<Engine>, a: &Args) -> Out {
         }
         (None, None) => return Err(bad("give pid or name")),
     };
-    let (pid, name) = e.attach(pid)?;
-    let mut out = format!("Attached to {name} (pid {pid}).");
+    // Attaching again would drop the session (results, address list, variables), and
+    // an agent asks for its game by name without knowing whether it is attached.
+    let current = e.status().process.filter(|p| p.pid == pid && p.alive);
+    let mut out = match current {
+        Some(p) => format!(
+            "Already attached to {} (pid {}); results and the address list ({}{}) are kept.",
+            p.name,
+            p.pid,
+            match e.watch_list().len() {
+                1 => "1 entry".to_string(),
+                n => format!("{n} entries"),
+            },
+            e.watch_source()
+                .map(|s| format!(", from saved list {s:?}"))
+                .unwrap_or_default()
+        ),
+        None => {
+            let (pid, name) = e.attach(pid)?;
+            format!("Attached to {name} (pid {pid}).")
+        }
+    };
     if e.features().has(Feature::Files) {
         out.push('\n');
         out.push_str(&super::knowledge::on_attach(e));
@@ -598,6 +618,9 @@ fn list_text(e: &Engine) -> String {
         return "The address list is empty.".into();
     }
     let mut lines = Vec::new();
+    if let Some(s) = e.watch_source() {
+        lines.push(format!("Loaded from or last saved as saved list {s:?}."));
+    }
     for w in &entries {
         let mut expr = w.base.clone();
         if !w.offsets.is_empty() {

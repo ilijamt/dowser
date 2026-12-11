@@ -217,6 +217,7 @@ mod scan;
 #[cfg(feature = "debugger")]
 mod scripts;
 mod security;
+mod settings;
 #[cfg(feature = "debugger")]
 mod speedhack;
 #[cfg(feature = "debugger")]

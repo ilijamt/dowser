@@ -103,7 +103,8 @@ pub struct BrowseView {
     pub engine: Option<&'static str>,
 }
 
-/// `POST /api/unity/browse`: writes the number a path leads to.
+/// `POST /api/unity/browse`: writes the number a path leads to (an engine's fixed-point
+/// number as a decimal, its boolean as `false` or `true`).
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct BrowseEdit {
     pub path: String,
@@ -443,6 +444,9 @@ impl Engine {
         let w = self.walk_path(&e.path, own)?;
         let (mem, il) = (&*w.mem, &w.u.il);
         if il.held_at(mem, w.slot) != Held::Value {
+            if let Some(r) = self.engine_value_write(&w, e, own) {
+                return r;
+            }
             return Err(Error::BadRequest(
                 "only numbers and enums can be written; open the object to change its fields"
                     .into(),
@@ -489,6 +493,59 @@ impl Engine {
             Ok(plans)
         })?;
         Ok(Edited { changed, previous })
+    }
+
+    /// A write to an engine's fixed-point number or boolean as the browser shows it (`97.5`,
+    /// `true`), so a preset or an agent need not know the engine's raw integer: written
+    /// through the engine's steps (`.RawValue`), the previous value given back the same way.
+    fn engine_value_write(
+        &self,
+        w: &Walked,
+        e: &BrowseEdit,
+        own: Option<Job>,
+    ) -> Option<Result<Edited>> {
+        let assets = self.assets(&*w.mem, &w.u, own).ok()?;
+        let type_name = w.u.il.type_of(&*w.mem, w.slot.ty).0;
+        let at = |steps: &str, value: String| BrowseEdit {
+            path: format!("{}{steps}", e.path),
+            value,
+            copies: e.copies,
+        };
+        let v = e.value.trim();
+        if let Some(fx) = assets.fixed(&type_name) {
+            let raw = match v.parse::<f64>() {
+                Ok(f) if f.is_finite() => (f * 2f64.powi(fx.bits as i32)).round(),
+                _ => return Some(Err(Error::BadRequest(format!("{v:?} is not a number")))),
+            };
+            if raw < i64::MIN as f64 || raw >= i64::MAX as f64 {
+                return Some(Err(Error::BadRequest(format!("{v} is out of range"))));
+            }
+            let r = self.browse_write(&at(fx.steps, (raw as i64).to_string()), own);
+            return Some(r.map(|mut d| {
+                d.previous = d
+                    .previous
+                    .and_then(|p| p.parse::<i64>().ok())
+                    .map(|p| fixed_text(p, fx.bits));
+                d
+            }));
+        }
+        let steps = assets.boolean(&type_name)?;
+        let raw = match v.to_ascii_lowercase().as_str() {
+            "false" | "0" => "0",
+            "true" | "1" => "1",
+            _ => {
+                return Some(Err(Error::BadRequest(format!(
+                    "{v:?} is not true or false"
+                ))));
+            }
+        };
+        let r = self.browse_write(&at(steps, raw.into()), own);
+        Some(r.map(|mut d| {
+            d.previous = d
+                .previous
+                .map(|p| (if p == "0" { "false" } else { "true" }).into());
+            d
+        }))
     }
 
     /// How many objects an edit with `copies` would write for what a path leads to: the

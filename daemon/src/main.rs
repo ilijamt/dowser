@@ -1,21 +1,32 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use dowserd::api;
 use dowserd::engine::{Config, Engine};
 use dowserd::features::{Feature, Features};
 use dowserd::platform::{self, HostOptions};
 use dowserd::process::default_hidden;
+use dowserd::settings::{self, Env, Launch, Settings, Store};
 
 /// Memory scanner daemon for the Steam Deck, driven over HTTP.
 ///
-/// The password comes from DOWSER_PASSWORD, never from argv: argv is visible to every
-/// user in `ps`.
+/// The password comes from DOWSER_PASSWORD (or the settings file), never from argv: argv
+/// is visible to every user in `ps`.
 #[derive(Parser, Debug)]
-#[command(version)]
+#[command(version, args_conflicts_with_subcommands = true)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// The settings file (the Decky plugin's): port, listen address, password, threads,
+    /// features, repositories and hidden processes come from it instead of the flags and
+    /// environment, and the web UI can change it (the daemon then restarts itself).
+    #[arg(long, conflicts_with_all = ["listen", "uid", "workers", "no_auth", "hide", "enable", "repo"])]
+    settings: Option<PathBuf>,
+
     /// Address to listen on.
     #[arg(long, default_value = "0.0.0.0:8787")]
     listen: SocketAddr,
@@ -69,6 +80,86 @@ struct Args {
     repo: Vec<String>,
 }
 
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Reads or changes a settings file without a running daemon (the Decky panel's way
+    /// to it). Prints the settings as JSON, with the password but never the upload token;
+    /// a refused change prints `{"error": ...}` and exits with 1.
+    Settings {
+        #[command(subcommand)]
+        op: SettingsOp,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SettingsOp {
+    /// Prints the settings (creating the file, with a new password, on first use).
+    Get(SettingsFile),
+    /// Applies a JSON object of changes read from stdin, all or nothing; the output adds
+    /// `restart`: whether a running daemon must restart to apply them.
+    Set(SettingsFile),
+    /// Saves a new random password.
+    GeneratePassword(SettingsFile),
+}
+
+#[derive(clap::Args, Debug)]
+struct SettingsFile {
+    #[arg(long)]
+    settings: PathBuf,
+}
+
+/// A change `dowserd settings` makes to the loaded file.
+type Change = Box<dyn FnOnce(&mut Settings) -> Result<(), String>>;
+
+/// `dowserd settings ...`: the output, and the exit code.
+fn settings_command(op: SettingsOp, stdin: impl std::io::Read) -> (serde_json::Value, u8) {
+    let env = Env::current();
+    let fail = |code, msg: String| (serde_json::json!({ "error": msg }), code);
+    let (path, change): (_, Option<Change>) = match op {
+        SettingsOp::Get(f) => (f.settings, None),
+        SettingsOp::Set(f) => {
+            let patch: serde_json::Map<String, serde_json::Value> =
+                match serde_json::from_reader(stdin) {
+                    Ok(p) => p,
+                    Err(e) => return fail(1, format!("not a JSON object: {e}")),
+                };
+            let env = env.clone();
+            (
+                f.settings,
+                Some(Box::new(move |s: &mut Settings| {
+                    s.patch(patch.iter().map(|(k, v)| (k.as_str(), v)), &env)
+                })),
+            )
+        }
+        SettingsOp::GeneratePassword(f) => match settings::new_password() {
+            Ok(p) => (
+                f.settings,
+                Some(Box::new(move |s: &mut Settings| {
+                    s.password = p;
+                    Ok(())
+                })),
+            ),
+            Err(e) => return fail(2, e.to_string()),
+        },
+    };
+    let mut s = match Settings::load(&path, &env) {
+        Ok(s) => s,
+        Err(e) => return fail(2, format!("{}: {e}", path.display())),
+    };
+    let before = s.launch();
+    if let Some(change) = change {
+        if let Err(e) = change(&mut s) {
+            return fail(1, e);
+        }
+        if let Err(e) = s.save(&path) {
+            return fail(2, format!("{}: {e}", path.display()));
+        }
+    }
+    let mut out = s.panel(&env);
+    out.insert("restart".into(), (s.launch() != before).into());
+    (out.into(), 0)
+}
+
 /// Matches the Decky plugin layout: bin/dowserd next to dist/web.
 fn default_web_dir(exe: &Path) -> PathBuf {
     exe.parent()
@@ -78,16 +169,40 @@ fn default_web_dir(exe: &Path) -> PathBuf {
         .join("web")
 }
 
+/// How long dowserd gives itself to let go of the game when it stops or restarts.
+const SHUTDOWN_LIMIT: std::time::Duration = std::time::Duration::from_millis(3500);
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
-
-    let password = std::env::var("DOWSER_PASSWORD").unwrap_or_default();
-    if password.is_empty() && !args.no_auth {
-        eprintln!("dowserd: DOWSER_PASSWORD is not set (or pass --no-auth)");
-        return ExitCode::from(2);
+    if let Some(Command::Settings { op }) = args.command {
+        let (out, code) = settings_command(op, std::io::stdin().lock());
+        println!("{out}");
+        return ExitCode::from(code);
     }
-    let password = (!args.no_auth).then_some(password.as_str());
+
+    let (launch, store) = match &args.settings {
+        Some(path) => match Settings::load(path, &Env::current()) {
+            Ok(s) => {
+                let launch = s.launch();
+                let store = Arc::new(Store::new(path.clone(), launch.clone()));
+                (launch, Some(store))
+            }
+            Err(e) => {
+                eprintln!("dowserd: settings {}: {e}", path.display());
+                return ExitCode::from(2);
+            }
+        },
+        None => match launch_from_args(&args) {
+            Ok(l) => (l, None),
+            Err(e) => {
+                eprintln!("dowserd: {e}");
+                return ExitCode::from(2);
+            }
+        },
+    };
+    let password = launch.password.as_deref();
+    let no_auth = password.is_none();
 
     let web = args.web.unwrap_or_else(|| {
         let exe = std::env::current_exe().unwrap_or_default();
@@ -99,24 +214,25 @@ async fn main() -> ExitCode {
         eprintln!("dowserd: no UI at {}; serving the API only", web.display());
         None
     };
-    let workers = args
+    let workers = launch
         .workers
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-    let uid = u32::try_from(args.uid).ok();
+    let uid = launch.uid;
 
     let mut disabled = args.disable.clone();
+    disabled.extend(&launch.disable);
     // Without a platform `Tracee` the UI should not offer them (tests still drive them
     // through the fake memory).
     if !platform::CAPS.debugger() {
         disabled.extend(Feature::DEBUGGER);
     }
-    let mut enable = args.enable.clone();
+    let mut enable = launch.enable.clone();
     enable.retain(|&f| f != Feature::Repo);
     #[cfg(feature = "repo")]
     let mut remotes = Vec::new();
     #[cfg(feature = "repo")]
-    for spec in args.repo.iter().filter(|s| !s.trim().is_empty()) {
-        let token = std::env::var("DOWSER_REPO_TOKEN").ok();
+    for spec in launch.repos.iter().filter(|s| !s.trim().is_empty()) {
+        let token = launch.repo_token.clone();
         match dowserd::knowledge::repo::Remote::parse(spec, token) {
             Ok(r) => remotes.push(r),
             Err(e) => {
@@ -130,11 +246,11 @@ async fn main() -> ExitCode {
         enable.push(Feature::Repo);
     }
     #[cfg(not(feature = "repo"))]
-    if !args.repo.is_empty() {
+    if !launch.repos.is_empty() {
         eprintln!("dowserd: this build has no shared repository support; --repo ignored");
     }
     let features = Features::with(&enable, &disabled, args.data.is_some());
-    let hidden = match args.hide {
+    let hidden = match launch.hidden {
         Some(list) => list
             .iter()
             .map(|p| p.trim().to_ascii_lowercase())
@@ -159,23 +275,32 @@ async fn main() -> ExitCode {
         eprintln!("dowserd: --repo needs --data; shared repositories are off");
     }
     engine.start_freezer();
-    let router = api::router(engine.clone(), password, web.as_deref());
+    let router = api::router_with(engine.clone(), password, web.as_deref(), store.clone());
 
-    let listener = match tokio::net::TcpListener::bind(args.listen).await {
+    let listener = match tokio::net::TcpListener::bind(launch.listen).await {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("dowserd: listening on {}: {e}", args.listen);
+            eprintln!("dowserd: listening on {}: {e}", launch.listen);
             return ExitCode::FAILURE;
         }
     };
     eprintln!(
         "dowserd {} listening on {} (uid {}, {workers} scan threads, features: {}{})",
         env!("CARGO_PKG_VERSION"),
-        args.listen,
+        launch.listen,
         uid.map_or("all".into(), |u| u.to_string()),
         features.names().join(","),
-        if args.no_auth { ", NO PASSWORD" } else { "" },
+        if no_auth { ", NO PASSWORD" } else { "" },
     );
+    let restart = async {
+        match &store {
+            Some(s) => s.restart_requested().await,
+            None => std::future::pending().await,
+        }
+        // Lets the answer that asked for it reach the client first.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    };
+    let mut restarting = false;
     let code = tokio::select! {
         r = api::serve(listener, router) => {
             if let Err(e) = &r {
@@ -190,11 +315,70 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        () = restart => {
+            restarting = true;
+            ExitCode::SUCCESS
+        }
     };
+    // Whatever holds the release up, the process ends (or restarts) before the plugin's
+    // 4 s wait and Decky's 5 s limit, past which Decky kills the plugin and can leave the
+    // Steam UI waiting. Exiting is no worse than that SIGKILL: the kernel detaches any
+    // ptrace session.
+    std::thread::spawn(move || {
+        std::thread::sleep(SHUTDOWN_LIMIT);
+        eprintln!(
+            "dowserd: letting go of the game took longer than {} s; {}",
+            SHUTDOWN_LIMIT.as_secs_f32(),
+            if restarting {
+                "restarting anyway"
+            } else {
+                "exiting anyway"
+            }
+        );
+        if restarting {
+            let e = platform::reexec();
+            eprintln!("dowserd: cannot restart: {e}");
+        }
+        std::process::exit(1);
+    });
+    let started = std::time::Instant::now();
     // Also on an error: the game must not keep our hooks or stay paused.
     let _ = tokio::task::spawn_blocking(move || engine.shutdown()).await;
+    if started.elapsed() > std::time::Duration::from_secs(1) {
+        eprintln!(
+            "dowserd: letting go of the game took {} ms",
+            started.elapsed().as_millis()
+        );
+    }
+    if restarting {
+        eprintln!("dowserd: restarting with the new settings");
+        let e = platform::reexec();
+        eprintln!("dowserd: cannot restart: {e}");
+        return ExitCode::FAILURE;
+    }
     eprintln!("dowserd: stopped");
-    code
+    // Not a return: dropping the runtime waits for every blocking task, and one stuck in a
+    // request would keep the process alive past the plugin's wait (2026-12-11 on the Deck).
+    std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 })
+}
+
+/// The configuration from the flags and environment, without `--settings`.
+fn launch_from_args(args: &Args) -> Result<Launch, String> {
+    let password = std::env::var("DOWSER_PASSWORD").unwrap_or_default();
+    if password.is_empty() && !args.no_auth {
+        return Err("DOWSER_PASSWORD is not set (or pass --no-auth)".into());
+    }
+    Ok(Launch {
+        listen: args.listen,
+        password: (!args.no_auth).then_some(password),
+        uid: u32::try_from(args.uid).ok(),
+        workers: args.workers,
+        hidden: args.hide.clone(),
+        disable: Vec::new(),
+        enable: args.enable.clone(),
+        repos: args.repo.clone(),
+        repo_token: std::env::var("DOWSER_REPO_TOKEN").ok(),
+    })
 }
 
 #[cfg(test)]
@@ -222,6 +406,79 @@ mod tests {
         let args = Args::try_parse_from(["dowserd", "--hide", ""]).unwrap();
         assert!(args.hide.is_some());
         assert!(Args::try_parse_from(["dowserd"]).unwrap().hide.is_none());
+    }
+
+    #[test]
+    fn settings_replaces_the_flags_it_covers() {
+        let args =
+            Args::try_parse_from(["dowserd", "--settings", "/s.json", "--data", "/d"]).unwrap();
+        assert_eq!(args.settings.unwrap(), PathBuf::from("/s.json"));
+        for extra in [
+            &["--listen", "127.0.0.1:1"][..],
+            &["--no-auth"],
+            &["--uid", "1"],
+            &["--repo", "a/b"],
+        ] {
+            let mut argv = vec!["dowserd", "--settings", "/s.json"];
+            argv.extend(extra);
+            assert!(Args::try_parse_from(argv).is_err(), "{extra:?}");
+        }
+    }
+
+    fn file(name: &str) -> SettingsFile {
+        let dir = std::env::temp_dir().join(format!("dowser-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        SettingsFile {
+            settings: dir.join("settings.json"),
+        }
+    }
+
+    #[test]
+    fn settings_command_reads_and_changes_the_file() {
+        let f = file("cmd");
+        let path = f.settings.clone();
+        let (out, code) = settings_command(SettingsOp::Get(f), std::io::empty());
+        assert_eq!(code, 0);
+        let pw = out["password"].as_str().unwrap().to_string();
+        assert_eq!(pw.len(), 16);
+        assert!(out.get("repo_token").is_none());
+        assert_eq!(out["restart"], false);
+
+        let set = |json: &str| {
+            let f = SettingsFile {
+                settings: path.clone(),
+            };
+            settings_command(SettingsOp::Set(f), json.as_bytes())
+        };
+        let (out, code) = set(r#"{"enabled": true, "repo_token": "ghp_secret"}"#);
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(out["enabled"], true);
+        assert_eq!(out["repo_token_set"], true);
+        assert_eq!(
+            out["restart"], true,
+            "the token goes to the default repository"
+        );
+        assert!(!out.to_string().contains("ghp_secret"));
+        let (out, code) = set(r#"{"port": 80, "workers": 0}"#);
+        assert_eq!(code, 1);
+        let e = out["error"].as_str().unwrap();
+        assert!(e.contains("port:") && e.contains("workers:"), "{e}");
+        let (out, code) = set(r#"{"port": 9000}"#);
+        assert_eq!(
+            (code, &out["port"], &out["restart"]),
+            (0, &9000.into(), &true.into())
+        );
+        let (out, code) = set("[1]");
+        assert_eq!(code, 1, "{out}");
+
+        let f = SettingsFile {
+            settings: path.clone(),
+        };
+        let (out, code) = settings_command(SettingsOp::GeneratePassword(f), std::io::empty());
+        assert_eq!(code, 0);
+        assert_ne!(out["password"], pw.as_str());
+        assert_eq!(out["restart"], true);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

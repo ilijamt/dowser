@@ -130,13 +130,10 @@ async fn needs_the_password() {
         )
         .await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert!(
-        v["result"]["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("Finding a value"),
-        "{v}"
-    );
+    let text = v["result"]["instructions"].as_str().unwrap();
+    assert!(text.contains("Finding a value"), "{v}");
+    // Claude Code keeps only the first 2 KB of a server's instructions.
+    assert!(text.len() < 2048, "{} bytes", text.len());
 }
 
 #[tokio::test]
@@ -196,6 +193,72 @@ async fn tools_follow_the_features() {
 }
 
 #[tokio::test]
+async fn saved_view_shows_a_list_without_loading_it() {
+    let dir = TempDir::new("mcp-saved-view");
+    let t = setup_mcp_data(&[Feature::Mcp], &[], Some(&dir));
+    t.ok("attach", json!({"pid": 42})).await;
+    t.ok(
+        "address_list",
+        json!({"ops": [
+            {"op": "add", "base": "0x10040", "type": "int32", "label": "HP", "group": "Player"},
+            {"op": "var", "name": "hub", "base": "0x10000"}
+        ]}),
+    )
+    .await;
+    t.ok(
+        "saved_lists",
+        json!({"kind": "watch", "action": "save", "name": "run"}),
+    )
+    .await;
+    t.ok(
+        "address_list",
+        json!({"ops": [{"op": "add", "base": "0x10044", "type": "int32", "label": "Gold"}]}),
+    )
+    .await;
+    let text = t.ok("saved_view", json!({"kind": "watch"})).await;
+    assert!(text.contains("run"), "{text}");
+    let text = t
+        .ok("saved_view", json!({"kind": "watch", "name": "run"}))
+        .await;
+    assert!(
+        text.starts_with("run: 1 entry in 1 group (Player), 1 variable"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\nVariables: $hub"),
+        "on a line of its own: {text}"
+    );
+    assert!(text.contains("HP") && text.contains("0x10040"), "{text}");
+    assert!(
+        !text.contains("Gold"),
+        "the saved list, not the live one: {text}"
+    );
+    let text = t.ok("address_list", json!({})).await;
+    assert!(text.contains("Gold"), "nothing loaded: {text}");
+    assert!(text.contains("last saved as saved list \"run\""), "{text}");
+    let text = t.ok("attach", json!({"pid": 42})).await;
+    assert!(
+        text.contains("(2 entries, from saved list \"run\")"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn attaching_again_keeps_the_session() {
+    let t = setup_mcp_data(&[Feature::Mcp], &[], None);
+    t.ok("attach", json!({"pid": 42})).await;
+    t.ok(
+        "address_list",
+        json!({"ops": [{"op": "add", "base": "0x10040", "type": "int32", "label": "HP"}]}),
+    )
+    .await;
+    let text = t.ok("attach", json!({"name": "game"})).await;
+    assert!(text.starts_with("Already attached"), "{text}");
+    let text = t.ok("address_list", json!({})).await;
+    assert!(text.contains("HP"), "the entry is kept: {text}");
+}
+
+#[tokio::test]
 async fn knowledge_carries_over_to_the_next_session() {
     let dir = TempDir::new("mcp-knowledge");
     let t = setup_mcp_data(&[Feature::Mcp], &[], Some(&dir));
@@ -219,7 +282,10 @@ async fn knowledge_carries_over_to_the_next_session() {
     .await;
     t.ok(
         "address_list",
-        json!({"ops": [{"op": "add", "base": "0x10040", "type": "int32", "label": "HP"}]}),
+        json!({"ops": [
+            {"op": "add", "base": "0x10040", "type": "int32", "label": "HP", "group": "Player"},
+            {"op": "var", "name": "hub", "base": "0x10000"}
+        ]}),
     )
     .await;
     t.ok(

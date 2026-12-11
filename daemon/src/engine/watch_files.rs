@@ -188,7 +188,14 @@ impl Engine {
             serde_json::to_writer_pretty(&mut *w, &file)?;
             writeln!(w)
         })
-        .map_err(|e| Error::Failed(format!("saving {name:?}: {e}")))
+        .map_err(|e| Error::Failed(format!("saving {name:?}: {e}")))?;
+        self.lock().list.source = Some(name.to_string());
+        Ok(())
+    }
+
+    /// The saved list the address list was last loaded from or saved as.
+    pub fn watch_source(&self) -> Option<String> {
+        self.lock().list.source.clone()
     }
 
     /// Replaces the watch list with the saved list `name`. Freezes are not restored:
@@ -223,6 +230,7 @@ impl Engine {
                 frozen: None,
             })?;
         }
+        list.source = Some(name.to_string());
         st.list = list;
         Ok(n)
     }

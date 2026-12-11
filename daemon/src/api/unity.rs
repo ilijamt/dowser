@@ -349,7 +349,9 @@ async fn owners(
 
 /// Writes the number or enum a named path leads to.
 ///
-/// With `copies` the write also reaches every copy of the object holding it. `previous` is what it replaced, for Undo.
+/// An engine's fixed-point number (Photon Quantum's `FP`) takes the decimal as the browser
+/// shows it (`97.5`) and its boolean (`QBoolean`) `false` or `true`; both are written as the
+/// raw integer behind them, and `previous` is given back the same way. With `copies` the write also reaches every copy of the object holding it. `previous` is what it replaced, for Undo.
 #[utoipa::path(
     post,
     path = "/unity/browse",
