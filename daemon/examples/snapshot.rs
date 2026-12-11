@@ -10,7 +10,8 @@
 //! `cargo run --release --example snapshot -- <dir> [127.0.0.1:8790] [web dir]`; the
 //! environment may set `DOWSER_DISABLE` (features to switch off, as `--disable`),
 //! `DOWSER_ENABLE` (opt-in features, as `--enable`: `mcp`, `mcp-inject`) and
-//! `DOWSER_DATA` (a data folder, for saved lists).
+//! `DOWSER_DATA` (a data folder, for saved lists) and `DOWSER_REPO` (a shared knowledge
+//! repositories, comma-separated, as `--repo`, with `DOWSER_REPO_TOKEN`).
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -233,7 +234,22 @@ async fn main() -> io::Result<()> {
             })
             .collect()
     };
-    let (enabled, disabled) = (features("DOWSER_ENABLE"), features("DOWSER_DISABLE"));
+    #[cfg_attr(not(feature = "repo"), allow(unused_mut))]
+    let (mut enabled, disabled) = (features("DOWSER_ENABLE"), features("DOWSER_DISABLE"));
+    #[cfg(feature = "repo")]
+    let remotes: Vec<_> = std::env::var("DOWSER_REPO")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|spec| {
+            let token = std::env::var("DOWSER_REPO_TOKEN").ok();
+            dowserd::knowledge::repo::Remote::parse(spec, token).expect("DOWSER_REPO")
+        })
+        .collect();
+    #[cfg(feature = "repo")]
+    if !remotes.is_empty() {
+        enabled.push(Feature::Repo);
+    }
     let data = std::env::var_os("DOWSER_DATA").map(PathBuf::from);
     let config = dowserd::engine::Config {
         features: Features::with(&enabled, &disabled, data.is_some()),
@@ -241,6 +257,8 @@ async fn main() -> io::Result<()> {
         ..dowserd::engine::Config::with_workers(8)
     };
     let engine = dowserd::engine::Engine::new(Arc::new(SnapshotHost { name, mem }), config);
+    #[cfg(feature = "repo")]
+    engine.set_repos(remotes);
     let web = web.join("index.html").is_file().then_some(web);
     let router = dowserd::api::router(engine, None, web.as_deref());
     eprintln!(

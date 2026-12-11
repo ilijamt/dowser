@@ -11,6 +11,9 @@ pub enum Feature {
     Pointers,
     /// Saved address and pointer lists; needs `--data`.
     Files,
+    /// The shared knowledge repository: game packs downloaded and uploaded. On when
+    /// `--repo` names one (main enables it then).
+    Repo,
     /// Find what writes / accesses.
     Trace,
     /// Installing pointer catchers in the game's code.
@@ -33,10 +36,11 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 12] = [
+    pub const ALL: [Feature; 13] = [
         Feature::Memory,
         Feature::Pointers,
         Feature::Files,
+        Feature::Repo,
         Feature::Trace,
         Feature::Catchers,
         Feature::Scripts,
@@ -62,6 +66,7 @@ impl Feature {
         match self {
             Feature::Quantum => &[Feature::Unity],
             Feature::McpInject => &[Feature::Mcp],
+            Feature::Repo => &[Feature::Files],
             _ => &[],
         }
     }
@@ -75,15 +80,17 @@ impl Feature {
         Feature::Unrandomizer,
     ];
 
-    /// Off unless asked for (`--enable`): letting an AI agent drive the game is a choice.
+    /// Off unless asked for (`--enable`): letting an AI agent drive the game is a choice,
+    /// and `repo` needs a repository to talk to.
     fn opt_in(self) -> bool {
-        matches!(self, Feature::Mcp | Feature::McpInject)
+        matches!(self, Feature::Mcp | Feature::McpInject | Feature::Repo)
     }
 
     /// Whether this build has it.
     fn built(self) -> bool {
         match self {
             Feature::Mcp => return cfg!(feature = "mcp"),
+            Feature::Repo => return cfg!(feature = "repo"),
             Feature::McpInject => return cfg!(all(feature = "mcp", feature = "debugger")),
             _ => {}
         }

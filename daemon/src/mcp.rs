@@ -21,11 +21,12 @@ use crate::engine::{self, Engine};
 use crate::features::Feature;
 
 mod core;
-#[cfg(all(test, feature = "debugger"))]
+#[cfg(all(test, feature = "debugger", feature = "repo"))]
 mod doc;
 mod files;
 #[cfg(feature = "debugger")]
 mod inject;
+mod knowledge;
 mod memory;
 mod pointers;
 #[cfg(feature = "debugger")]
@@ -53,6 +54,7 @@ fn tools() -> impl Iterator<Item = &'static ToolDef> {
         pointers::TOOLS,
         unity::TOOLS,
         files::TOOLS,
+        knowledge::TOOLS,
     ];
     #[cfg(feature = "debugger")]
     all.extend([trace::TOOLS, inject::TOOLS]);
@@ -62,6 +64,11 @@ fn tools() -> impl Iterator<Item = &'static ToolDef> {
 const INSTRUCTIONS: &str = "dowser scans and edits the memory of a game running on a Steam Deck.
 Addresses are hex strings (0x7f12a0); `Module.dll+0x1a2` is static and survives restarts; \
 `$name` is a variable; `Class::field.sub[0]` is a Unity named path.
+Knowledge: attach shows the summary of this game's notes, their section titles (knowledge \
+read for the details) and its saved lists, when there are any; use them first (saved_lists load, then check the entries resolve). Notes marked as written for \
+another version may be off. When something works (a value's path, a catcher, a variable), \
+knowledge append a `## ` section on it (and keep the summary short and current) and save the address list, so the next session starts \
+there.
 Finding a value:
 1. processes, then attach (by pid or name).
 2. scan with the value the game shows (type int32 unless it is a decimal: float32; Photon \

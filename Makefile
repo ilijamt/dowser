@@ -53,10 +53,10 @@ test: typecheck
 	cargo test --no-default-features
 	cd plugin && python3 -m unittest discover -s tests
 
-# Rewrites the generated docs (docs/mcp-tools.json); `make test` fails while they are out
+# Rewrites the generated docs (docs/mcp-tools.json, docs/openapi.json); `make test` fails while they are out
 # of date.
 docs:
-	DOWSER_BLESS=1 cargo test --lib mcp::doc
+	DOWSER_BLESS=1 cargo test --lib -- mcp::doc api::openapi
 
 # Rust tests on Linux (native architecture), for the /proc code paths.
 test-linux:

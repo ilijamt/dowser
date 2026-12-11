@@ -81,7 +81,7 @@ impl PointerScan {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PointerStatus {
     pub id: u32,
@@ -100,7 +100,7 @@ pub struct PointerStatus {
     pub file: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct PathItem {
     pub base: String,
     pub offsets: Vec<String>,
@@ -109,7 +109,8 @@ pub struct PathItem {
     pub value: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = PathTarget)]
 pub struct Target {
     pub address: String,
     pub count: u64,
@@ -117,7 +118,7 @@ pub struct Target {
 
 /// Where a tab's paths lead: a page of the addresses (most paths first), and the paths
 /// counted.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct Targets {
     #[serde(flatten)]
     pub page: Page<Target>,
@@ -128,7 +129,7 @@ pub struct Targets {
 
 /// What a pointer rescan keeps: the paths that lead to an address (checked again every
 /// second for `seconds` when given), or to a value.
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(
     untagged,
     expecting = "give either the address the paths should lead to (and seconds to keep checking), or a numeric type and value"
@@ -138,14 +139,14 @@ pub enum RescanBy {
     Value(ByValue),
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ByAddress {
     pub address: String,
     pub seconds: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ByValue {
     #[serde(rename = "type")]

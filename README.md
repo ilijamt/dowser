@@ -22,6 +22,7 @@ device. On the Deck, a Decky plugin starts and stops it and holds its settings.
   unrandomizer.
 - Unity IL2CPP games: classes, fields and objects by name, named paths that survive game
   updates, a dictionary and list editor, edit presets, and Photon Quantum support.
+- Per-game notes and saved lists, shared through GitHub repositories.
 - An MCP endpoint for AI agents (opt-in).
 
 Optional features can be switched off with `dowserd --disable <list>`; the UI hides what
@@ -36,7 +37,7 @@ You need Rust (the version is pinned in `rust-toolchain.toml`), Node with pnpm, 
 | `make build` | daemon for the host, web UI into `dist/web`, QAM panel into `plugin/dist` |
 | `make daemon-linux` | static linux/amd64 daemon into `plugin/bin/dowserd`, built in Docker |
 | `make test` | Rust tests (also without default features), TypeScript checks, plugin unit tests |
-| `make docs` | regenerate `docs/mcp-tools.json` (the MCP tools); `make test` fails while it is stale |
+| `make docs` | regenerate `docs/openapi.json` (the HTTP API) and `docs/mcp-tools.json` (the MCP tools); `make test` fails while they are stale |
 | `make lint` | `cargo fmt --check`, `clippy -D warnings`, TypeScript checks |
 | `make test-linux` | the `/proc` tests, in Docker |
 | `make e2e` | end-to-end test against a real process in Docker |
@@ -73,6 +74,7 @@ tool is listed in `docs/mcp-tools.json`.
 
 ## Docs
 
+- `docs/openapi.json`: the HTTP API.
 - `docs/dev/`: how the scanner, pointers, code injection and Unity IL2CPP support work.
 - `AGENTS.md`: rules for working on the code, for people and AI agents.
 

@@ -27,7 +27,7 @@ pub const MAX_OFFSET: u64 = 1 << 20;
 pub const ENTRY_COST: u64 = 36;
 const UNREACHED: u8 = u8::MAX;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Options {
     /// Most offsets in a path.
@@ -104,7 +104,7 @@ impl PointerMap {
 }
 
 /// Which step a pointer scan is in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Phase {
     Map,

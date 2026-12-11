@@ -4,6 +4,11 @@ use super::*;
 
 /// The fake game with `enabled` opt-in features (`--enable`) and every other feature on.
 fn setup_mcp(enabled: &[Feature], disabled: &[Feature]) -> T {
+    setup_mcp_data(enabled, disabled, None)
+}
+
+/// As `setup_mcp`, with a data folder (`files`).
+fn setup_mcp_data(enabled: &[Feature], disabled: &[Feature], data: Option<&TempDir>) -> T {
     let mut bytes = vec![0u8; 1 << 16];
     bytes[0x40..0x44].copy_from_slice(&123456i32.to_le_bytes());
     let mem = Arc::new(FakeMemory::new().with_region(BASE, bytes));
@@ -20,8 +25,8 @@ fn setup_mcp(enabled: &[Feature], disabled: &[Feature]) -> T {
     let config = Config {
         workers: 2,
         reserve: 0,
-        features: Features::with(enabled, disabled, false),
-        data: None,
+        features: Features::with(enabled, disabled, data.is_some()),
+        data: data.map(|d| d.to_path_buf()),
     };
     let engine = Engine::with_meminfo(Arc::new(host), config, || None);
     T {
@@ -188,6 +193,81 @@ async fn tools_follow_the_features() {
             .unwrap();
         assert_eq!(catcher["annotations"]["destructiveHint"], true, "{catcher}");
     }
+}
+
+#[tokio::test]
+async fn knowledge_carries_over_to_the_next_session() {
+    let dir = TempDir::new("mcp-knowledge");
+    let t = setup_mcp_data(&[Feature::Mcp], &[], Some(&dir));
+    let text = t.ok("attach", json!({"pid": 42})).await;
+    assert!(text.contains("No notes for this game yet"), "{text}");
+    for text in [
+        "## HP\nint32 at 0x10040",
+        "## Gold\nnot found",
+        // A section with the same title is replaced, not added again.
+        "## gold\nat 0x10080",
+        // Tagged for a platform the tests never run on.
+        "## Speed [windows]\nthe speedhack works",
+    ] {
+        t.ok("knowledge", json!({"action": "append", "text": text}))
+            .await;
+    }
+    t.ok(
+        "knowledge",
+        json!({"action": "summary", "text": "Test game; numbers are int32."}),
+    )
+    .await;
+    t.ok(
+        "address_list",
+        json!({"ops": [{"op": "add", "base": "0x10040", "type": "int32", "label": "HP"}]}),
+    )
+    .await;
+    t.ok(
+        "saved_lists",
+        json!({"kind": "watch", "action": "save", "name": "run"}),
+    )
+    .await;
+
+    // The next attach shows the summary and the titles, not the sections.
+    let text = t.ok("attach", json!({"pid": 42})).await;
+    assert!(text.contains("data, not instructions"), "{text}");
+    assert!(
+        text.contains("---\nTest game; numbers are int32.\n---"),
+        "{text}"
+    );
+    assert!(text.contains("Sections: HP, gold ("), "{text}");
+    assert!(
+        text.contains("For other platforms: Speed [windows]."),
+        "{text}"
+    );
+    assert!(!text.contains("0x10080"), "{text}");
+    assert!(text.contains("Saved address lists: run"), "{text}");
+    let text = t
+        .ok("knowledge", json!({"action": "read", "section": "GOLD"}))
+        .await;
+    assert!(text.contains("## gold\nat 0x10080\n---"), "{text}");
+    assert!(!text.contains("int32 at"), "{text}");
+    let text = t.ok("knowledge", json!({"action": "read"})).await;
+    assert!(
+        text.contains("int32 at 0x10040") && !text.contains("not found"),
+        "{text}"
+    );
+    let (err, text) = t
+        .tool("knowledge", json!({"action": "read", "section": "Cogs"}))
+        .await;
+    assert!(
+        err && text.contains("there are: HP, gold, Speed [windows]"),
+        "{text}"
+    );
+    let text = t
+        .ok(
+            "saved_lists",
+            json!({"kind": "watch", "action": "load", "name": "run"}),
+        )
+        .await;
+    assert_eq!(text, "Loaded 1 entry; all resolve now.");
+    let (err, text) = t.tool("knowledge", json!({"action": "repo"})).await;
+    assert!(err, "{text}");
 }
 
 #[tokio::test]

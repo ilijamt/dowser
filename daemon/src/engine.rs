@@ -19,7 +19,8 @@ mod catchers;
 #[cfg(feature = "debugger")]
 pub use catchers::HookCode;
 mod job;
-mod memory_view;
+pub mod knowledge;
+pub(crate) mod memory_view;
 mod pointer_files;
 mod pointer_tabs;
 pub mod presets;
@@ -28,15 +29,22 @@ mod scan_files;
 #[cfg(feature = "debugger")]
 mod scripts;
 #[cfg(feature = "debugger")]
+pub use scripts::{CheckResult, CodeView, ScriptView, Template};
+#[cfg(feature = "debugger")]
 mod speedhack;
+#[cfg(feature = "debugger")]
+pub use speedhack::SpeedView;
 pub mod structs;
 mod tabs;
 #[cfg(feature = "debugger")]
 mod trace_job;
+#[cfg(feature = "debugger")]
+pub use trace_job::TraceView;
 pub mod unity;
 #[cfg(feature = "debugger")]
 pub mod unrandom;
 mod vars;
+pub use vars::VarItem;
 mod watch;
 mod watch_ct;
 mod watch_files;
@@ -54,6 +62,7 @@ pub use watch::{MAX_ENTRIES as MAX_WATCH_ENTRIES, WatchItem, WatchPatch};
 
 pub use pointer_tabs::{ByAddress, ByValue, PathItem, PointerStatus, RescanBy, Targets};
 pub use scan_files::FileOutcome;
+pub use watch_ct::CtExport;
 
 /// Most matches `write_all` will touch.
 pub const WRITE_ALL_MAX: u64 = 10_000;
@@ -366,6 +375,9 @@ pub struct Engine {
     asset_engines: Mutex<Vec<&'static crate::engines::AssetEngine>>,
     /// Numbers attaches, so work done outside the lock can tell the process is the same.
     sessions: std::sync::atomic::AtomicU64,
+    /// The shared knowledge repositories (`--repo`, the first the default), set once at start.
+    #[cfg(feature = "repo")]
+    repo: std::sync::OnceLock<Vec<crate::knowledge::repo::Remote>>,
 }
 
 /// How the daemon runs, fixed at start.
@@ -548,7 +560,7 @@ fn summarize(r: &ScanSet) -> Summary {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct ProcessStatus {
     pub pid: i32,
     pub name: String,
@@ -556,7 +568,7 @@ pub struct ProcessStatus {
 }
 
 /// A search tab, as status lists it.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TabStatus {
     pub id: u32,
@@ -578,7 +590,7 @@ pub struct TabStatus {
     pub file: Option<FileOutcome>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct Status {
     pub process: Option<ProcessStatus>,
     /// The attached process is stopped (Pause).
@@ -617,7 +629,7 @@ impl Tab {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct ModuleItem {
     pub name: String,
     pub path: String,
@@ -625,7 +637,7 @@ pub struct ModuleItem {
     pub end: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct Item {
     pub address: String,
     /// `module+offset` when the address is inside a module's image: the same after a restart.
@@ -639,7 +651,7 @@ pub struct Item {
 }
 
 /// A page of a list: `items` from place `offset` of `total`. Every paged route answers so.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct Page<T> {
     pub total: u64,
     pub offset: u64,
@@ -656,7 +668,7 @@ impl<T> Page<T> {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct WriteAll {
     pub written: u64,
     pub failed: u64,
@@ -700,6 +712,8 @@ impl Engine {
             data: data.filter(|_| features.has(Feature::Files)),
             asset_engines: Mutex::new(crate::engines::enabled(features)),
             sessions: Default::default(),
+            #[cfg(feature = "repo")]
+            repo: Default::default(),
         })
     }
 

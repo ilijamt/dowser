@@ -144,7 +144,7 @@ fn plan(
     Ok(stolen)
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct HookView {
     /// Where its code is: the export there, and its module.
     pub function: String,
@@ -164,7 +164,7 @@ pub struct HookView {
 }
 
 /// A function left alone because its code calls a hooked one.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct CoveredView {
     pub function: String,
     pub module: String,
@@ -172,7 +172,7 @@ pub struct CoveredView {
     pub via: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct SpeedView {
     pub speed: f64,
     pub installed: bool,
@@ -187,7 +187,7 @@ pub struct SpeedView {
 }
 
 /// Status `speedhack`, while hooks are in.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct SpeedStatus {
     pub speed: f64,
 }

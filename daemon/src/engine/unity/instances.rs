@@ -20,14 +20,14 @@ const MAX_CLASSES: usize = 4096;
 /// Parents followed to tell whether a class derives from another.
 const MAX_DEPTH: usize = 16;
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct InstanceAsset {
     pub id: String,
     pub name: String,
     pub title: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct InstanceItem {
     pub address: String,
     /// The object's own class (`Namespace.Name`).
@@ -38,7 +38,7 @@ pub struct InstanceItem {
     pub values: BTreeMap<String, String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct InstancePage {
     /// `total`: objects found, also past the ones listed.
     #[serde(flatten)]

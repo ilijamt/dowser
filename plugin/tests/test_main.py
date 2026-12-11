@@ -90,6 +90,16 @@ class PluginTest(unittest.TestCase):
             (self.p.set_debugger, "false"),
             (self.p.set_mcp, 1),
             (self.p.set_mcp_inject, "yes"),
+            (self.p.set_repos, "a/b"),
+            (self.p.set_repos, ["owner"]),
+            (self.p.set_repos, ["a/b/c"]),
+            (self.p.set_repos, ["a/.b"]),
+            (self.p.set_repos, ["a/b@x..y"]),
+            (self.p.set_repos, ["a/b --data /"]),
+            (self.p.set_repos, [""]),
+            (self.p.set_repos, ["a/b"] * 9),
+            (self.p.set_repo_token, "has space"),
+            (self.p.set_repo_token, 5),
         ]
         for fn, arg in bad:
             with self.assertRaises(ValueError, msg=(fn.__name__, arg)):
@@ -142,6 +152,28 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--enable") + 1], "mcp")
         run(self.p.set_mcp(False))
         self.assertNotIn("--enable", self.p._argv())
+
+    def test_repos(self):
+        argv = self.p._argv()
+        self.assertEqual(argv[argv.index("--repo") + 1], "ilijamt/dowser-packs", "the default")
+        self.assertNotIn("DOWSER_REPO_TOKEN", self.p._env())
+        s = run(self.p.set_repos([" someone/packs@main ", "ilijamt/dowser-packs", "SOMEONE/packs@main"]))
+        self.assertEqual(s["repos"], ["someone/packs@main", "ilijamt/dowser-packs"])
+        argv = self.p._argv()
+        self.assertEqual(
+            [argv[i + 1] for i, a in enumerate(argv) if a == "--repo"],
+            ["someone/packs@main", "ilijamt/dowser-packs"],
+        )
+        s = run(self.p.set_repo_token("ghp_secret"))
+        self.assertNotIn("ghp_secret", " ".join(self.p._argv()), "the token never goes on argv")
+        self.assertEqual(self.p._env()["DOWSER_REPO_TOKEN"], "ghp_secret")
+        self.assertNotIn("repo_token", s, "the panel never sees the token")
+        self.assertIs(s["repo_token_set"], True)
+        run(self.p.set_repos([]))
+        self.assertNotIn("--repo", self.p._argv())
+        self.assertNotIn("DOWSER_REPO_TOKEN", self.p._env(), "no repository, no token")
+        s = run(self.p.set_repo_token(""))
+        self.assertIs(s["repo_token_set"], False)
 
     def test_hidden_processes(self):
         os.makedirs(self.mod.decky.DECKY_PLUGIN_DIR, exist_ok=True)

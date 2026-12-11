@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// A Cheat Engine-style three-state region option.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Tri {
     Yes,
@@ -23,7 +23,7 @@ impl Tri {
 }
 
 /// Which regions a first scan reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RegionFilter {
     pub writable: Tri,

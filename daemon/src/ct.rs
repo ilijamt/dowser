@@ -24,7 +24,7 @@ const SCRIPT_TYPE: &str = "Auto Assembler Script";
 
 /// An Auto Assembler script: kept, shown and exported as text; only the `scripts`
 /// feature runs one, when asked to.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Script {
     pub name: String,
     pub script: String,
@@ -43,21 +43,21 @@ pub struct Entry {
     pub symbol: bool,
 }
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, PartialEq, Serialize, utoipa::ToSchema)]
 pub struct Skipped {
     pub name: String,
     pub reason: String,
 }
 
 /// A script whose description was not a valid script name.
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, PartialEq, Serialize, utoipa::ToSchema)]
 pub struct Renamed {
     pub from: String,
     pub to: String,
 }
 
 /// An entry on a symbol a script registers: it resolves while that script is enabled.
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, PartialEq, Serialize, utoipa::ToSchema)]
 pub struct Provided {
     pub entry: String,
     pub symbol: String,
@@ -65,7 +65,7 @@ pub struct Provided {
 }
 
 /// What an import or export did with a table's or list's contents.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, utoipa::ToSchema)]
 pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imported: Option<usize>,

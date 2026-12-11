@@ -24,7 +24,7 @@ pub const MAX_ENABLED: usize = 16;
 pub const MAX_ALLOCS: usize = 8;
 
 /// A script as the API lists it.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct ScriptView {
     pub name: String,
     pub enabled: bool,
@@ -34,20 +34,20 @@ pub struct ScriptView {
     pub symbols: Vec<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct WriteView {
     address: String,
     length: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct CheckAlloc {
     name: String,
     address: String,
     size: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct CheckWrite {
     address: String,
     #[serde(rename = "static", skip_serializing_if = "Option::is_none")]
@@ -60,7 +60,7 @@ pub struct CheckWrite {
 
 /// What enabling a script would do. Allocation addresses are planned; the real ones
 /// may differ.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct CheckResult {
     allocs: Vec<CheckAlloc>,
     writes: Vec<CheckWrite>,
@@ -70,7 +70,7 @@ pub struct CheckResult {
 
 /// One write of an enabled script, disassembled: what was there (nothing in its own
 /// pages) and what it wrote.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct CodeView {
     address: String,
     #[serde(rename = "static", skip_serializing_if = "Option::is_none")]
@@ -80,7 +80,7 @@ pub struct CodeView {
 }
 
 /// A new script's text and a name for it (`New script here`).
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct Template {
     name: String,
     script: String,

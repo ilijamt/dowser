@@ -17,7 +17,7 @@ export interface ProcessInfo {
 
 /** Optional daemon features, as `GET /api/status` lists the enabled ones. */
 export type Feature =
-  | 'memory' | 'pointers' | 'files' | 'trace' | 'catchers' | 'scripts' | 'speedhack' | 'unrandomizer' | 'unity' | 'quantum'
+  | 'memory' | 'pointers' | 'files' | 'repo' | 'trace' | 'catchers' | 'scripts' | 'speedhack' | 'unrandomizer' | 'unity' | 'quantum'
 
 export type JobKind = 'scan' | 'pointers' | 'trace' | 'preset'
 
@@ -47,6 +47,67 @@ export interface Status {
   /** The game's speed while the speedhack's hooks are in (speedhack feature). */
   speedhack?: { speed: number }
   features: Feature[]
+}
+
+/** `GET /api/notes`: a game's notes and the version they were written for. */
+export interface Notes {
+  game: string
+  text: string
+  /** The running game's version. */
+  fingerprint: string | null
+  /** The version the notes were written for. */
+  written: string | null
+  /** Written for another version. */
+  stale: boolean
+  /** The platform tags that apply here (`linux`, `proton`). */
+  platform: string[]
+  /** The platform the notes were written on, as `linux proton`. */
+  writtenOn: string | null
+  /** Seconds since 1970; 0 without notes. */
+  updated: number
+}
+
+/** A file of a game's pack, here and in the shared repository. */
+export interface RepoFile {
+  path: string
+  local?: number
+  remote?: number
+  state: 'same' | 'differs' | 'local' | 'remote'
+}
+
+/** `GET /api/repos`: the shared repositories, the default first. */
+export interface RepoInfo {
+  repo: string
+  url: string
+  branch: string
+  canUpload: boolean
+}
+
+/** `GET /api/repo`. */
+export interface RepoStatus {
+  repo: string
+  url: string
+  branch: string
+  canUpload: boolean
+  game: string
+  commit: string
+  files: RepoFile[]
+  written?: string
+  fingerprint?: string
+  stale: boolean
+}
+
+export interface RepoTransfer {
+  path: string
+  result: 'downloaded' | 'same' | 'kept' | 'failed'
+  error?: string
+}
+
+export interface RepoUploaded {
+  url: string
+  branch: string
+  files: string[]
+  skipped: { path: string; reason: string }[]
 }
 
 /** A time function of the game the speedhack hooks (or would). */
@@ -746,6 +807,19 @@ export const api = {
     request<ScriptTemplate>('GET', `/api/scripts/template?address=${encodeURIComponent(address)}`),
   scriptCode: (name: string) => request<ScriptWrite[]>('GET', `/api/scripts/${encodeURIComponent(name)}/code`),
   removeWatch: (id: number) => request<void>('DELETE', `/api/watch/${id}`),
+  notes: () => request<Notes>('GET', '/api/notes'),
+  setNotes: (text: string) => request<Notes>('PUT', '/api/notes', { text }),
+  repos: () => request<RepoInfo[]>('GET', '/api/repos'),
+  repo: (repo: string) => request<RepoStatus>('GET', `/api/repo?repo=${encodeURIComponent(repo)}`),
+  repoGames: (repo: string) =>
+    request<{ game: string; files: number }[]>('GET', `/api/repo/games?repo=${encodeURIComponent(repo)}`),
+  repoDownload: (repo: string, files?: string[], overwrite = false) =>
+    request<{ items: RepoTransfer[] }>('POST', `/api/repo/download?repo=${encodeURIComponent(repo)}`, {
+      files,
+      overwrite,
+    }),
+  repoUpload: (repo: string, files?: string[], message?: string) =>
+    request<RepoUploaded>('POST', `/api/repo/upload?repo=${encodeURIComponent(repo)}`, { files, message }),
   speedhack: () => request<SpeedView>('GET', '/api/speedhack'),
   setSpeed: (speed: number) => request<SpeedView>('PUT', '/api/speedhack', { speed }),
   removeSpeedhack: () => request<void>('DELETE', '/api/speedhack'),

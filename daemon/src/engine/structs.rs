@@ -18,7 +18,7 @@ const MAX_FIELDS: usize = 256;
 pub const MAX_COLUMNS: usize = 8;
 const DEFAULT_LEN: usize = 256;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct StructField {
     /// Hex, from the structure's start.
     pub offset: String,
@@ -34,7 +34,7 @@ pub struct StructField {
     pub target: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct StructDef {
     pub name: String,
     pub fields: Vec<StructField>,
@@ -140,7 +140,7 @@ fn spans(def: &StructDef, ptr: usize) -> Vec<Span> {
         .collect()
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DissectRequest {
     pub addresses: Vec<String>,
@@ -152,7 +152,7 @@ pub struct DissectRequest {
     pub offsets: Vec<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Column {
     /// Where the structure starts; null when the address does not resolve.
@@ -161,8 +161,9 @@ pub struct Column {
     pub error: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[schema(as = CellTarget)]
 pub struct Target {
     pub address: String,
     /// `code` (executable) or `data`.
@@ -196,7 +197,7 @@ fn il2cpp_string(mem: &dyn crate::memory::Memory, obj: u64) -> Option<String> {
     ))
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct Cell {
     /// The value as the field's type; null where unreadable.
     pub text: Option<String>,
@@ -204,13 +205,13 @@ pub struct Cell {
     pub target: Option<Target>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct Candidate {
     pub r#type: FieldType,
     pub text: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct FieldView {
     pub offset: String,
@@ -230,7 +231,7 @@ pub struct FieldView {
     pub cells: Vec<Cell>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Dissection {
     pub pointer_size: usize,

@@ -16,6 +16,7 @@ import MemoryViewer from './components/MemoryViewer.vue'
 import StructView from './components/StructView.vue'
 import TracePanel from './components/TracePanel.vue'
 import SpeedhackPanel from './components/SpeedhackPanel.vue'
+import KnowledgePanel from './components/KnowledgePanel.vue'
 import UnrandomPanel from './components/UnrandomPanel.vue'
 import WatchList from './components/WatchList.vue'
 import NameDialog from './components/NameDialog.vue'
@@ -49,6 +50,7 @@ const TOOLS: { id: Tool; label: string; offered: () => boolean; unity?: boolean 
   { id: 'pointers', label: 'Pointer scan', offered: () => can.pointers },
   { id: 'speedhack', label: 'Speedhack', offered: () => can.speedhack },
   { id: 'unrandom', label: 'Unrandomizer', offered: () => can.unrandomizer },
+  { id: 'knowledge', label: 'Knowledge', offered: () => can.files },
   { id: 'unity', label: 'Classes', offered: () => can.unityTools, unity: true },
   { id: 'assets', label: 'Assets', offered: () => can.unityTools, unity: true },
 ]
@@ -313,6 +315,7 @@ watch(
           <PointerPanel v-if="can.pointers" v-show="tools.open.pointers" />
           <SpeedhackPanel v-if="can.speedhack" v-show="tools.open.speedhack" />
           <UnrandomPanel v-if="can.unrandomizer" v-show="tools.open.unrandom" />
+          <KnowledgePanel v-if="can.files" v-show="tools.open.knowledge" />
           <UnityPanel v-if="can.unityTools" v-show="tools.open.unity" />
           <GameAssets v-if="can.unityTools" v-show="tools.open.assets" />
         </div>

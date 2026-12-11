@@ -205,6 +205,7 @@ mod catchers;
 mod ct;
 mod features;
 mod files;
+mod knowledge;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod memory;

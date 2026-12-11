@@ -19,7 +19,7 @@ use crate::scan::file::{Origin, read_set, write_set};
 use crate::scan::{Progress, ScanError, ScanSet};
 
 /// How a tab's last save or load of a results file ended.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct FileOutcome {
     pub op: FileOp,

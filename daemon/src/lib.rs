@@ -15,6 +15,7 @@ pub mod files;
 pub mod il2cpp;
 #[cfg(feature = "debugger")]
 pub mod inject;
+pub mod knowledge;
 pub mod location;
 pub mod maps;
 #[cfg(feature = "mcp")]

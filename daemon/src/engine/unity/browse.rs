@@ -26,7 +26,7 @@ const SUMMARY_PARTS: usize = 4;
 /// Most assets one list returns.
 const MAX_ASSETS: usize = 2000;
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetRefView {
     /// The asset kind the field takes (empty: any).
@@ -43,7 +43,7 @@ pub struct AssetRefView {
     pub class: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowseField {
     /// As a path step takes it (a property's backing field by the property's name).
@@ -70,7 +70,7 @@ pub struct BrowseField {
     pub open: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowseElement {
     pub index: u64,
@@ -79,7 +79,7 @@ pub struct BrowseElement {
     pub open: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowseView {
     pub path: String,
@@ -104,7 +104,7 @@ pub struct BrowseView {
 }
 
 /// `POST /api/unity/browse`: writes the number a path leads to.
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 pub struct BrowseEdit {
     pub path: String,
     pub value: String,
@@ -113,7 +113,7 @@ pub struct BrowseEdit {
     pub copies: bool,
 }
 
-#[derive(Deserialize, Clone, Copy)]
+#[derive(Deserialize, Clone, Copy, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ListAction {
     /// A copy of element `index` at the end.
@@ -124,7 +124,7 @@ pub enum ListAction {
 }
 
 /// `POST /api/unity/list`: grows, shrinks or reorders the `List<T>` a path leads to.
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 pub struct ListEdit {
     pub path: String,
     pub action: ListAction,
@@ -136,7 +136,7 @@ pub struct ListEdit {
 }
 
 /// What every Unity edit returns.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct Edited<P = String> {
     /// Objects written: the one browsed and its copies.
     pub changed: usize,
@@ -146,18 +146,18 @@ pub struct Edited<P = String> {
     pub previous: Option<P>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct Copies {
     pub count: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct AssetKind {
     pub name: String,
     pub count: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct AssetKinds {
     pub engine: &'static str,
     pub total: usize,
@@ -168,7 +168,7 @@ pub struct AssetKinds {
     pub kinds: Vec<AssetKind>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct AssetPage {
     pub engine: &'static str,
     #[serde(flatten)]

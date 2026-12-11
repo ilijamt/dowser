@@ -12,7 +12,7 @@ use super::catchers::{self, CatchDef};
 use super::{Engine, Error, Result, State, fmt_addr};
 use crate::location::{Location, MAX_VARS, Vars, check_var_name};
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct VarItem {
     pub name: String,
     pub base: String,
@@ -24,7 +24,7 @@ pub struct VarItem {
     pub catch: Option<CatchInfo>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct CatchInfo {
     #[serde(flatten)]
     pub def: CatchDef,

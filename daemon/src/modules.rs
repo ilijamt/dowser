@@ -90,6 +90,14 @@ pub fn header(page: &[u8]) -> Option<Header> {
     }
 }
 
+/// A PE image's link time (COFF `TimeDateStamp`): it changes with every build, so it
+/// tells game versions apart.
+pub fn pe_stamp(h: &[u8]) -> Option<u32> {
+    let pe = u32_at(h, 0x3c)? as usize;
+    (h.get(pe..pe + 4)? == b"PE\0\0").then_some(())?;
+    u32_at(h, pe + 8)
+}
+
 fn pe_header(h: &[u8]) -> Option<Header> {
     let pe = u32_at(h, 0x3c)? as usize;
     if h.get(pe..pe + 4)? != b"PE\0\0" {

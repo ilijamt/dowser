@@ -16,7 +16,7 @@ pub use install::HookCode;
 
 /// What a catcher catches: `register` when the instruction at `code` runs (and `when`
 /// holds, if given).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct CatchDef {
     /// `0x...` or `module+offset`.
     pub code: String,
@@ -26,7 +26,7 @@ pub struct CatchDef {
 }
 
 /// A catcher's condition: `what` holds `value` when the instruction runs.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct CatchWhen {
     /// A register (`rdx`), or a stack slot as the instruction sees it (`[rsp+0x28]`):
     /// a return address there tells the callers of a shared helper apart.

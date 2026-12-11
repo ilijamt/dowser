@@ -2,6 +2,7 @@ import asyncio
 import ipaddress
 import json
 import os
+import re
 import secrets
 import signal
 import socket
@@ -21,6 +22,10 @@ DEFAULTS = {
     # MCP for AI agents (`--enable mcp`), and its code injection tools (`mcp-inject`).
     "mcp": False,
     "mcp_inject": False,
+    # Shared knowledge repositories on GitHub (`--repo owner/name[@branch]`, the first is
+    # the default), and the token that uploads to them (DOWSER_REPO_TOKEN, never argv).
+    "repos": ["ilijamt/dowser-packs"],
+    "repo_token": "",
     # None follows the default list shipped with the daemon (hidden.txt); a list replaces it.
     "hidden": None,
 }
@@ -133,6 +138,45 @@ def _hidden(v):
     return None if out == default_hidden() else out
 
 
+REPO_PART = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+MAX_REPOS = 8
+
+
+def _repo(v):
+    if not isinstance(v, str):
+        raise ValueError("a repository must be text")
+    v = v.strip()
+    repo, _, branch = v.partition("@")
+    owner, _, name = repo.partition("/")
+    ok = all(REPO_PART.fullmatch(p) and not p.startswith(".") for p in (owner, name))
+    if "@" in v:
+        ok = ok and re.fullmatch(r"[A-Za-z0-9_./-]+", branch) and ".." not in branch
+    if not ok:
+        raise ValueError("a repository is owner/name or owner/name@branch")
+    return v
+
+
+def _repos(v):
+    if not isinstance(v, list) or len(v) > MAX_REPOS:
+        raise ValueError(f"repositories must be a list of at most {MAX_REPOS}")
+    out = []
+    for r in map(_repo, v):
+        if r.lower() not in (o.lower() for o in out):
+            out.append(r)
+    return out
+
+
+def _repo_token(v):
+    if not isinstance(v, str):
+        raise ValueError("the token must be text")
+    v = v.strip()
+    if len(v) > 255 or not all(c.isprintable() and not c.isspace() for c in v):
+        raise ValueError("the token is up to 255 characters without spaces")
+    return v
+
+
 def _listen_saved(v):
     # At boot the network may not be up yet, so a saved LAN IP is kept if it is an
     # address at all; a wrong one only fails to bind, it never widens what listens.
@@ -160,6 +204,8 @@ VALIDATORS = {
     "debugger": _bool,
     "mcp": _bool,
     "mcp_inject": _bool,
+    "repos": _repos,
+    "repo_token": _repo_token,
     "hidden": _hidden,
 }
 
@@ -231,12 +277,17 @@ class Plugin:
             # Code injection for agents needs the ptrace features as well.
             inject = s["mcp_inject"] and s["debugger"]
             argv += ["--enable", "mcp,mcp-inject" if inject else "mcp"]
+        for r in s["repos"]:
+            argv += ["--repo", r]
         return argv
 
     def _env(self) -> dict:
         env = {k: v for k, v in os.environ.items() if k not in SCRUB_ENV}
         if self.settings["require_password"]:
             env["DOWSER_PASSWORD"] = self.settings["password"]
+        env.pop("DOWSER_REPO_TOKEN", None)
+        if self.settings["repos"] and self.settings["repo_token"]:
+            env["DOWSER_REPO_TOKEN"] = self.settings["repo_token"]
         return env
 
     async def _spawn(self, argv, env, log):
@@ -340,8 +391,11 @@ class Plugin:
         if self.settings is None:
             self._load()
         hidden = self.settings["hidden"]
+        token = self.settings["repo_token"]
         return {
-            **self.settings,
+            **{k: v for k, v in self.settings.items() if k != "repo_token"},
+            # The token is never sent back to the panel, only whether there is one.
+            "repo_token_set": bool(token),
             "hidden": default_hidden() if hidden is None else hidden,
             "hidden_custom": hidden is not None,
             "running": self._running(),
@@ -392,6 +446,14 @@ class Plugin:
 
     async def set_mcp_inject(self, inject: bool) -> dict:
         return await self._set("mcp_inject", inject)
+
+    async def set_repos(self, repos: list) -> dict:
+        """The whole list of shared repositories, the default first."""
+        return await self._set("repos", repos)
+
+    async def set_repo_token(self, token: str) -> dict:
+        """A GitHub token that may open pull requests; empty removes it."""
+        return await self._set("repo_token", token)
 
     async def set_hidden(self, hidden) -> dict:
         """The whole list of hidden process patterns; None goes back to the default."""

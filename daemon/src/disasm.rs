@@ -198,7 +198,7 @@ const PAGE: u64 = 4096;
 pub const MAX_ROWS: usize = 256;
 
 /// One row of the memory viewer's disassembly.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Row {
     pub address: String,
@@ -231,7 +231,7 @@ pub struct Row {
     pub register: Option<&'static str>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct Disassembly {
     /// The first row's address.
     pub address: String,
