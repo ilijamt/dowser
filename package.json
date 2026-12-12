@@ -5,7 +5,7 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "build": "rollup -c && pnpm -C web install --frozen-lockfile && pnpm -C web build",
+    "build": "rollup -c && pnpm -C web install --frozen-lockfile && pnpm -C web build && node scripts/third-party-licenses.mjs > dist/THIRD_PARTY_LICENSES",
     "watch": "rollup -c -w",
     "typecheck": "tsc --noEmit"
   },
