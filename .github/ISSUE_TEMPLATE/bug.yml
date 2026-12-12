@@ -1,0 +1,56 @@
+name: Bug report
+description: Something does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Never paste your password or repository token. Logs do not contain them, but check before you paste.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Attach to the game
+        2. First scan, 4 Bytes, exact value 100
+        3. ...
+  - type: input
+    id: version
+    attributes:
+      label: dowser version
+      description: The plugin version from the Decky panel, or the commit you built.
+    validations:
+      required: true
+  - type: dropdown
+    id: device
+    attributes:
+      label: Where dowserd runs
+      options:
+        - Steam Deck (SteamOS)
+        - Other Linux machine
+        - make dev (Docker)
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: Game
+      description: The game, and whether it runs under Proton or natively. Leave empty if it does not matter.
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and device for the web UI
+      placeholder: Firefox on a laptop, Safari on an iPad, ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: On the Deck, `~/homebrew/logs/dowser/dowserd.log`; elsewhere, the dowserd output.
+      render: text
