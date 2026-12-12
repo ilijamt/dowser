@@ -190,5 +190,11 @@ export default definePlugin(() => ({
   name: "dowser",
   titleView: <div className={staticClasses.Title}>dowser</div>,
   content: <Content />,
-  icon: <span>◎</span>,
+  icon: (
+    <svg viewBox="0 0 256 256" width="1em" height="1em" fill="none" stroke="currentColor" strokeLinecap="round">
+      <path d="M58 40Q96 70 128 104Q160 70 198 40M128 104V150" strokeWidth={22} strokeLinejoin="round" />
+      <path d="M96 171.4A34 34 0 0 1 116.4 151M139.6 151A34 34 0 0 1 160 171.4" strokeWidth={14} />
+      <rect x="110" y="178" width="36" height="26" rx="5" fill="currentColor" stroke="none" />
+    </svg>
+  ),
 }));

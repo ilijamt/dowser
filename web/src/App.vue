@@ -35,6 +35,7 @@ import { SECTIONS, can, closeTool, reveal } from './actions'
 import { UNDO_GROUP, forgetUndo, takeUndo, useGuard, type UndoDetail } from './composables/guard'
 import { hints } from './composables/hints'
 import { MOD, isTyping, modKey, overlayOpen, useKeys } from './composables/shortcuts'
+import logo from './assets/icon.svg'
 
 const s = useSessionStore()
 const scan = useScanStore()
@@ -164,7 +165,7 @@ watch(
 <template>
   <header class="topbar">
     <div class="ident">
-      <h1 class="brand">dowser</h1>
+      <h1 class="brand"><img class="logo" :src="logo" alt="" width="28" height="28" />dowser</h1>
       <span v-if="s.connected" class="mono muted host">{{ s.address }}</span>
     </div>
     <template v-if="s.connected">
@@ -420,6 +421,10 @@ watch(
   margin: 0;
   font-size: var(--text-h2);
   color: var(--p-primary-color);
+}
+.logo {
+  margin-right: 0.5rem;
+  vertical-align: -0.25em;
 }
 .host,
 .name {
