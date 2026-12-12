@@ -178,9 +178,6 @@ function Content() {
           />
         </PanelSectionRow>
         )}
-        <PanelSectionRow>
-          {`Everything else (threads, features, AI agents, repositories, hidden processes) is in dowser's Settings in the web UI${urlIps.length ? `: http://${urlIps[0]}:${s.port}` : ""}.`}
-        </PanelSectionRow>
       </PanelSection>
     </>
   );
