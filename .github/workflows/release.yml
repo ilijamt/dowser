@@ -1,0 +1,37 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check versions
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          for got in "$(jq -r .version package.json)" \
+                     "$(sed -n 's/^version = "\(.*\)"$/\1/p' daemon/Cargo.toml)"; do
+            if [ "$got" != "$v" ]; then
+              echo "::error::tag $GITHUB_REF_NAME, but package.json or daemon/Cargo.toml has $got"
+              exit 1
+            fi
+          done
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+      - run: make plugin
+      - run: scripts/release-notes.sh "$GITHUB_REF_NAME" > build/notes.md
+      - run: gh release create "$GITHUB_REF_NAME" build/dowser.zip --verify-tag --notes-file build/notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}

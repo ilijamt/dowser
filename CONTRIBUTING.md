@@ -25,6 +25,18 @@ checked on a Deck: say in the pull request whether you did.
 
 CI runs the same checks, split into the daemon, web, plugin, e2e and docs workflows.
 
+## Releases
+
+Set the same version in `daemon/Cargo.toml` and `package.json`, run `cargo build` so
+`Cargo.lock` follows, and commit. Then push a tag:
+
+    git tag v0.2.0
+    git push origin v0.2.0
+
+The release workflow checks that the tag matches both versions, builds the plugin zip and
+publishes a GitHub release with it. The release notes list the commit subjects since the
+previous tag, grouped into features, fixes and other changes.
+
 ## Rules
 
 `AGENTS.md` holds the project's rules, for people and AI agents alike. The ones that
