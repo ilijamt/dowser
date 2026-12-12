@@ -79,6 +79,7 @@ tool is listed in `docs/mcp-tools.json`.
 - `docs/openapi.json`: the HTTP API.
 - `docs/dev/`: how the scanner, pointers, code injection, Unity IL2CPP support and
   settings work.
+- `CONTRIBUTING.md`: how to send a change.
 - `AGENTS.md`: rules for working on the code, for people and AI agents.
 
 ## License

@@ -1,0 +1,60 @@
+name: daemon
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - "daemon/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "docs/openapi.json"
+      - "docs/mcp-tools.json"
+      - ".github/workflows/daemon.yml"
+  pull_request:
+    paths: *paths
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo fmt --check
+
+  clippy:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        flags:
+          - ""
+          - "--features fake"
+          - "--no-default-features"
+          - "--no-default-features --features fake"
+          - "--no-default-features --features mcp,repo"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: clippy-${{ matrix.flags }}
+      - run: cargo clippy --all-targets ${{ matrix.flags }} -- -D warnings
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        flags: ["", "--no-default-features"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.flags }}
+      - run: cargo test ${{ matrix.flags }}

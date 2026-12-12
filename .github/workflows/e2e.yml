@@ -1,0 +1,27 @@
+name: e2e
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - "daemon/**"
+      - "e2e/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/e2e.yml"
+  pull_request:
+    paths: *paths
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Runs e2e/run.sh on the runner instead of `make e2e`, so the build is cached.
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --bin dowserd --example target
+      - run: sudo DOWSERD=target/release/dowserd TARGET=target/release/examples/target sh e2e/run.sh
