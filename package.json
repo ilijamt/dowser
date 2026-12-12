@@ -11,11 +11,11 @@
   },
   "devDependencies": {
     "@decky/rollup": "^1.0.2",
-    "@decky/ui": "^4.11.0",
+    "@decky/ui": "^5.0.0",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
     "rollup": "^4.53.3",
-    "typescript": "^5.6.2"
+    "typescript": "^6.0.0"
   },
   "dependencies": {
     "@decky/api": "^1.1.3",
