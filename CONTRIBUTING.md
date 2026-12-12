@@ -6,7 +6,7 @@ open an issue first so we can agree on the approach.
 ## Setup
 
 You need Rust (the version is pinned in `rust-toolchain.toml`), Node with pnpm, Python 3
-and Docker. Use pnpm for `web/` and `plugin/`, not npm or yarn. The `make` targets are in
+and Docker. Use pnpm for `web/` and the plugin, not npm or yarn. The `make` targets are in
 the README; run them from the repository root.
 
 To try changes without a Deck, run `make dev` and open http://localhost:8787 (password

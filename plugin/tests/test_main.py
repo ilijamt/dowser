@@ -30,7 +30,7 @@ def load(tmp):
     os.symlink(os.path.abspath(DOWSERD), os.path.join(stub.DECKY_PLUGIN_DIR, "bin", "dowserd"))
     sys.modules["decky"] = stub
     spec = importlib.util.spec_from_file_location(
-        "plugin_main", os.path.join(HERE, "..", "main.py")
+        "plugin_main", os.path.join(HERE, "..", "..", "main.py")
     )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

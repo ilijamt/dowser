@@ -36,8 +36,8 @@ You need Rust (the version is pinned in `rust-toolchain.toml`), Node with pnpm, 
 
 | command | what it does |
 |---|---|
-| `make build` | daemon for the host, web UI into `dist/web`, QAM panel into `plugin/dist` |
-| `make daemon-linux` | static linux/amd64 daemon into `plugin/bin/dowserd`, built in Docker |
+| `make build` | daemon for the host, web UI into `dist/web`, QAM panel into `dist/index.js` |
+| `make daemon-linux` | static linux/amd64 daemon into `bin/dowserd`, built in Docker with `backend/Dockerfile` |
 | `make test` | Rust tests (also without default features), TypeScript checks, plugin unit tests |
 | `make docs` | regenerate `docs/openapi.json` (the HTTP API) and `docs/mcp-tools.json` (the MCP tools); `make test` fails while they are stale |
 | `make lint` | `cargo fmt --check`, `clippy -D warnings`, TypeScript checks |

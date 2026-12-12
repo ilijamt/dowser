@@ -6,6 +6,12 @@ on:
     paths: &paths
       - "plugin/**"
       - "daemon/**"
+      - "main.py"
+      - "plugin.json"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "rollup.config.js"
+      - "tsconfig.json"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/plugin.yml"
@@ -19,9 +25,6 @@ concurrency:
 jobs:
   panel:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: plugin
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -31,10 +34,10 @@ jobs:
         with:
           node-version: lts/*
           cache: pnpm
-          cache-dependency-path: plugin/pnpm-lock.yaml
+          cache-dependency-path: pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
-      - run: pnpm build
+      - run: pnpm exec rollup -c
 
   # The plugin's tests run this build's `dowserd settings`.
   python:
@@ -43,5 +46,4 @@ jobs:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - run: cargo build
-      - run: python3 -m unittest discover -s tests
-        working-directory: plugin
+      - run: python3 -m unittest discover -s plugin/tests

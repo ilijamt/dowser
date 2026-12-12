@@ -1,3 +1,4 @@
+# Keep in step with backend/Dockerfile.
 RUST_IMAGE := rust:1.100.1-alpine
 LINUX_TARGET := x86_64-unknown-linux-musl
 
@@ -15,36 +16,35 @@ endef
 DECK ?= deck@steamdeck.local
 DECK_DEV_PORT ?= 8788
 
-build: daemon web plugin-ui
+build: daemon plugin-ui
 
 daemon:
 	cargo build --release
 
-# Static linux/amd64 binary for the Deck, built in Docker so it works from macOS.
+# Static linux/amd64 binary for the Deck into bin/dowserd, built the way the Decky CLI builds it.
 daemon-linux:
-	$(call docker-cargo,--platform linux/amd64,docker,build --release --target $(LINUX_TARGET))
-	mkdir -p plugin/bin
-	cp target/docker/$(LINUX_TARGET)/release/dowserd plugin/bin/dowserd
+	docker build -q --platform linux/amd64 -t dowser-backend backend >/dev/null
+	mkdir -p bin
+	docker run --rm --platform linux/amd64 -v "$(CURDIR)":/plugin -v "$(CURDIR)/backend":/backend \
+		-v "$(CURDIR)/bin":/backend/out -v dowser-cargo-registry:/usr/local/cargo/registry dowser-backend
 
 web:
 	cd web && pnpm install --frozen-lockfile && pnpm build
 
+# QAM panel into dist/index.js and web UI into dist/web, as the Decky CLI builds them.
 plugin-ui:
-	cd plugin && pnpm install --frozen-lockfile && pnpm build
+	pnpm install --frozen-lockfile && pnpm build
 
 # Decky plugin zip: bin/dowserd (static linux/amd64), dist/index.js (QAM), dist/web (UI).
-plugin: daemon-linux web plugin-ui
-	rm -rf build/dowser && mkdir -p build/dowser/dist
-	cp -R plugin/bin build/dowser/bin
-	cp plugin/dist/index.js build/dowser/dist/
-	cp -R dist/web build/dowser/dist/web
-	cp plugin/main.py plugin/plugin.json plugin/package.json README.md LICENSE build/dowser/
+plugin: daemon-linux plugin-ui
+	rm -rf build/dowser && mkdir -p build/dowser
+	cp -R bin dist main.py plugin.json package.json README.md LICENSE build/dowser/
 	cd build && rm -f dowser.zip && zip -qr dowser.zip dowser
 	@echo "build/dowser.zip"
 
 typecheck:
 	cd web && pnpm typecheck
-	cd plugin && pnpm typecheck
+	pnpm typecheck
 
 test: typecheck
 	python3 -I scripts/check-agents-md.py
@@ -52,7 +52,7 @@ test: typecheck
 	cargo test --no-default-features
 	# The plugin's tests run this build's `dowserd settings`.
 	cargo build
-	cd plugin && python3 -m unittest discover -s tests
+	python3 -m unittest discover -s plugin/tests
 
 # Rewrites the generated docs (docs/mcp-tools.json, docs/openapi.json); `make test` fails while they are out
 # of date.
@@ -83,7 +83,7 @@ dev: web e2e-image
 # password on port $(DECK_DEV_PORT), with the installed plugin's UI. Detach the plugin's
 # dowserd from the game first: only one tracer can attach.
 deck-dev: daemon-linux
-	scp plugin/bin/dowserd $(DECK):/tmp/dowserd-dev
+	scp bin/dowserd $(DECK):/tmp/dowserd-dev
 	ssh -t $(DECK) 'sudo /tmp/dowserd-dev --listen 0.0.0.0:$(DECK_DEV_PORT) --no-auth \
 		--web $$HOME/homebrew/plugins/dowser/dist/web --data /tmp/dowserd-dev-data; \
 		rm -f /tmp/dowserd-dev'
@@ -109,4 +109,4 @@ fmt:
 
 clean:
 	cargo clean
-	rm -rf dist build plugin/dist plugin/bin
+	rm -rf dist build bin

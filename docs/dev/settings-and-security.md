@@ -4,7 +4,7 @@ The settings file, how a change is applied, and what keeps dowserd safe on a hom
 
 Code: `daemon/src/settings.rs`, `api/settings.rs`, `api/mod.rs` (auth, lockout, open mode,
 headers), `platform/mod.rs` (`reexec`, `lan_ips`, `shutdown_signal`), `platform/fs.rs`,
-`plugin/main.py`.
+`main.py`.
 
 ## The settings file
 
@@ -43,7 +43,7 @@ On SIGTERM or SIGINT, dowserd stops the job (waiting up to 2.5 s for find what w
 paused game, takes out every code patch, and exits within 3.5 s whatever happens. Decky kills a
 plugin whose unload takes 5 s, which can freeze the Steam UI, so the plugin sends SIGTERM and
 SIGKILLs after 4 s. A reinstall skips unload, so the plugin also stops any old
-`plugin/bin/dowserd` before it starts one.
+`bin/dowserd` before it starts one.
 
 ## Authentication
 

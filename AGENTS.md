@@ -3,7 +3,7 @@
 dowser is a memory scanner for the Steam Deck that aims at Cheat Engine parity. `dowserd` is a
 headless Rust daemon (`daemon/`). It runs on the Deck as root, scans the game's memory on every
 core, and serves a password-protected HTTP API, an MCP endpoint and the web UI (`web/`: Vue 3,
-Pinia, OpenVue). A Decky plugin (`plugin/`) starts and stops it. Users drive it from a browser
+Pinia, OpenVue). A Decky plugin (`main.py`, `plugin/`) starts and stops it. Users drive it from a browser
 on another device.
 
 ## Rules
@@ -12,7 +12,7 @@ on another device.
   concrete implementations need it.
 - Study the existing code first and follow its patterns. Extend shared modules instead of
   adding a parallel solution.
-- Cargo for the daemon, **pnpm** for `web/` and `plugin/`. Never npm or yarn. Run `make` targets
+- Cargo for the daemon, **pnpm** for `web/` and the plugin. Never npm or yarn. Run `make` targets
   from the repo root.
 - All code, comments and strings are in English.
 - **No game-specific code.** Game names, offsets and addresses go in saved lists and the
@@ -128,6 +128,8 @@ change spans several.
   `make deck-dev`.
 - The plugin validates nothing itself. It reads and changes settings only through
   `dowserd settings`, so the panel and the web UI share one validator.
+- The plugin store builds the repo root with the Decky CLI. `main.py`, `plugin.json`,
+  `package.json` and `pnpm-lock.yaml` stay at the root, and `backend/` builds `bin/dowserd`.
 - The MCP server instructions must stay under 2 KB. Claude Code keeps only the first 2 KB, and
   a test checks the size.
 - pnpm enforces a minimum release age. Widen a version range instead of adding an exclusion.

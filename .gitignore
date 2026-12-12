@@ -2,8 +2,7 @@
 /daemon/target/
 node_modules/
 /dist/
-/plugin/bin/
-/plugin/dist/
+/bin/
 *.zip
 .DS_Store
 .claude/worktrees/
