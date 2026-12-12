@@ -13,6 +13,8 @@
   "packageRules": [
     { "matchManagers": ["cargo"], "groupName": "cargo" },
     { "matchManagers": ["npm"], "groupName": "npm" },
-    { "matchDepNames": ["rust"], "matchDatasources": ["docker", "rust-version"], "groupName": "rust" }
+    { "matchDepNames": ["rust"], "matchDatasources": ["docker", "rust-version"], "groupName": "rust" },
+    { "matchManagers": ["github-actions"], "groupName": "github-actions" },
+    { "matchPackageNames": ["typescript"], "allowedVersions": "<7" }
   ]
 }

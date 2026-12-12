@@ -5,7 +5,7 @@ WORKDIR /src
 COPY . .
 RUN cargo build --release --bin dowserd --example target
 
-FROM alpine
+FROM alpine:3.24
 RUN apk add --no-cache curl jq
 COPY --from=build /src/target/release/dowserd /usr/local/bin/dowserd
 COPY --from=build /src/target/release/examples/target /usr/local/bin/target
