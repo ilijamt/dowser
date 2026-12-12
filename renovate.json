@@ -1,0 +1,18 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "schedule:monthly"],
+  "minimumReleaseAge": "7 days",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/(^|/)Makefile$/"],
+      "matchStrings": ["RUST_IMAGE\\s*:=\\s*(?<depName>rust):(?<currentValue>\\S+)"],
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    { "matchManagers": ["cargo"], "groupName": "cargo" },
+    { "matchManagers": ["npm"], "groupName": "npm" },
+    { "matchDepNames": ["rust"], "matchDatasources": ["docker", "rust-version"], "groupName": "rust" }
+  ]
+}
