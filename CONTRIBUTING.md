@@ -28,7 +28,8 @@ CI runs the same checks, split into the daemon, web, plugin, e2e and docs workfl
 ## Releases
 
 Set the same version in `daemon/Cargo.toml` and `package.json`, run `cargo build` so
-`Cargo.lock` follows, and commit. Then push a tag:
+`Cargo.lock` follows and `make docs` so `docs/openapi.json` follows, and commit. Then push a
+tag:
 
     git tag v0.2.0
     git push origin v0.2.0
